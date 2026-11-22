@@ -203,6 +203,18 @@ used — collapses nicely in a verification setting: the caller supplies `q` as 
 ghost argument, which *is* the disambiguation, decided statically instead of
 by the semantics.
 
+In executable C, `_with_cast_provenance(live, (T *)word)` opts **this
+cast only** into `uintptr_to_ptr`. `word` must have the target's unsigned
+`uintptr_t` type, the result must be an object or void pointer, and `live`
+names a pointer-valued `_ghost_arg`. The annotation erases to the original
+expression in a normal build. PAL evaluates the integer operand once, then
+passes `prov_of live` as the erased choice. Verification must supply both
+`exposed (prov_of live)` and `in_footprint (prov_of live)` at the converted
+address; the marker supplies neither, and grants no storage ownership.
+This form does not override a C null pointer constant. Unannotated casts
+keep their ordinary lowering. See `test/witnessed_uintptr_cast` and the
+two `test/witnessed_uintptr_no_*` missing-premise tests.
+
 *Alternatives considered.* A flat concrete-address model (no provenance) is
 simpler but accepts programs that clang may miscompile, and does not actually
 buy much here since the custom-allocator idioms we care about work under PNVI

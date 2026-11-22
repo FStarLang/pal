@@ -240,7 +240,7 @@ fn scan_expr(deps: &mut HashSet<DeclName>, rv: &Expr) {
             scan_expr(deps, ptr);
         }
         ExprT::Free(val) => scan_expr(deps, val),
-        ExprT::ContainerOf(ptr, struct_ty, _) => {
+        ExprT::ContainerOf(ptr, struct_ty, _) | ExprT::WitnessedCast(ptr, struct_ty, _) => {
             scan_expr(deps, ptr);
             scan_type(deps, struct_ty);
         }

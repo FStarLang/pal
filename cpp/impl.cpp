@@ -1622,6 +1622,23 @@ public:
                       trQualType(ty, e->getSourceRange()));
   }
 
+  // Only an empty annotation block followed by exactly one expression:
+  // never erase executable statements to recognize a witnessed cast.
+  static std::optional<StringRef> castWitness(const CompoundStmt *comp) {
+    if (comp->size() != 2)
+      return std::nullopt;
+    auto *marker = dyn_cast<AttributedStmt>(*comp->body_begin());
+    if (!marker || marker->getAttrs().size() != 1 ||
+        !isa<CompoundStmt>(marker->getSubStmt()) ||
+        !cast<CompoundStmt>(marker->getSubStmt())->body_empty())
+      return std::nullopt;
+    auto *ann = dyn_cast<AnnotateAttr>(marker->getAttrs().front());
+    StringRef name = ann ? ann->getAnnotation() : StringRef();
+    if (!name.consume_front("pal-cast-provenance:"))
+      return std::nullopt;
+    return name;
+  }
+
   Rc<ir::Expr> trRValue(Expr *e) {
     auto loc = getRange(e->getSourceRange());
 
@@ -2796,6 +2813,30 @@ public:
     // In statement position no restriction is needed; see trStmt.
     if (auto *se = dyn_cast<StmtExpr>(e)) {
       if (auto *comp = dyn_cast<CompoundStmt>(se->getSubStmt())) {
+        if (auto name = castWitness(comp)) {
+          auto *last = dyn_cast<Expr>(comp->body_back());
+          auto *c =
+              last ? dyn_cast<CStyleCastExpr>(last->IgnoreParens()) : nullptr;
+          if (!c || c->getCastKind() != CK_IntegralToPointer ||
+              c->getSubExpr()->isNullPointerConstant(
+                  *astCtx, Expr::NPC_ValueDependentIsNotNull) ||
+              !astCtx->hasSameType(
+                  c->getSubExpr()->getType().getUnqualifiedType(),
+                  astCtx->getUIntPtrType()) ||
+              c->getType()->isFunctionPointerType()) {
+            reportUnsupported(e->getSourceRange(), loc,
+                              "expected a uintptr_t-to-object-pointer cast "
+                              "in _with_cast_provenance",
+                              "");
+            return mk_rvalue_err(std::move(loc),
+                                 trQualType(e->getType(), e->getSourceRange()));
+          }
+          auto witness = ctx.mk_ident(toStr(*name), loc.clone());
+          return mk_witnessed_cast(
+              std::move(loc), trRValue(c->getSubExpr()),
+              trQualType(c->getType(), c->getSourceRange()),
+              std::move(witness));
+        }
         Expr *value = nullptr;
         bool reducible = comp->size() > 0;
         for (auto *s : comp->body()) {
@@ -4064,6 +4105,9 @@ public:
       // ...))) {} })
       // _ghost_stmt(p) expands similarly with "pal-ghost-stmt"
       if (auto *comp = dyn_cast<CompoundStmt>(se->getSubStmt())) {
+        // Discarding the result does not waive the primitive's preconditions.
+        if (castWitness(comp))
+          return stmts.push(mk_call(loc.clone(), trRValue(se)));
         for (auto s : comp->body()) {
           if (auto *attr = dyn_cast<AttributedStmt>(s)) {
             for (auto a : attr->getAttrs()) {

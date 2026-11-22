@@ -13592,6 +13592,7 @@ fn collect_array_fill_expr(tds: &Typedefs, e: &Expr, out: &mut BTreeMap<String, 
         | ExprT::Unchanged(x)
         | ExprT::Old(x)
         | ExprT::ContainerOf(x, _, _)
+        | ExprT::WitnessedCast(x, _, _)
         | ExprT::VAttr(_, x) => collect_array_fill_expr(tds, x, out),
         ExprT::Cond(c, t, f) => {
             collect_array_fill_expr(tds, c, out);
@@ -14163,6 +14164,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         | ExprT::UnOp(_, x)
         | ExprT::Cast(x, _)
         | ExprT::ContainerOf(x, _, _)
+        | ExprT::WitnessedCast(x, _, _)
         | ExprT::Old(x)
         | ExprT::Unchanged(x)
         | ExprT::Forall(_, _, x)
@@ -22792,6 +22794,34 @@ impl<'a> Body<'a> {
             }
             ExprT::IntLit(n, ty) => int_literal(self.tds, n, ty),
             ExprT::FloatLit(text, ty) => float_literal(self.tds, text, ty),
+            ExprT::WitnessedCast(inner, _, witness) => {
+                // Only the provenance *choice* is supplied by the marker.
+                // Neither the number nor the evidence for using it comes from
+                // the annotation. Bind the stateful result at the cast site.
+                let w = format!("var_{}", witness.val);
+                if self.inlining != 0 || !self.ghost_args.contains(&w)
+                    || !self.env.lookup_var_type(witness)
+                        .is_some_and(|ty| matches!(peel(self.tds, &ty).val, TypeT::Pointer(..))) {
+                    return Err("a witnessed cast requires a pointer _ghost_arg in an executable expression".into());
+                }
+                let ty = self.ty_of(inner)?;
+                let v = self.rvalue(inner)?;
+                let n = match peel(self.tds, &ty).val {
+                    TypeT::SizeT => v,
+                    TypeT::Int {
+                        signed: false,
+                        width,
+                    } if u64::from(width) == 8 * self.tds.ptr_bytes => {
+                        format!("(sizet_of_uint{width} {v})")
+                    }
+                    _ => return Err("a witnessed cast of a non-uintptr_t operand".into()),
+                };
+                let result = self.fresh("recovered");
+                self.lines.push(format!(
+                    "let {result} = uintptr_to_ptr {n} (prov_of (reveal {w}));"
+                ));
+                Ok(result)
+            }
             ExprT::Cast(inner, to) => {
                 let from = self.ty_of(inner)?;
                 // Integer promotion followed by a truth test is the original
@@ -28572,6 +28602,7 @@ impl<'a> Body<'a> {
             }
             StmtT::Return(None) => Ok(()),
             StmtT::Call(e) => match &e.val {
+                ExprT::WitnessedCast(..) => self.rvalue(e).map(|_| ()),
                 // A `_pure` function is an F* term with no effect, so a call
                 // whose value is dropped is one only its arguments can make
                 // matter -- and evaluating them is all this does.
@@ -30967,7 +30998,8 @@ fn expr_operands(e: &Rc<Expr>) -> Vec<&Rc<Expr>> {
         | ExprT::Member(x, _)
         | ExprT::VAttr(_, x)
         | ExprT::UnOp(_, x)
-        | ExprT::Cast(x, _) => vec![x],
+        | ExprT::Cast(x, _)
+        | ExprT::WitnessedCast(x, _, _) => vec![x],
         ExprT::Index(a, b) | ExprT::BinOp(_, a, b) | ExprT::AssignExpr(a, b) => vec![a, b],
         ExprT::Cond(a, b, c) => vec![a, b, c],
         ExprT::FnCall(_, xs) => xs.iter().collect(),
@@ -30999,6 +31031,7 @@ fn replace_subexpr(e: &Rc<Expr>, target: &Rc<Expr>, with: &Rc<Expr>) -> Rc<Expr>
         ExprT::VAttr(a, x) => ExprT::VAttr(a.clone(), go(x)),
         ExprT::UnOp(o, x) => ExprT::UnOp(*o, go(x)),
         ExprT::Cast(x, t) => ExprT::Cast(go(x), t.clone()),
+        ExprT::WitnessedCast(x, t, w) => ExprT::WitnessedCast(go(x), t.clone(), w.clone()),
         ExprT::Index(a, b) => ExprT::Index(go(a), go(b)),
         ExprT::BinOp(o, a, b) => ExprT::BinOp(*o, go(a), go(b)),
         ExprT::AssignExpr(a, b) => ExprT::AssignExpr(go(a), go(b)),
@@ -34550,6 +34583,7 @@ fn expr_kind(e: &Expr) -> &'static str {
         ExprT::FloatLit(..) => "a float literal",
         ExprT::UnOp(..) => "a unary operator",
         ExprT::ContainerOf(..) => "`_container_of`",
+        ExprT::WitnessedCast(..) => "`_with_cast_provenance`",
         ExprT::InlinePulse(..) => "inline Pulse",
         ExprT::Live(..)
         | ExprT::Unchanged(..)

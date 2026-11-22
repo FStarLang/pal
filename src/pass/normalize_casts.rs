@@ -125,7 +125,7 @@ fn normalize_expr(env: &Env, expr: &mut Expr) {
             normalize_expr(env, Rc::make_mut(value));
             normalize_type(env, ty);
         }
-        ExprT::ContainerOf(value, ty, _) => {
+        ExprT::ContainerOf(value, ty, _) | ExprT::WitnessedCast(value, ty, _) => {
             normalize_expr(env, Rc::make_mut(value));
             normalize_type(env, ty);
         }

@@ -343,6 +343,7 @@ fn rewrite_expr(env: &Env, e: &mut Expr, elim: &HashMap<Rc<IdentT>, ElimUnion>) 
         | ExprT::UnOp(_, x)
         | ExprT::Cast(x, _)
         | ExprT::ContainerOf(x, _, _)
+        | ExprT::WitnessedCast(x, _, _)
         | ExprT::Live(x)
         | ExprT::Unchanged(x)
         | ExprT::Old(x)
@@ -670,7 +671,7 @@ fn rewrite_types_expr(e: &mut Expr, elim: &HashSet<Rc<IdentT>>) {
             rewrite_type(ty, elim);
             rewrite_types_expr(Rc::make_mut(x), elim);
         }
-        ExprT::ContainerOf(x, ty, _) => {
+        ExprT::ContainerOf(x, ty, _) | ExprT::WitnessedCast(x, ty, _) => {
             rewrite_type(ty, elim);
             rewrite_types_expr(Rc::make_mut(x), elim);
         }

@@ -549,6 +549,10 @@ impl<'a> Checker<'a> {
                 self.check_rvalue(env, ptr);
             }
             ExprT::Free(val) => self.check_rvalue(env, val),
+            ExprT::WitnessedCast(n, ty, _) => {
+                self.check_rvalue(env, n);
+                self.check_type(env, ty);
+            }
             ExprT::ContainerOf(ptr, struct_ty, field) => {
                 self.check_rvalue(env, ptr);
                 self.check_type(env, struct_ty);

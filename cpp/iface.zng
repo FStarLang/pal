@@ -314,6 +314,7 @@ mod crate::clang {
     fn mk_rvalue_lvalue(Rc<SourceInfo>, Rc<Expr>) -> Rc<Expr>;
     fn mk_rvalue_ref(Rc<SourceInfo>, Rc<Expr>) -> Rc<Expr>;
     fn mk_rvalue_cast(Rc<SourceInfo>, Rc<Expr>, Rc<Type>) -> Rc<Expr>;
+    fn mk_witnessed_cast(Rc<SourceInfo>, Rc<Expr>, Rc<Type>, Rc<Ident>) -> Rc<Expr>;
     fn mk_rvalue_unop(Rc<SourceInfo>, UnOp, Rc<Expr>) -> Rc<Expr>;
     fn mk_rvalue_binop(Rc<SourceInfo>, BinOp, Rc<Expr>, Rc<Expr>) -> Rc<Expr>;
     fn mk_rvalue_fncall(Rc<SourceInfo>, Rc<Ident>, Vec<Rc<Expr>>) -> Rc<Expr>;

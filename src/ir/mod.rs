@@ -375,6 +375,8 @@ pub enum ExprT {
     /// idiom). Holds the field pointer, the enclosing struct type, and the field
     /// name. Emitted as the generated `struct_T__field_container ptr`.
     ContainerOf(Rc<Expr>, Rc<Type>, Rc<Ident>),
+    /// A uintptr_t cast with a pointer-valued ghost allocation witness.
+    WitnessedCast(Rc<Expr>, Rc<Type>, Rc<Ident>),
     InlinePulse(Rc<InlinePulseCode>, Rc<Type>),
     Live(Rc<Expr>),
     /// `_unchanged(lv)`, in a postcondition: the bytes of the object `lv`

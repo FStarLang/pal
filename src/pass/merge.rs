@@ -218,6 +218,13 @@ fn rename_expr_in_place(expr: &mut Expr, renames: &HashMap<Rc<str>, Rc<Ident>>) 
             rename_expr_in_place(Rc::make_mut(a), renames);
             rename_expr_in_place(Rc::make_mut(b), renames);
         }
+        ExprT::WitnessedCast(n, ty, witness) => {
+            rename_expr_in_place(Rc::make_mut(n), renames);
+            rename_type_in_place(Rc::make_mut(ty), renames);
+            if let Some(new_name) = renames.get(&witness.val) {
+                *witness = new_name.clone();
+            }
+        }
         ExprT::ContainerOf(ptr, struct_ty, _) => {
             rename_expr_in_place(Rc::make_mut(ptr), renames);
             rename_type_in_place(Rc::make_mut(struct_ty), renames);
@@ -825,7 +832,7 @@ fn collect_refs_expr(e: &Expr, out: &mut Vec<TypeKey>) {
             collect_refs_expr(a, out);
             collect_refs_expr(b, out);
         }
-        ExprT::ContainerOf(ptr, struct_ty, _) => {
+        ExprT::ContainerOf(ptr, struct_ty, _) | ExprT::WitnessedCast(ptr, struct_ty, _) => {
             collect_refs_expr(ptr, out);
             collect_type_refs(struct_ty, out);
         }

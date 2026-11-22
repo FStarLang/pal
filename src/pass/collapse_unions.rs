@@ -167,7 +167,8 @@ fn expr(env: &Env, c: &Collapsed, e: &mut Expr) {
         | ExprT::CallocFlex(t, v)
         | ExprT::MemsetZero(t, v)
         | ExprT::MemsetFill(t, v, _)
-        | ExprT::ContainerOf(v, t, _) => {
+        | ExprT::ContainerOf(v, t, _)
+        | ExprT::WitnessedCast(v, t, _) => {
             expr(env, c, Rc::make_mut(v));
             ty(env, c, t);
         }

@@ -28,6 +28,10 @@ __attribute__((annotate("pal-pure"))) _Bool pal_c_assert_enabled(void);
 #define _assert(p) ({ __attribute__((annotate("pal-assert", __capture_args(p)))) {} })
 #define _ghost_stmt(args) ({ __attribute__((annotate("pal-ghost-stmt", __capture_args(args)))) {} })
 #define _ghost_arg(p) __attribute__((annotate("pal-ghost-arg", __capture_args(p))))
+/* Identify the allocation of this uintptr_t-to-object-pointer cast. The
+   witness names a pointer-valued _ghost_arg, never a second C operand. */
+#define _with_cast_provenance(witness, expr) \
+    ({ __attribute__((annotate("pal-cast-provenance:" #witness))) {} (expr); })
 
 #define _plain __attribute__((annotate("pal-plain")))
 #define _core_ref __attribute__((annotate("pal-core-ref")))
@@ -108,6 +112,7 @@ __attribute__((annotate("pal-pure"))) _Bool pal_c_assert_enabled(void);
 #endif
 #define _ghost_stmt(args) ((void)0)
 #define _ghost_arg(p)
+#define _with_cast_provenance(witness, expr) (expr)
 
 #define _plain
 #define _core_ref

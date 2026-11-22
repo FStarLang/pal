@@ -378,6 +378,13 @@ impl PrettyIR for ExprT {
                 .append(")")
                 .nest(2)
                 .group(),
+            ExprT::WitnessedCast(n, ty, w) => RcDoc::text("_with_cast_provenance(")
+                .append(w.to_doc())
+                .append(", (")
+                .append(ty.to_doc())
+                .append(")")
+                .append(n.to_doc())
+                .append(")"),
             ExprT::ContainerOf(ptr, struct_ty, field) => RcDoc::text("_container_of(")
                 .append(ptr.to_doc())
                 .append(", ")

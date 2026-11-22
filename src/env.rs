@@ -457,7 +457,7 @@ impl Env {
                     })),
                 }
             }
-            ExprT::Cast(_, ty) => Ok(ty.clone().into()),
+            ExprT::Cast(_, ty) | ExprT::WitnessedCast(_, ty, _) => Ok(ty.clone().into()),
             ExprT::ContainerOf(_, struct_ty, _) => Ok(expr
                 .reuse_loc(TypeT::Pointer(struct_ty.clone(), PointerKind::Ref))
                 .into()),

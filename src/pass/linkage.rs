@@ -676,7 +676,8 @@ impl Renamer<'_> {
             | ExprT::CallocFlex(t, e)
             | ExprT::MemsetZero(t, e)
             | ExprT::MemsetFill(t, e, _)
-            | ExprT::ContainerOf(e, t, _) => {
+            | ExprT::ContainerOf(e, t, _)
+            | ExprT::WitnessedCast(e, t, _) => {
                 self.expr(e, bound);
                 self.ty(t, bound);
             }

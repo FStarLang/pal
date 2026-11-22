@@ -944,6 +944,14 @@ fn mk_container_of(
 ) -> Rc<Expr> {
     mk_ast(loc, ExprT::ContainerOf(ptr, struct_ty, field))
 }
+fn mk_witnessed_cast(
+    loc: Rc<SourceInfo>,
+    n: Rc<Expr>,
+    ty: Rc<Type>,
+    witness: Rc<Ident>,
+) -> Rc<Expr> {
+    mk_ast(loc, ExprT::WitnessedCast(n, ty, witness))
+}
 fn mk_rvalue_err(loc: Rc<SourceInfo>, ty: Rc<Type>) -> Rc<Expr> {
     mk_ast(loc, ExprT::Error(ty))
 }
