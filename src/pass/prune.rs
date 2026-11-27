@@ -275,7 +275,9 @@ fn scan_expr(deps: &mut HashSet<DeclName>, rv: &Expr) {
             scan_expr(deps, body);
         }
         ExprT::StructInit(name, fields) => {
+            // An annotation's compound literal may name the struct's typedef.
             deps.insert(DeclName::Struct(name.val.clone()));
+            deps.insert(DeclName::Typedef(name.val.clone()));
             for (_fld_name, fld_val) in fields {
                 scan_expr(deps, fld_val);
             }
