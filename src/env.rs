@@ -257,6 +257,19 @@ impl Env {
         self.globals.structs.get(&ident.val)
     }
 
+    /// The struct tag named by a compound literal. Compound literals in
+    /// annotations are parsed before typedefs are known, so their name may be
+    /// a typedef of the struct rather than its tag.
+    pub fn struct_init_name(&self, name: &Rc<Ident>) -> Rc<Ident> {
+        if self.lookup_struct(name).is_none() && self.lookup_type(name).is_some() {
+            let ty = TypeT::TypeRef(TypeRefKind::Typedef(name.clone())).with_loc(name.loc.clone());
+            if let TypeT::TypeRef(TypeRefKind::Struct(struct_name)) = &self.vtype_whnf(ty.into()).val {
+                return struct_name.clone();
+            }
+        }
+        name.clone()
+    }
+
     /// Whether `ty` resolves to a struct that contains a flexible array member.
     /// A whole-object value of such a struct cannot be copied by assignment,
     /// since C does not copy the flexible array contents.
@@ -530,7 +543,7 @@ impl Env {
                 env.infer_expr(body)
             }
             ExprT::StructInit(name, _) => Ok(expr
-                .reuse_loc(TypeT::TypeRef(TypeRefKind::Struct(name.clone())))
+                .reuse_loc(TypeT::TypeRef(TypeRefKind::Struct(self.struct_init_name(name))))
                 .into()),
             ExprT::UnionInit(name, _, _) => Ok(expr
                 .reuse_loc(TypeT::TypeRef(TypeRefKind::Union(name.clone())))
