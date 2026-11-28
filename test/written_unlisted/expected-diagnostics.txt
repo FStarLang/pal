@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+a read of `inner`, which has not been written

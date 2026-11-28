@@ -1,0 +1,3 @@
+# Expected translation diagnostic substrings
+`$written` of `cursor`, which is not a field of
+`$written` of something this body is not told is in pieces (say `$scattered` first)

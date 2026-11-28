@@ -219,6 +219,7 @@ For the full antiquotation reference see the **Antiquotation** section of `doc/p
 - `$type(T)` / `$field(T::f)` — the generated F* type for a C type, and a field accessor.
 - `$unfold(T)` / `$fold(T)` — the name of the ghost step that opens a struct into its fields / closes it again (Palow's `struct_T_scatter` / `struct_T_gather`), e.g. `_ghost_stmt($unfold(my_pair) $(p))`. Rarely needed: PAL focuses on a field around each access itself.
 - `$scattered(struct T) $(p)` / `$gathered(struct T) $(p)` — tell PAL that your own ghost step has taken the object apart / put it back, so its field-by-field initialisation tracking stays in sync (`test/nested_scatter`).
+- `$written(struct T::f) $(p)` — after `$scattered`, tells PAL that field `f` of the pieces holds a value, so `p->f` is read by address instead of through the whole object (`test/written_read`). It assumes nothing: F* still checks that cell. It also never makes the object whole: close it with your own gather and `$gathered`. A union-typed field can be named and read whole; its active member must still come from your ghost state (`test/written_union_field`).
 
 Pulse ghost-fn body syntax you will write inside `_ghost_stmt(...)`:
 
