@@ -534,21 +534,9 @@ public:
       } else if (auto *rd = dyn_cast<RecordDecl>(d);
                  rd && rd->isCompleteDefinition()) {
         if (rd->getIdentifier()) {
-          const auto &layout = astCtx->getASTRecordLayout(rd);
-          std::string signature =
-              std::to_string(layout.getSize().getQuantity()) + ":" +
-              std::to_string(layout.getAlignment().getQuantity());
-          for (auto *field : rd->fields()) {
-            signature +=
-                "|" + fieldNameStr(field) + ":" +
-                linkageType(field->getType()) + ":" +
-                std::to_string(layout.getFieldOffset(field->getFieldIndex()));
-            if (field->isBitField())
-              signature += ":" + std::to_string(field->getBitWidthValue());
-          }
           ctx.add_c_symbol(toStr(rd->getName()), rd->isUnion() ? 3 : 2,
-                           toStr(signature), false, false, false, ignored,
-                           false, getRange(rd->getSourceRange()));
+                           toStr(recordSignature(rd)), false, false, false,
+                           ignored, false, getRange(rd->getSourceRange()));
         }
         if (!ignored)
           collectLinkage(rd);
@@ -636,6 +624,28 @@ public:
     if (f->getIdentifier())
       return f->getName().str();
     return "_unnamed" + std::to_string(f->getFieldIndex());
+  }
+
+  // Linkage signature of a record: size, alignment, and each field's name,
+  // type and offset. A field of unnamed record type (an anonymous struct or
+  // union member) has no signature of its own, so its members are compared
+  // here, in place.
+  std::string recordSignature(RecordDecl const *rd) {
+    const auto &layout = astCtx->getASTRecordLayout(rd);
+    std::string signature =
+        std::to_string(layout.getSize().getQuantity()) + ":" +
+        std::to_string(layout.getAlignment().getQuantity());
+    for (auto *field : rd->fields()) {
+      std::string type = linkageType(field->getType());
+      if (auto *inner = field->getType()->getAsRecordDecl();
+          inner && !inner->getIdentifier() && inner->getDefinition())
+        type += "{" + recordSignature(inner->getDefinition()) + "}";
+      signature += "|" + fieldNameStr(field) + ":" + type + ":" +
+                   std::to_string(layout.getFieldOffset(field->getFieldIndex()));
+      if (field->isBitField())
+        signature += ":" + std::to_string(field->getBitWidthValue());
+    }
+    return signature;
   }
 
   RecordDecl *recordKey(RecordDecl *decl) {

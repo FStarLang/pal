@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+incompatible C declarations for tagged
