@@ -261,6 +261,28 @@ struct AnonNameGen {
   }
 };
 
+// Clang names an anonymous struct or union by the place it is declared, and
+// spells that file as the include that reached it (`dir/../h.h`). Name the
+// file itself, so that translation units reaching one header through
+// different include paths agree on the declarations it contains.
+struct CanonicalPaths : PrintingCallbacks {
+  std::string remapPath(StringRef path) const override {
+    SmallString<256> result;
+    if (!llvm::sys::fs::real_path(path, result))
+      return std::string(result);
+    result = path;
+    llvm::sys::path::remove_dots(result, /*remove_dot_dot=*/true);
+    return std::string(result);
+  }
+};
+
+static std::string linkageType(QualType type) {
+  static const CanonicalPaths paths;
+  PrintingPolicy policy{LangOptions()};
+  policy.Callbacks = &paths;
+  return type.getCanonicalType().getAsString(policy);
+}
+
 class PALConsumer : public ASTConsumer {
 public:
   PALConsumer(RefMut<Ctx> c, RangeMap &m, SnipMap &s, CompilerInstance &ci)
@@ -503,14 +525,14 @@ public:
         if (anchor)
           continue;
         ctx.add_c_symbol(toStr(fd->getName()), 0,
-                         toStr(fd->getType().getCanonicalType().getAsString()),
+                         toStr(linkageType(fd->getType())),
                          !fd->hasExternalFormalLinkage(),
                          fd->doesThisDeclarationHaveABody(), fd->isInlined(),
                          ignored, isAdmitted(fd),
                          getRange(fd->getSourceRange()));
       } else if (auto *vd = dyn_cast<VarDecl>(d); vd && vd->isFileVarDecl()) {
         ctx.add_c_symbol(toStr(vd->getName()), 1,
-                         toStr(vd->getType().getCanonicalType().getAsString()),
+                         toStr(linkageType(vd->getType())),
                          !vd->hasExternalFormalLinkage(),
                          vd->isThisDeclarationADefinition() !=
                              VarDecl::DeclarationOnly,
@@ -518,28 +540,16 @@ public:
       } else if (auto *rd = dyn_cast<RecordDecl>(d);
                  rd && rd->isCompleteDefinition()) {
         if (rd->getIdentifier()) {
-          const auto &layout = astCtx->getASTRecordLayout(rd);
-          std::string signature =
-              std::to_string(layout.getSize().getQuantity()) + ":" +
-              std::to_string(layout.getAlignment().getQuantity());
-          for (auto *field : rd->fields()) {
-            signature +=
-                "|" + fieldNameStr(field) + ":" +
-                field->getType().getCanonicalType().getAsString() + ":" +
-                std::to_string(layout.getFieldOffset(field->getFieldIndex()));
-            if (field->isBitField())
-              signature += ":" + std::to_string(field->getBitWidthValue());
-          }
           ctx.add_c_symbol(toStr(rd->getName()), rd->isUnion() ? 3 : 2,
-                           toStr(signature), false, false, false, ignored,
-                           false, getRange(rd->getSourceRange()));
+                           toStr(recordSignature(rd)), false, false, false,
+                           ignored, false, getRange(rd->getSourceRange()));
         }
         if (!ignored)
           collectLinkage(rd);
       } else if (auto *td = dyn_cast<TypedefNameDecl>(d)) {
         ctx.add_c_symbol(
             toStr(td->getName()), 4,
-            toStr(td->getUnderlyingType().getCanonicalType().getAsString()),
+            toStr(linkageType(td->getUnderlyingType())),
             false, false, false, ignored, false,
             getRange(td->getSourceRange()));
       } else if (auto *ed = dyn_cast<EnumDecl>(d)) {
@@ -598,6 +608,28 @@ public:
     if (f->getIdentifier())
       return f->getName().str();
     return "_unnamed" + std::to_string(f->getFieldIndex());
+  }
+
+  // Linkage signature of a record: size, alignment, and each field's name,
+  // type and offset. A field of unnamed record type (an anonymous struct or
+  // union member) has no signature of its own, so its members are compared
+  // here, in place.
+  std::string recordSignature(RecordDecl const *rd) {
+    const auto &layout = astCtx->getASTRecordLayout(rd);
+    std::string signature =
+        std::to_string(layout.getSize().getQuantity()) + ":" +
+        std::to_string(layout.getAlignment().getQuantity());
+    for (auto *field : rd->fields()) {
+      std::string type = linkageType(field->getType());
+      if (auto *inner = field->getType()->getAsRecordDecl();
+          inner && !inner->getIdentifier() && inner->getDefinition())
+        type += "{" + recordSignature(inner->getDefinition()) + "}";
+      signature += "|" + fieldNameStr(field) + ":" + type + ":" +
+                   std::to_string(layout.getFieldOffset(field->getFieldIndex()));
+      if (field->isBitField())
+        signature += ":" + std::to_string(field->getBitWidthValue());
+    }
+    return signature;
   }
 
   RecordDecl *recordKey(RecordDecl *decl) {
@@ -3871,7 +3903,7 @@ public:
             }
             if (!vd->getCanonicalDecl()->getLexicalDeclContext()->isFileContext()) {
               ctx.add_c_symbol(toStr(vd->getName()), 1,
-                               toStr(vd->getType().getCanonicalType().getAsString()),
+                               toStr(linkageType(vd->getType())),
                                !vd->hasExternalFormalLinkage(), false, false,
                                isIgnored(vd), false, dloc.clone());
               HandleDecl(vd);
