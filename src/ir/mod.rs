@@ -724,6 +724,12 @@ pub enum AuxFnKind {
     /// the object, so that nothing after it -- a join, the function's end --
     /// asks for the pieces or for a whole object.
     Released,
+    /// `$written(struct S::f) $(p)` — says that, of `*p`'s pieces (after
+    /// `$scattered`), field `f` holds a value. Palow-only; it emits nothing,
+    /// and only lets the body read `p->f` by address instead of opening the
+    /// whole object. The read's obligation is the field's own points-to,
+    /// which the author's ghost state has to hold: nothing is assumed.
+    Written,
 }
 
 impl AuxFnKind {
@@ -737,6 +743,7 @@ impl AuxFnKind {
             AuxFnKind::Scattered => "scattered",
             AuxFnKind::Gathered => "gathered",
             AuxFnKind::Released => "released",
+            AuxFnKind::Written => "written",
         }
     }
 }

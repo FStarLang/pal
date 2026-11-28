@@ -16112,6 +16112,7 @@ struct BranchResult {
     /// the code after the join has to emit, exactly as `scattered` does.
     nested_scatter: BTreeMap<String, (String, String, String)>,
     prescattered: HashSet<String>,
+    listed: BTreeMap<String, BTreeSet<String>>,
     /// The slots the arm opened past the `if` and still has out: the storage
     /// of a struct-typed field it is part-way through filling, which belongs
     /// to the enclosing object and so is not given back at the end of a block.
@@ -16493,6 +16494,11 @@ struct Body<'a> {
     /// passed by value and never stored: `m.f` is a value that cannot change,
     /// so `m.f->g` names the object at the address the hint tracked.
     value_field_objects: HashMap<(String, String), String>,
+    /// The fields of such storage that `$written` said hold values, by the
+    /// storage's address. Kept apart from the fields the body wrote: a listed
+    /// field may be read by address, but it is the author's, so it never
+    /// counts towards gathering or initialising the object.
+    listed: BTreeMap<String, BTreeSet<String>>,
     /// The declarations written above the function, as (key, name, text).
     /// Two kinds live here: a name for a constant term a literal or a
     /// constant array initialiser would otherwise repeat at every mention,
@@ -19349,6 +19355,7 @@ impl<'a> Body<'a> {
             }
             self.scattered_set_mut(target).clear();
             self.prescattered.remove(&ff.a);
+            self.listed.remove(&ff.a);
             match target {
                 Scattering::Slot(i) => self.mark_slot_initialized(i),
                 Scattering::Block(i) => self.blocks[i].init = true,
@@ -19424,11 +19431,18 @@ impl<'a> Body<'a> {
         let (Some(t), Some(names)) = (self.scatter_target(&pa), self.scatter_fields(&psn)) else {
             return;
         };
+        // A field `$written` registered as being filled is the author's: now
+        // that it is whole it may be read as a value, but the body did not
+        // write it, so it does not count towards gathering the object.
+        if self.listed.get(&pa).is_some_and(|l| l.contains(&pf)) {
+            return;
+        }
         self.scattered_set_mut(t).insert(pf);
         if names.iter().all(|n| self.scattered_set(t).contains(n)) {
             close.push(format!("{}_gather {};", psn, pa));
             self.scattered_set_mut(t).clear();
             self.prescattered.remove(&pa);
+            self.listed.remove(&pa);
             match t {
                 Scattering::Slot(i) => self.mark_slot_initialized(i),
                 Scattering::Block(i) => self.blocks[i].init = true,
@@ -19667,7 +19681,7 @@ impl<'a> Body<'a> {
             ));
         }
         // Already written: `f` is a value, and the access focuses into it.
-        if self.scattered_set(target).contains(&*f2.val) {
+        if self.scattered_set(target).contains(&*f2.val) || self.listed_value(&a, &f2.val) {
             return Ok(Some((ff.at, ff.close_read, ff.close_write)));
         }
         // Already being filled itself.
@@ -19729,6 +19743,19 @@ impl<'a> Body<'a> {
             Scattering::Slot(i) => &mut self.slots[i].scattered,
             Scattering::Block(i) => &mut self.blocks[i].scattered,
         }
+    }
+
+    /// Whether `$written` said field `f` of the object in pieces at `a` holds
+    /// a value. A struct-typed field it registered as being filled is not a
+    /// value until it is whole.
+    fn listed_value(&self, a: &str, f: &str) -> bool {
+        if !self.listed.get(a).is_some_and(|l| l.contains(f)) {
+            return false;
+        }
+        !self
+            .nested_scatter
+            .iter()
+            .any(|(at, (pa, _, pf))| pa == a && pf == f && self.scatter_target(at).is_some())
     }
 
     /// Everything `focus_field` does except emitting the focus itself.
@@ -21252,6 +21279,7 @@ impl<'a> Body<'a> {
         let addr = self.slots[i].addr.clone();
         self.drop_nested(&addr);
         self.prescattered.remove(&addr);
+        self.listed.remove(&addr);
         self.active.remove(&addr);
         self.union_values.remove(&addr);
         let slot = &mut self.slots[i];
@@ -26973,6 +27001,7 @@ impl<'a> Body<'a> {
         let outer_env = self.env.clone();
         let outer_nested = self.nested_scatter.clone();
         let outer_prescattered = self.prescattered.clone();
+        let outer_listed = self.listed.clone();
         let mark = self.slots.len();
         let r = (|| -> Result<(), String> {
             let folded = fold_exits(body);
@@ -27052,6 +27081,7 @@ impl<'a> Body<'a> {
         self.env = outer_env;
         self.nested_scatter = outer_nested;
         self.prescattered = outer_prescattered;
+        self.listed = outer_listed;
         self.slots.truncate(mark);
         self.in_branch = was_branch;
         self.tail_branch = was_tail_branch;
@@ -28386,6 +28416,7 @@ impl<'a> Body<'a> {
                 let scattered = last.scattered.clone();
                 let nested = last.nested_scatter.clone();
                 let pre = last.prescattered.clone();
+                let listed = last.listed.clone();
                 let last_extra = last.extra_slots.clone();
                 let outs = last.out_params.clone();
                 if arms.iter().any(|(_, a)| {
@@ -28393,6 +28424,7 @@ impl<'a> Body<'a> {
                         || a.scattered != scattered
                         || a.nested_scatter != nested
                         || a.prescattered != pre
+                        || a.listed != listed
                         || a.extra_slots != last_extra
                         || a.out_params != outs
                 }) {
@@ -28414,6 +28446,7 @@ impl<'a> Body<'a> {
                 });
                 self.nested_scatter = nested;
                 self.prescattered = pre;
+                self.listed = listed;
                 for (slot, (init, scattered)) in
                     self.slots.iter_mut().zip(inits.iter().zip(scattered))
                 {
@@ -28558,6 +28591,107 @@ impl<'a> Body<'a> {
                 self.prescattered.insert(a);
                 Ok(())
             }
+            StmtT::GhostStmt(code) if matches!(aux_fn_kind(code), Some(AuxFnKind::Written)) => {
+                // The author's ghost state holds this field of an object in
+                // pieces as a value. The field is listed, apart from the
+                // fields the body writes: a read of it goes by address, and
+                // its obligation is the field cell's own points-to -- which
+                // F* checks against the author's ghost state. A listed field
+                // never counts towards gathering or initialising the object;
+                // only the author's `$gathered` (or the body writing every
+                // field) does that. Fields not named stay unwritten, and a
+                // read of one is refused as before.
+                let Some(e) = uninit_open_arg(code) else {
+                    return Err("`$written` without an object".to_string());
+                };
+                let Some(InlinePulseToken::AuxFnAntiquot { ty, field_name, .. }) =
+                    code.tokens.first()
+                else {
+                    return Err("`$written` without a type".to_string());
+                };
+                let Some(f) = field_name else {
+                    return Err(
+                        "`$written` without a field: write `$written(struct T::f)`".to_string()
+                    );
+                };
+                if matches!(
+                    peel(self.tds, ty).val,
+                    TypeT::TypeRef(TypeRefKind::Union(_))
+                ) {
+                    return Err(
+                        "`$written` of a union, which is never in pieces: its value is only \
+                         usable through its active member"
+                            .to_string(),
+                    );
+                }
+                let Some(hn) = palow_name(self.tds, ty) else {
+                    return Err(format!("`$written` of {}", describe(ty)));
+                };
+                let Some(names) = self.scatter_fields(&hn) else {
+                    return Err(format!(
+                        "`$written` of {}, which cannot be filled one field at a time",
+                        describe(ty)
+                    ));
+                };
+                if !names.iter().any(|n| n == &*f.val) {
+                    return Err(format!(
+                        "`$written` of `{}`, which is not a field of {}",
+                        f.val,
+                        describe(ty)
+                    ));
+                }
+                // A union-typed field is listed like any other: its read goes
+                // by address to the field's own cell, whose obligation is the
+                // union's points-to. A member of it is still reached through
+                // the union's focus on that member, which needs the member to
+                // be the active one; the hint gives no member points-to.
+                let pointee = match self.ty_of(e).map(|t| peel(self.tds, &t).val.clone()) {
+                    Ok(TypeT::Pointer(pt, _)) => palow_name(self.tds, &pt),
+                    _ => None,
+                };
+                if pointee.as_deref() != Some(hn.as_str()) {
+                    return Err(format!(
+                        "`$written` of {} through a pointer to something else",
+                        describe(ty)
+                    ));
+                }
+                // Naming the address must cost nothing: this is bookkeeping,
+                // not an access.
+                let mark = self.lines.len();
+                let closing = self.pending_close.len();
+                let addr = match self.inline(e) {
+                    Ok(a) if self.lines.len() == mark && self.pending_close.len() == closing => a,
+                    _ => {
+                        self.lines.truncate(mark);
+                        self.pending_close.truncate(closing);
+                        return Err("`$written` of something that is not a struct this body \
+                                    can name by address"
+                            .to_string());
+                    }
+                };
+                if self.scatter_target(&addr).is_none() || !self.prescattered.contains(&addr) {
+                    return Err(
+                        "`$written` of something this body is not told is in pieces \
+                         (say `$scattered` first)"
+                            .to_string(),
+                    );
+                }
+                // A struct-typed field that is itself in pieces (its own
+                // `$scattered`) is not a value yet: it is being filled, and
+                // its own `$written` fields are read by address. Once it is
+                // whole it reads as a value, but it still does not count as
+                // written by the body here.
+                let at = format!("({} +! {}_offsetof_{})", addr, hn, f.val);
+                if self.scatter_target(&at).is_some() && self.prescattered.contains(&at) {
+                    self.nested_scatter
+                        .insert(at, (addr.clone(), hn, f.val.to_string()));
+                }
+                self.listed
+                    .entry(addr)
+                    .or_default()
+                    .insert(f.val.to_string());
+                Ok(())
+            }
             StmtT::GhostStmt(code) if matches!(aux_fn_kind(code), Some(AuxFnKind::Gathered)) => {
                 // The closing form of `$scattered`. A ghost step of the
                 // author's has put the object back together -- typically
@@ -28588,6 +28722,7 @@ impl<'a> Body<'a> {
                 self.drop_nested(&addr);
                 self.scattered_set_mut(t).clear();
                 self.prescattered.remove(&addr);
+                self.listed.remove(&addr);
                 match t {
                     Scattering::Slot(i) => self.mark_slot_initialized(i),
                     Scattering::Block(i) => self.blocks[i].init = true,
@@ -28664,6 +28799,7 @@ impl<'a> Body<'a> {
                 }
                 for a in &gone {
                     self.prescattered.remove(a);
+                    self.listed.remove(a);
                 }
                 self.slots.retain(|s| s.init || !gone.contains(&s.addr));
                 Ok(())
@@ -29201,6 +29337,7 @@ impl<'a> Body<'a> {
                         || then.scattered != els.scattered
                         || then.nested_scatter != els.nested_scatter
                         || then.prescattered != els.prescattered
+                        || then.listed != els.listed
                         || then.extra_slots != els.extra_slots
                         || then.out_params != els.out_params)
                 {
@@ -29219,6 +29356,7 @@ impl<'a> Body<'a> {
                 }
                 self.nested_scatter = live_res.nested_scatter.clone();
                 self.prescattered = live_res.prescattered.clone();
+                self.listed = live_res.listed.clone();
                 for (slot, (init, scattered)) in self
                     .slots
                     .iter_mut()
@@ -29782,6 +29920,7 @@ impl<'a> Body<'a> {
         let outer_open = self.open_elems.clone();
         let outer_nested = self.nested_scatter.clone();
         let outer_prescattered = self.prescattered.clone();
+        let outer_listed = self.listed.clone();
         let outer_in_branch = std::mem::replace(&mut self.in_branch, true);
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, true);
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
@@ -29796,6 +29935,7 @@ impl<'a> Body<'a> {
         self.open_elems = outer_open;
         self.nested_scatter = outer_nested;
         self.prescattered = outer_prescattered;
+        self.listed = outer_listed;
         self.seeded = outer_seeded;
         self.slots = outer_slots;
         self.out_params = outer_out;
@@ -29845,6 +29985,7 @@ impl<'a> Body<'a> {
         let outer_open = self.open_elems.clone();
         let outer_nested = self.nested_scatter.clone();
         let outer_prescattered = self.prescattered.clone();
+        let outer_listed = self.listed.clone();
         let outer_in_branch = std::mem::replace(&mut self.in_branch, true);
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, false);
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
@@ -29931,6 +30072,7 @@ impl<'a> Body<'a> {
                     .collect(),
                 nested_scatter: self.nested_scatter.clone(),
                 prescattered: self.prescattered.clone(),
+                listed: self.listed.clone(),
                 extra_slots: self.slots[mark..]
                     .iter()
                     .filter(|s| self.nested_scatter.contains_key(&s.addr))
@@ -29950,6 +30092,7 @@ impl<'a> Body<'a> {
         self.open_elems = outer_open;
         self.nested_scatter = outer_nested;
         self.prescattered = outer_prescattered;
+        self.listed = outer_listed;
         self.slots.truncate(mark);
         for (slot, (init, holds, blocks, scattered)) in self.slots.iter_mut().zip(outer_state) {
             slot.init = init;
@@ -33836,6 +33979,7 @@ fn emit_body(
         nested_scatter: BTreeMap::new(),
         prescattered: HashSet::new(),
         value_field_objects: HashMap::new(),
+        listed: BTreeMap::new(),
         decls: Vec::new(),
         own_open: Vec::new(),
         const_lend: false,
@@ -34414,7 +34558,7 @@ fn aux_fn_antiquot(
                 AuxFnKind::Activate => {
                     Err("`$activate` of a struct, which has no arms".to_string())
                 }
-                AuxFnKind::Scattered | AuxFnKind::Gathered | AuxFnKind::Released => Err(format!(
+                AuxFnKind::Scattered | AuxFnKind::Gathered | AuxFnKind::Released | AuxFnKind::Written => Err(format!(
                     "`${}` other than as a statement of its own",
                     kind.keyword()
                 )),
@@ -34433,7 +34577,8 @@ fn aux_fn_antiquot(
                 | AuxFnKind::FoldUninit
                 | AuxFnKind::Scattered
                 | AuxFnKind::Gathered
-                | AuxFnKind::Released => Err(format!(
+                | AuxFnKind::Released
+                | AuxFnKind::Written => Err(format!(
                     "`${}` of a union, which is uninitialised as a whole",
                     kind.keyword()
                 )),
@@ -34646,6 +34791,7 @@ fn uninit_open_arg(code: &InlinePulseCode) -> Option<&Expr> {
                 | AuxFnKind::Scattered
                 | AuxFnKind::Gathered
                 | AuxFnKind::Released
+                | AuxFnKind::Written
         )
     ) {
         return None;

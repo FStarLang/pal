@@ -3740,7 +3740,22 @@ Limitations:
    that hands over some fields as storage and others with values -- the
    `$scattered(struct T) $(p)` hint says so: the writes then fill the
    remaining fields by address without scattering again, and the object is
-   gathered only if every field gets written. Its closing form is
+   gathered only if every field gets written. To *read* a field of such an
+   object, `$written(struct T::f) $(p)` says the pieces include `f` as a
+   value: the read then goes by address and needs only that cell's
+   points-to, which F* checks against the author's ghost state -- a field
+   named wrongly fails there, and an unnamed one is still refused
+   (`test/written_read`, `test/written_read_reject`). A union-typed field
+   can be named too: reading it whole goes by address to the union's own
+   cell, and like any union read it still needs the author's ghost state to
+   give the active member (`test/written_union_field`,
+   `test/written_union_field_reject`); the hint gives no member's
+   points-to, so `p->u.m` still needs the whole object
+   (`test/written_union_member_reject`), and a member of a union itself is
+   never in pieces (`test/written_union`). A named field is the
+   author's, not the body's: it never counts towards gathering or
+   initialising the object, so an object holding one is closed only by the
+   author (`test/written_gather_owed_reject`). Its closing form is
    `$gathered(struct T) $(p)`, which says the author's own ghost step has
    made the object whole again: without it the emitter would go on treating
    the object as a heap of fields, and the next write through it would be
