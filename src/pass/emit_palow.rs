@@ -18517,6 +18517,66 @@ impl<'a> Body<'a> {
         }))
     }
 
+    /// `p.M.f.g`, with `p` an island in an overlay union and `M` the member
+    /// it is loaded through: the island is loaded whole -- the load says `M`
+    /// is the live member -- and the rest is a projection of that value, so
+    /// the read needs what the whole load needs and nothing more. `None` for
+    /// any other shape, including a path through another member, a union or
+    /// an array below `M`, or a bit-field: those stay rejected.
+    fn island_member_read(&mut self, e: &Expr) -> Result<Option<String>, String> {
+        let mut steps = Vec::new();
+        let mut cur = strip_vattr(e).clone();
+        let (island, u) = loop {
+            let ExprT::Member(b, f) = &cur.val else {
+                return Ok(None);
+            };
+            let b = strip_vattr(b).clone();
+            steps.push((b.clone(), f.clone()));
+            let Ok(bty) = self.ty_of(&b) else {
+                return Ok(None);
+            };
+            if let TypeT::TypeRef(TypeRefKind::Union(un)) = &peel(self.tds, &bty).val {
+                let name = un.val.strip_suffix("__island").unwrap_or(&un.val).to_string();
+                if island_member(self.tds, &name).is_some()
+                    && matches!(self.clone().overlay_leaf(&b, false),
+                                Ok(Some(ref fo)) if fo.pn.ends_with("__island"))
+                {
+                    break (b, name);
+                }
+            }
+            cur = b;
+        };
+        steps.reverse();
+        let Some((m0, _)) = island_member(self.tds, &u) else {
+            return Ok(None);
+        };
+        if *steps[0].1.val != *m0 {
+            return Ok(None);
+        }
+        let mut proj = Vec::new();
+        for (b, f) in &steps[1..] {
+            let bty = self.ty_of(b)?;
+            let TypeT::TypeRef(TypeRefKind::Struct(sn)) = &peel(self.tds, &bty).val else {
+                return Ok(None);
+            };
+            if bitfield_at(self.tds, &bty, &f.val).is_some() {
+                return Ok(None);
+            }
+            let fty = self.field_ty(b, f)?;
+            if matches!(peel(self.tds, &fty).val, TypeT::FixedArray(..)) {
+                return Ok(None);
+            }
+            proj.push(format!(".Struct_{}.fld_{}", sn.val, f.val));
+        }
+        let v = self.rvalue(&island)?;
+        let t = self.fresh(&steps[steps.len() - 1].1.val.to_string());
+        self.lines.push(format!(
+            "let {} = (Union_{}_{}?.v {}){};",
+            t, u, m0, v, proj.concat()
+        ));
+        Ok(Some(t))
+    }
+
     /// The union a member belongs to, if the emitter generated a type for it.
     fn union_of(&self, base: &Expr) -> Option<String> {
         let bty = self.ty_of(base).ok()?;
@@ -22506,6 +22566,9 @@ impl<'a> Body<'a> {
                         .ok_or_else(|| format!("a field of {}", describe(&bty)))?;
                     let v = self.rvalue(base)?;
                     return Ok(format!("(({} <: {}).fld_{})", v, pn, f.val));
+                }
+                if let Some(x) = self.island_member_read(e)? {
+                    return Ok(x);
                 }
                 let hint = match &e.val {
                     ExprT::Member(_, f) => f.val.to_string(),
