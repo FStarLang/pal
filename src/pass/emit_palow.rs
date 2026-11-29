@@ -16517,6 +16517,10 @@ struct Body<'a> {
     /// one is: if nothing granted the validity, F* rejects it.
     locals_from_call: HashSet<String>,
     storage_call_locals: HashSet<String>,
+    /// The storage snapshot's locals bound from a load under a cast,
+    /// `p = (T *)s->f;`, with the load: the snapshot is taken only if the
+    /// load is itself of a pointer. See `cast_load_map`.
+    cast_loads: HashMap<String, Rc<Expr>>,
     /// Locals that are another name for an array: `T *p = a;`. A subscript of
     /// one is a subscript of the array it names. See `array_alias_map`.
     array_aliases: HashMap<String, String>,
@@ -16883,6 +16887,9 @@ impl<'a> Body<'a> {
         let mut name = format!("*{}", addr);
         if let ExprT::Var(v) = &strip_vattr(e).val
             && self.storage_call_locals.contains(v.val.as_ref())
+            && self.cast_loads.get(v.val.as_ref()).is_none_or(|load| {
+                self.ty_of(load).is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::Pointer(..)))
+            })
             && let Some(local) = self.slots.iter().rev().find(|s| s.name == *v.val)
             && local.palow_ty == "ptr"
             && addr == format!("(ptr_read {})", local.addr)
@@ -32136,7 +32143,7 @@ fn ptr_source_map(body: &Stmts) -> HashMap<String, Rc<Expr>> {
 /// Locals bound exactly once, from a call (or, for the storage snapshot, a
 /// load). What the call returned is what the name holds, so anything the
 /// callee's contract said about its result is a fact about this name.
-fn call_bound_map(body: &Stmts, storage_snapshot: bool) -> HashSet<String> {
+fn call_bound_map(tds: &Typedefs, body: &Stmts, storage_snapshot: bool) -> HashSet<String> {
     let mut t = Touched::default();
     touch_stmts(body, &mut t);
     let locals: HashSet<String> = body
@@ -32203,6 +32210,13 @@ fn call_bound_map(body: &Stmts, storage_snapshot: bool) -> HashSet<String> {
         })
         .val;
         let loaded = matches!(rhs_val, ExprT::Deref(..) | ExprT::Member(..));
+        // `p = (T *)s->f;`, a load under a cast to a pointer type, which a
+        // `$scattered` hint further on names: as for a load, the local is
+        // written once and every use is checked against the snapshot. The
+        // snapshot is taken only if the load is of a pointer (`cast_loads`).
+        let cast_loaded = storage_snapshot
+            && cast_load(tds, rhs).is_some()
+            && scattered_hints(&body[i + 1..], &q) >= 1;
         let called = matches!(rhs_val, ExprT::FnCall(..) | ExprT::FnPtrCall(..));
         // `T *p = (T *)q;`, a pointer local initialised once with another
         // name's value under a cast, which a `$scattered` hint further on
@@ -32216,7 +32230,7 @@ fn call_bound_map(body: &Stmts, storage_snapshot: bool) -> HashSet<String> {
         // so its hint may sit in a nested block.
         let noted_scattered = storage_snapshot
             && initialized_null.contains(&q)
-            && ((loaded
+            && (((loaded || cast_loaded)
                 && body[i + 1..].iter().any(|s| {
                     matches!(&s.val, StmtT::GhostStmt(code)
                     if matches!(aux_fn_kind(code), Some(AuxFnKind::Scattered))
@@ -32234,12 +32248,92 @@ fn call_bound_map(body: &Stmts, storage_snapshot: bool) -> HashSet<String> {
         // the storage snapshot takes it; a code pointer's validity still has
         // to come from a call.
         if !(matches!(rhs_val, ExprT::FnCall(..) | ExprT::FnPtrCall(..))
-            || (storage_snapshot && (loaded || renamed))
+            || (storage_snapshot && (loaded || renamed || cast_loaded))
             || noted_address)
         {
             continue;
         }
         out.insert(q);
+    }
+    out
+}
+
+/// `(T *)e` where `e` is a load, `*q` or `s->f`: the load.
+fn cast_load<'a>(tds: &Typedefs, rhs: &'a Expr) -> Option<&'a Rc<Expr>> {
+    match &strip_vattr(rhs).val {
+        ExprT::Cast(inner, ty)
+            if matches!(peel(tds, ty).val, TypeT::Pointer(..))
+                && matches!(strip_vattr(inner).val, ExprT::Deref(..) | ExprT::Member(..)) =>
+        {
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+/// The locals assigned once at the body's top level from a load under a
+/// pointer cast, with the load.
+fn cast_load_map(tds: &Typedefs, body: &Stmts) -> HashMap<String, Rc<Expr>> {
+    let mut t = Touched::default();
+    touch_stmts(body, &mut t);
+    let mut out = HashMap::new();
+    for st in body.iter() {
+        let StmtT::Assign(lhs, rhs) = &st.val else {
+            continue;
+        };
+        if let Some(q) = lvalue_name(lhs)
+            && t.rebound.get(&q) == Some(&1)
+            && let Some(load) = cast_load(tds, rhs)
+        {
+            out.insert(q, load.clone());
+        }
+    }
+    out
+}
+
+/// Pointer parameters the body reassigns only after the one `$scattered`
+/// hint that names them, which sits at the body's top level. Up to the
+/// hint the parameter's local holds what the caller passed, so the hint
+/// may take a snapshot of it, as for a local loaded once; every use still
+/// loads the local and is checked against the snapshot, so a use after the
+/// reassignment fails in F* rather than reaching the old object.
+fn param_snapshot_set(tds: &Typedefs, defn: &FnDefn) -> HashSet<String> {
+    let mut t = Touched::default();
+    touch_stmts(&defn.body, &mut t);
+    let declared: HashSet<String> = defn
+        .body
+        .iter()
+        .filter_map(|s| match &s.val {
+            StmtT::Decl(n, _) => Some(n.val.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut out = HashSet::new();
+    for a in &defn.decl.args {
+        let Some(n) = &a.name else {
+            continue;
+        };
+        let q = n.val.to_string();
+        if !matches!(peel(tds, &a.ty).val, TypeT::Pointer(..))
+            || declared.contains(&q)
+            || t.addressed.contains(&q)
+            || t.rebound.get(&q).is_none_or(|&k| k == 0)
+            || scattered_hints(&defn.body, &q) != 1
+        {
+            continue;
+        }
+        let Some(h) = defn.body.iter().position(|s| {
+            matches!(&s.val, StmtT::GhostStmt(code)
+                if matches!(aux_fn_kind(code), Some(AuxFnKind::Scattered))
+                    && uninit_open_arg(code).and_then(lvalue_name).as_ref() == Some(&q))
+        }) else {
+            continue;
+        };
+        let mut before = Touched::default();
+        touch_stmts(&defn.body[..h].to_vec(), &mut before);
+        if before.rebound.get(&q).is_none_or(|&k| k == 0) && !before.addressed.contains(&q) {
+            out.insert(q);
+        }
     }
     out
 }
@@ -33394,8 +33488,12 @@ fn emit_body(
         alias_snaps,
         ptr_src: ptr_source_map(&defn.body),
         byte_bases: byte_base_map(&defn.body),
-        locals_from_call: call_bound_map(&defn.body, false),
-        storage_call_locals: call_bound_map(&defn.body, true),
+        locals_from_call: call_bound_map(tds, &defn.body, false),
+        storage_call_locals: call_bound_map(tds, &defn.body, true)
+            .into_iter()
+            .chain(param_snapshot_set(tds, defn))
+            .collect(),
+        cast_loads: cast_load_map(tds, &defn.body),
         array_aliases: array_alias_map(tds, &defn.body),
         walks,
         bases,
