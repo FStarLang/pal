@@ -20553,6 +20553,17 @@ impl<'a> Body<'a> {
                             f.val
                         ));
                     }
+                    // An object the author `$scattered` is storage being
+                    // filled, as an allocated block still in pieces is: its
+                    // array field is held at the `maybe` view, each element
+                    // uninitialised until written, unless this body wrote the
+                    // whole field. Held in pieces any other way, the field is
+                    // a value, as the contract or the ghost step that broke
+                    // it up says.
+                    let maybe = self.prescattered.contains(&ff.a)
+                        && self
+                            .scatter_target(&ff.a)
+                            .is_some_and(|t| !self.scattered_set(t).contains(&ff.field));
                     return Ok(ArrayPlace {
                         addr: ff.at,
                         pn,
@@ -20560,7 +20571,7 @@ impl<'a> Body<'a> {
                         base: 0,
                         close_read: ff.close_read,
                         close_write: ff.close_write,
-                        maybe: false,
+                        maybe,
                         walk: None,
                     });
                 }
