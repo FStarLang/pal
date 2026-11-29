@@ -8007,3 +8007,24 @@ Limitations:
     snapshot -- binds its value under a fresh name where it used to emit a
     binder that was not an identifier (`scatter_member_load`,
     `scatter_gathered_join`).
+
+107. **A constant fill of a whole overlay union.** `memset(p, c, sizeof(*p))`
+    with a nonzero `c` over a structure models the structure as held
+    uninitialized, because the bytes need not encode any value of it. An
+    `_overlay` union is different: its value *is* its bytes, so the fill
+    leaves exactly `filled n c` (`Pulse.Lib.C.Palow.Bytes`: `n` bytes of `c`,
+    with no provenance), and the object must be held whole before it. The
+    emitter unfolds the union's points-to, calls `memset_fill`, and folds it
+    back at the filled bytes. Which member is live is forgotten; a later read
+    of a member decodes the filled bytes like any other overlay read, and a
+    pointer member is readable only if the bytes are shown to encode one.
+    `Machine.memset_fill` is a new trusted primitive beside `memset_zero`,
+    justified the same way: C's `memset(dst, c, n)` sets each of the `n`
+    bytes at `dst` to `(unsigned char)c` (C11 7.24.6.1), and an integer store
+    carries no provenance. The case that motivates it is a debug poison fill
+    of a whole object before it is released, so that stale contents are not
+    reused; one codebase PAL is applied to has eight of them, all whole-object
+    fills with a constant pattern. `test/memset_fill_overlay` fills, states
+    the exact bytes, and fills before a release; `test/memset_fill_overlay_bad`
+    reads the old value back after the fill and is rejected at that read.
+    A non-overlay union is still rejected (`a nonzero memset of union ...`).

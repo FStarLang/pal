@@ -28620,6 +28620,29 @@ impl<'a> Body<'a> {
                 // only when the bytes encode exactly one value of its type,
                 // and the fill is then a write of that value.
                 ExprT::MemsetFill(ty, p, byte) => {
+                    // An overlay union's value is its bytes, so the fill is
+                    // exactly what it then holds, for any byte: the object
+                    // must be held whole, and holds the filled bytes after.
+                    // Which member is live is no longer known.
+                    if let TypeT::TypeRef(TypeRefKind::Union(un)) = &peel(self.tds, ty).val
+                        && let Some(ui) = self.tds.unions.get(&*un.val)
+                        && ui.overlay
+                    {
+                        let size = ui.size;
+                        let pn = palow_name(self.tds, ty)
+                            .ok_or_else(|| format!("a nonzero `memset` of {}", describe(ty)))?;
+                        let a = self.rvalue(p)?;
+                        let u = self.fresh("u");
+                        self.active.remove(&a);
+                        self.union_values.clear();
+                        self.lines.extend([
+                            format!("with {u}. assert ({pn}_pts_to ({a}) 1.0R {u});"),
+                            format!("unfold ({pn}_pts_to ({a}) 1.0R {u});"),
+                            format!("memset_fill ({a}) {size}sz {byte}uy;"),
+                            format!("fold ({pn}_pts_to ({a}) 1.0R (filled {size} {byte}uy));"),
+                        ]);
+                        return Ok(());
+                    }
                     if !matches!(
                         &peel(self.tds, ty).val,
                         TypeT::TypeRef(TypeRefKind::Struct(..))
