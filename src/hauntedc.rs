@@ -1702,6 +1702,10 @@ pub fn process_inline_pulse(
         WitnessAntiquot {
             dollar_span: SimpleSpan,
         },
+        ArgAntiquot {
+            dollar_span: SimpleSpan,
+            body_span: SimpleSpan,
+        },
     }
 
     // Balanced parentheses: matches everything between ( and ), handling nesting.
@@ -1756,6 +1760,15 @@ pub fn process_inline_pulse(
 
     let field_antiquot =
         dollar_keyword("field").map(|(dollar_span, body_span)| RawToken::FieldAntiquot {
+            dollar_span,
+            body_span,
+        });
+
+    // `$arg(k)`: the k-th argument of the call a `pal_at_call` hint is
+    // attached to. It is text the lexer alone produces, which the emitter
+    // replaces at that call and rejects anywhere else.
+    let arg_antiquot =
+        dollar_keyword("arg").map(|(dollar_span, body_span)| RawToken::ArgAntiquot {
             dollar_span,
             body_span,
         });
@@ -1873,6 +1886,7 @@ pub fn process_inline_pulse(
         type_antiquot,
         field_antiquot,
         declare_antiquot,
+        arg_antiquot,
         unfold_uninit_antiquot,
         fold_uninit_antiquot,
         unfold_antiquot,
@@ -1941,6 +1955,22 @@ pub fn process_inline_pulse(
             }
             RawToken::WitnessAntiquot { dollar_span } => {
                 InlinePulseToken::WitnessAntiquot(code.tokens[dollar_span.start].clone())
+            }
+            RawToken::ArgAntiquot {
+                dollar_span,
+                body_span,
+            } => {
+                let ct = &code.tokens[dollar_span.start];
+                let k: String = (body_span.start..body_span.end)
+                    .map(|i| code.tokens[i].text.val.as_ref())
+                    .collect();
+                InlinePulseToken::Verbatim(CodeToken {
+                    before: ct.before,
+                    text: Ast {
+                        val: Rc::from(format!("$arg({})", k.trim()).as_str()),
+                        loc: ct.text.loc.clone(),
+                    },
+                })
             }
             RawToken::TypeAntiquot {
                 dollar_span,
