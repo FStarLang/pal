@@ -608,7 +608,11 @@ fn func_bump () (#gval_counter: erased UInt32.t)
 
 In spec position `g` reads as the contract's value `gval_g`, and `_old(g)` as
 its pre-state value. Ownership threads through calls like any other: a caller
-holding `_live(g)` hands it to the callee and gets it back.
+holding `_live(g)` hands it to the callee and gets it back. This holds for a
+function with no body, too (defined in another unit): its `_live(g)` is the
+same points-to, so its callers give `g` up for the call and know of `g`'s
+value afterwards only what its `_ensures` says (`test/global_live_extern_decl`,
+`test/global_live_extern_decl_bad`).
 
 The permission has to enter the program somewhere, and that somewhere is the
 entrypoint: `main` (or whatever the build treats as one) simply *assumes* it in
