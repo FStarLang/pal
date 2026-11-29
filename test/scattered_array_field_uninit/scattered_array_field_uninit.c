@@ -36,3 +36,23 @@ _ensures(_inline_pulse(pure ($(return) == $(v)) ** exists* (xs: Seq.seq (option 
 	r = c->ids[0];
 	return r;
 }
+
+/* The same through a pointer local loaded once, which names the same
+   storage at every use. */
+struct elem fill_loaded(_plain struct ctx **slot, struct elem v)
+_requires(_inline_pulse(exists* (c: ptr). ptr_pts_to $(slot) 1.0R c **
+	array_pts_to_uninit struct_elem_repr 8 (SizeT.v struct_elem_alignof) 4 (c +! struct_ctx_offsetof_ids)))
+_ensures(_inline_pulse(pure ($(return) == $(v)) ** exists* (c: ptr) (xs: Seq.seq (option struct_elem)).
+	ptr_pts_to $(slot) 1.0R c **
+	array_pts_to (maybe_repr struct_elem_repr 8) 8 (SizeT.v struct_elem_alignof) (c +! struct_ctx_offsetof_ids) 1.0R xs **
+	pure (Seq.length xs == 4 /\ Seq.index xs 0 == Some $(v))))
+{
+	struct elem r;
+	struct ctx *q = *slot;
+	_ghost_stmt(unfold (array_pts_to_uninit struct_elem_repr 8 (SizeT.v struct_elem_alignof) 4
+		($(q) +! struct_ctx_offsetof_ids)));
+	_ghost_stmt($scattered(struct ctx) $(q));
+	q->ids[0] = v;
+	r = q->ids[0];
+	return r;
+}
