@@ -87,6 +87,20 @@ static bool hasTopLevelBreak(const Stmt *s) {
   return false;
 }
 
+// Whether control never reaches the end of `s`: its last statement, looking
+// through nested blocks, is a `break`, `continue`, `return` or `goto`. Only
+// the plain last statement counts; an `if` whose arms both jump is not
+// recognized, which is the conservative answer.
+static bool endsInJump(const Stmt *s) {
+  while (auto *c = dyn_cast_or_null<CompoundStmt>(s)) {
+    if (c->body_empty())
+      return false;
+    s = c->body_back();
+  }
+  return s && (isa<BreakStmt>(s) || isa<ContinueStmt>(s) ||
+               isa<ReturnStmt>(s) || isa<GotoStmt>(s));
+}
+
 // The variable an lvalue such as `v`, `v.f` or `v[i].f` designates part of.
 static const VarDecl *lvalueRoot(const Expr *e) {
   while (e) {
@@ -3823,7 +3837,11 @@ public:
       auto savedIncrement = forLoopIncrement;
       forLoopIncrement = f->getInc();
       auto bodyStmts = trStmts(body);
-      if (f->getInc())
+      // The increment runs where an iteration reaches the end of the body. A
+      // body whose last statement is a jump never does (a `continue` already
+      // carries its own copy), and the increment after the jump would be
+      // dead code the verifier still has to check.
+      if (f->getInc() && !endsInJump(body))
         trStmt(bodyStmts, f->getInc());
       forLoopIncrement = savedIncrement;
 
