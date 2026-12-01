@@ -1673,7 +1673,9 @@ struct Typedefs<'a> {
 impl<'a> Typedefs<'a> {
     fn check_literal_layout(&self, name: &str) -> Result<(), String> {
         if self.sized_flex_tails.contains(name) {
-            return Err(format!("aggregate initialization does not initialize the flexible tail of {name}"));
+            return Err(format!(
+                "aggregate initialization does not initialize the flexible tail of {name}"
+            ));
         }
         Ok(())
     }
@@ -8995,7 +8997,8 @@ fn collect_structs(tu: &TranslationUnit, tds: &mut Typedefs, env: &Env) -> Vec<C
                 {
                     offsets.insert(field.clone(), off);
                     chunk.code.push_str(&format!(
-                        "let struct_{}_offsetof_{} : SizeT.t = {}sz\n", name, field, off
+                        "let struct_{}_offsetof_{} : SizeT.t = {}sz\n",
+                        name, field, off
                     ));
                 }
             }
@@ -14131,7 +14134,9 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         ExprT::FnCall(n, args) => {
             t.calls.insert(n.val.to_string());
             for (i, a) in args.iter().enumerate() {
-                if t.address_args.as_ref().and_then(|m| m.get(&*n.val))
+                if t.address_args
+                    .as_ref()
+                    .and_then(|m| m.get(&*n.val))
                     .is_some_and(|indices| indices.contains(&i))
                     && touch_address_value(a, t)
                 {
@@ -14255,6 +14260,11 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
 /// field offsets or holes they name, and whose points-to they do not (the
 /// test `pieces_named` applies to a contract).
 fn ghost_stmt_pieces(body: &Stmts) -> HashSet<String> {
+    pieces_named(&ghost_stmt_text(body))
+}
+
+/// The hand-written Pulse of a function's ghost statements, one per line.
+fn ghost_stmt_text(body: &Stmts) -> String {
     fn go(body: &Stmts, out: &mut String) {
         for s in body.iter() {
             match &s.val {
@@ -14292,7 +14302,31 @@ fn ghost_stmt_pieces(body: &Stmts) -> HashSet<String> {
     }
     let mut text = String::new();
     go(body, &mut text);
-    pieces_named(&text)
+    text
+}
+
+/// The field offsets (`struct_T_offsetof_f`) that `text` names in a clause
+/// holding an array as storage -- `array_pts_to_uninit`, or the `maybe_repr`
+/// view of one being filled -- rather than as values. A clause is the text
+/// since the previous `**`.
+fn uninit_array_offsets(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let b = text.as_bytes();
+    for (i, m) in text.match_indices("_offsetof_") {
+        let mut j = i;
+        while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') {
+            j -= 1;
+        }
+        let mut k = i + m.len();
+        while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+            k += 1;
+        }
+        let clause = &text[text[..j].rfind("**").map_or(0, |c| c + 2)..j];
+        if clause.contains("array_pts_to_uninit") || clause.contains("maybe_repr") {
+            out.insert(text[j..k].to_string());
+        }
+    }
+    out
 }
 
 fn ghost_stmt_names(body: &Stmts, out: &mut HashSet<String>) {
@@ -14929,28 +14963,37 @@ pub fn emit_palow(
             DeclT::FnDecl(d) => d,
             _ => continue,
         };
-        let positions = d.args.iter().enumerate().filter_map(|(i, a)| {
-            let name = &a.name.as_ref()?.val;
-            if !is_plain(&tds, &a.ty) {
-                return None;
-            }
-            let names = HashSet::from([name.to_string()]);
-            let formal = format!("var_{name}");
-            let used = d.requires.iter().any(|e| match &strip_vattr(e).val {
-                ExprT::InlinePulse(code, _) => code.tokens.iter().any(|token| match token {
-                    InlinePulseToken::RValueAntiquot { expr, .. }
-                    | InlinePulseToken::LValueAntiquot { expr, .. } => old_mentions(expr, &names, true),
-                    InlinePulseToken::Verbatim(t) => {
-                        t.text.val.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                            .any(|w| w == formal)
-                    }
-                    _ => true,
-                }),
-                _ => !compares_only(e, name),
-            });
-            (!used).then_some(i)
-        }).collect::<HashSet<_>>();
-        address_args.entry(d.name.val.to_string())
+        let positions = d
+            .args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let name = &a.name.as_ref()?.val;
+                if !is_plain(&tds, &a.ty) {
+                    return None;
+                }
+                let names = HashSet::from([name.to_string()]);
+                let formal = format!("var_{name}");
+                let used = d.requires.iter().any(|e| match &strip_vattr(e).val {
+                    ExprT::InlinePulse(code, _) => code.tokens.iter().any(|token| match token {
+                        InlinePulseToken::RValueAntiquot { expr, .. }
+                        | InlinePulseToken::LValueAntiquot { expr, .. } => {
+                            old_mentions(expr, &names, true)
+                        }
+                        InlinePulseToken::Verbatim(t) => t
+                            .text
+                            .val
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .any(|w| w == formal),
+                        _ => true,
+                    }),
+                    _ => !compares_only(e, name),
+                });
+                (!used).then_some(i)
+            })
+            .collect::<HashSet<_>>();
+        address_args
+            .entry(d.name.val.to_string())
             .and_modify(|prior| prior.retain(|i| positions.contains(i)))
             .or_insert(positions);
     }
@@ -16325,6 +16368,9 @@ struct Body<'a> {
     /// (`ghost_stmt_pieces`): a local pointer to one that a ghost statement
     /// names is accessed field by field.
     ghost_piece_types: HashSet<String>,
+    /// The array fields the contract or a ghost statement holds as storage
+    /// (`uninit_array_offsets`), by offset name.
+    uninit_array_fields: HashSet<String>,
     /// Checked storage assertions at an exact place: true for a split
     /// aggregate, false for a member already available as a whole cell.
     asserted_pieces: HashMap<(String, String), bool>,
@@ -17428,12 +17474,16 @@ impl<'a> Body<'a> {
                     fields: Vec::new(),
                 })
             }
-            ExprT::Var(v) if self.params.contains(&*v.val) && !self.bytes_only.contains(&*v.val) => Some(OwnPath {
-                root: Rc::new(e.clone()),
-                root_sn: sn,
-                union: None,
-                fields: Vec::new(),
-            }),
+            ExprT::Var(v)
+                if self.params.contains(&*v.val) && !self.bytes_only.contains(&*v.val) =>
+            {
+                Some(OwnPath {
+                    root: Rc::new(e.clone()),
+                    root_sn: sn,
+                    union: None,
+                    fields: Vec::new(),
+                })
+            }
             ExprT::Member(base, f) => {
                 if let Some(p) = self.own_union_root(base, &f.val, &sn) {
                     return Some(p);
@@ -18263,13 +18313,19 @@ impl<'a> Body<'a> {
             && (((self
                 .place_path(e)
                 .is_some_and(|k| self.asserted_pieces.get(&k) == Some(&false))
-                || (self.spliced_own && self.inside_layout_field(base)
-                    && self.field_ty(base, f).is_ok_and(|t| scalar_shape(self.tds, &t).is_some())))
+                || (self.spliced_own
+                    && self.inside_layout_field(base)
+                    && self
+                        .field_ty(base, f)
+                        .is_ok_and(|t| scalar_shape(self.tds, &t).is_some())))
                 && self.struct_of(base).is_ok_and(|(sn, ty)| {
                     bitfield_at(self.tds, &ty, &f.val.to_string()).is_none()
                         && !self.unaligned_field(&sn, &f.val.to_string())
-                })) || (self.spliced_own
-                    && self.layout_field(base, f).is_some_and(|(_, aligned)| aligned)))
+                }))
+                || (self.spliced_own
+                    && self
+                        .layout_field(base, f)
+                        .is_some_and(|(_, aligned)| aligned)))
             && let ty = self.ty_of(e)?
             && let Some(pn) = palow_name(self.tds, &ty)
         {
@@ -18438,7 +18494,12 @@ impl<'a> Body<'a> {
                 let TypeT::TypeRef(TypeRefKind::Struct(sn)) = &peel(self.tds, &bty).val else {
                     return None;
                 };
-                let storage = self.tds.structs.get(&*sn.val)?.fields.iter()
+                let storage = self
+                    .tds
+                    .structs
+                    .get(&*sn.val)?
+                    .fields
+                    .iter()
                     .find(|field| *field.name == *bf.unit)?;
                 Some((base.as_ref(), storage.offset, bf.unit_pn(), bf.pos.clone()))
             })
@@ -18559,7 +18620,11 @@ impl<'a> Body<'a> {
                 return Ok(None);
             };
             if let TypeT::TypeRef(TypeRefKind::Union(un)) = &peel(self.tds, &bty).val {
-                let name = un.val.strip_suffix("__island").unwrap_or(&un.val).to_string();
+                let name = un
+                    .val
+                    .strip_suffix("__island")
+                    .unwrap_or(&un.val)
+                    .to_string();
                 if island_member(self.tds, &name).is_some()
                     && matches!(self.clone().overlay_leaf(&b, false),
                                 Ok(Some(ref fo)) if fo.pn.ends_with("__island"))
@@ -18595,7 +18660,11 @@ impl<'a> Body<'a> {
         let t = self.fresh(&steps[steps.len() - 1].1.val.to_string());
         self.lines.push(format!(
             "let {} = (Union_{}_{}?.v {}){};",
-            t, u, m0, v, proj.concat()
+            t,
+            u,
+            m0,
+            v,
+            proj.concat()
         ));
         Ok(Some(t))
     }
@@ -19108,7 +19177,8 @@ impl<'a> Body<'a> {
         let ty = self.field_ty(base, f).ok()?;
         let (_, align) = self.tds.aggregate_layout(&format!("struct {}", n.val))?;
         let aligned = scalar_shape(self.tds, &ty).is_some()
-            && palow_alignof(self.tds, &ty).is_some_and(|a| a != 0 && off % a == 0 && align % a == 0);
+            && palow_alignof(self.tds, &ty)
+                .is_some_and(|a| a != 0 && off % a == 0 && align % a == 0);
         Some((offset, aligned))
     }
 
@@ -19204,8 +19274,7 @@ impl<'a> Body<'a> {
             // values, and the read needs that field's points-to and nothing
             // more. Focusing it instead would need the whole object to be a
             // value, which it may never be -- a field nobody wrote.
-            if !self.scattered_set(target).contains(&*f.val) && !self.prescattered.contains(&ff.a)
-            {
+            if !self.scattered_set(target).contains(&*f.val) && !self.prescattered.contains(&ff.a) {
                 return None;
             }
             return Some(Focus {
@@ -19658,7 +19727,9 @@ impl<'a> Body<'a> {
         if !writing
             && matches!(strip_vattr(base).val, ExprT::Member(_, _))
             && self.struct_of(base).is_ok()
-            && self.place_path(base).is_some_and(|k| self.asserted_pieces.get(&k) == Some(&false))
+            && self
+                .place_path(base)
+                .is_some_and(|k| self.asserted_pieces.get(&k) == Some(&false))
         {
             return Ok((self.addr_only(base)?, Vec::new(), Vec::new()));
         }
@@ -20554,13 +20625,16 @@ impl<'a> Body<'a> {
                         ));
                     }
                     // An object the author `$scattered` is storage being
-                    // filled, as an allocated block still in pieces is: its
-                    // array field is held at the `maybe` view, each element
+                    // filled, as an allocated block still in pieces is: an
+                    // array field the contract or a ghost step holds as
+                    // storage is at the `maybe` view, each element
                     // uninitialised until written, unless this body wrote the
-                    // whole field. Held in pieces any other way, the field is
-                    // a value, as the contract or the ghost step that broke
-                    // it up says.
+                    // whole field. Any other array field holds values, as the
+                    // contract or the ghost step that broke it up says.
                     let maybe = self.prescattered.contains(&ff.a)
+                        && self
+                            .uninit_array_fields
+                            .contains(&format!("{}_offsetof_{}", ff.sn, ff.field))
                         && self
                             .scatter_target(&ff.a)
                             .is_some_and(|t| !self.scattered_set(t).contains(&ff.field));
@@ -22197,7 +22271,13 @@ impl<'a> Body<'a> {
         // order and supplied C's implicit tail. Do not make F* count a
         // potentially very large list for a uniform zero byte array.
         if let Some((leaf, len)) = flat_array(self.tds, ty)
-            && matches!(peel(self.tds, leaf).val, TypeT::Int { signed: false, width: 8 })
+            && matches!(
+                peel(self.tds, leaf).val,
+                TypeT::Int {
+                    signed: false,
+                    width: 8
+                }
+            )
             && vs.len() as u64 == len
             && vs.iter().all(|v| v == "0uy")
         {
@@ -22411,7 +22491,9 @@ impl<'a> Body<'a> {
                         .ok_or_else(|| format!("`{}` has an unsupported type", v.val))?;
                     let t = self.fresh(&v.val);
                     self.lines.push(format!("let {} = {}_read {};", t, pn, a));
-                    if pn == "ptr" && let Some(base) = self.snapshot_base(&a) {
+                    if pn == "ptr"
+                        && let Some(base) = self.snapshot_base(&a)
+                    {
                         self.lines.push(format!("assert (pure ({t} == {base}));"));
                         return Ok(base);
                     }
@@ -22724,10 +22806,16 @@ impl<'a> Body<'a> {
                         n.val
                     ));
                 }
-                let member_ty = self.tds.unions.get(&*n.val)
+                let member_ty = self
+                    .tds
+                    .unions
+                    .get(&*n.val)
                     .and_then(|u| u.members.iter().find(|f| f.name == *m.val))
-                    .ok_or_else(|| format!("an unknown union initializer member {}.{}", n.val, m.val))?
-                    .ty.clone();
+                    .ok_or_else(|| {
+                        format!("an unknown union initializer member {}.{}", n.val, m.val)
+                    })?
+                    .ty
+                    .clone();
                 // No array-to-pointer conversion: this is the value of
                 // the selected member, just as for a struct initializer.
                 let v = self.init_value(&member_ty, e)?;
@@ -25943,7 +26031,8 @@ impl<'a> Body<'a> {
                 && matches!(&lhs.val, ExprT::Member(base, _) if self.in_pieces(base)
                     && self.union_of(base).is_none())
                 && pn.starts_with("struct_")
-                && !f.unaligned && f.bits.is_none()
+                && !f.unaligned
+                && f.bits.is_none()
                 && f.write_fn == format!("{pn}_write");
             self.lines.extend(f.open_write.iter().cloned());
             match &f.bits {
@@ -25960,7 +26049,9 @@ impl<'a> Body<'a> {
                     self.lines
                         .push(format!("{} {} {};", f.write_fn, f.at, pos.put(&u, &value)));
                 }
-                None if member_first => self.lines.push(format!("{pn}_write_uninit {} {};", f.at, value)),
+                None if member_first => self
+                    .lines
+                    .push(format!("{pn}_write_uninit {} {};", f.at, value)),
                 None => self
                     .lines
                     .push(format!("{} {} {};", f.write_fn, f.at, value)),
@@ -27483,13 +27574,15 @@ impl<'a> Body<'a> {
     // byte store like any other value (`overlay_leaf`): it needs no arm on the
     // path to be readable, where focusing member by member does.
     fn overlay_island_store(&self, lhs: &Expr) -> bool {
-        let island = self.ty_of(lhs).is_ok_and(|t| match &peel(self.tds, &t).val {
-            TypeT::TypeRef(TypeRefKind::Union(u)) => u
-                .val
-                .strip_suffix("__island")
-                .is_some_and(|o| island_member(self.tds, o).is_some()),
-            _ => false,
-        });
+        let island = self
+            .ty_of(lhs)
+            .is_ok_and(|t| match &peel(self.tds, &t).val {
+                TypeT::TypeRef(TypeRefKind::Union(u)) => u
+                    .val
+                    .strip_suffix("__island")
+                    .is_some_and(|o| island_member(self.tds, o).is_some()),
+                _ => false,
+            });
         island && matches!(self.clone().overlay_leaf(lhs, true), Ok(Some(_)))
     }
 
@@ -28442,10 +28535,14 @@ impl<'a> Body<'a> {
                 // before it lands somewhere its original column means nothing.
                 let hint = flatten_fragment(t?.trim())?;
                 if let Some(contract) = hint.strip_prefix("pal_next_if ") {
-                    if !contract.starts_with("requires ") || !contract.contains(" ensures ")
+                    if !contract.starts_with("requires ")
+                        || !contract.contains(" ensures ")
                         || self.next_if_contract.is_some()
                     {
-                        return Err("expected one requires/ensures contract for the next conditional".into());
+                        return Err(
+                            "expected one requires/ensures contract for the next conditional"
+                                .into(),
+                        );
                     }
                     self.next_if_contract = Some(contract.to_string());
                     return Ok(());
@@ -28854,7 +28951,10 @@ impl<'a> Body<'a> {
                             && !slot.init
                             && then.prescattered.contains(&slot.addr)
                             && els.prescattered.contains(&slot.addr)
-                            && !then.nested_scatter.values().any(|(a, _, _)| *a == slot.addr)
+                            && !then
+                                .nested_scatter
+                                .values()
+                                .any(|(a, _, _)| *a == slot.addr)
                             && !els.nested_scatter.values().any(|(a, _, _)| *a == slot.addr)
                         {
                             let common: BTreeSet<String> = then.scattered[i]
@@ -29194,7 +29294,12 @@ impl<'a> Body<'a> {
                             || has_loop(else_branch)
                             || self.writes_walked(then_branch)
                             || self.writes_walked(else_branch)
-                            || branches_on_return(cond, then_branch, else_branch, &stmts[i + 1..]))
+                            || branches_on_return(
+                                cond,
+                                then_branch,
+                                else_branch,
+                                &stmts[i + 1..],
+                            ))
                         && copyable_tail(then_branch, else_branch, &stmts[i + 1..])) =>
                 {
                     self.active.clear();
@@ -29599,7 +29704,8 @@ impl<'a> Body<'a> {
     /// on its own.
     fn drop_seeded(&mut self, mark: usize) {
         for (addr, pre, post, g) in self.seeded.split_off(mark) {
-            self.lines.push(Self::drop_line(&self.laundered, &g, &addr, &pre, &post));
+            self.lines
+                .push(Self::drop_line(&self.laundered, &g, &addr, &pre, &post));
         }
     }
 
@@ -29608,7 +29714,13 @@ impl<'a> Body<'a> {
     /// to inference -- but only the address: with two validities in context,
     /// `_ _ _` matches neither, while the pre and post it was seeded at are
     /// still the target's own and pick it out.
-    fn drop_line(laundered: &HashSet<String>, g: &str, addr: &str, pre: &str, post: &str) -> String {
+    fn drop_line(
+        laundered: &HashSet<String>,
+        g: &str,
+        addr: &str,
+        pre: &str,
+        post: &str,
+    ) -> String {
         if laundered.contains(g) {
             format!("drop_is_valid _ {} {};", pre, post)
         } else {
@@ -29696,7 +29808,8 @@ impl<'a> Body<'a> {
                 if self.post_valid.contains(&g) {
                     continue;
                 }
-                self.lines.push(Self::drop_line(&self.laundered, &g, &addr, &pre, &post));
+                self.lines
+                    .push(Self::drop_line(&self.laundered, &g, &addr, &pre, &post));
             }
         }
         // An `_out` array was handed over as storage and has to leave as a
@@ -30923,7 +31036,9 @@ fn compares_only(e: &Expr, v: &str) -> bool {
         ExprT::BinOp(BinOp::LogAnd | BinOp::LogOr | BinOp::Implies, a, b) => {
             compares_only(a, v) && compares_only(b, v)
         }
-        ExprT::BinOp(BinOp::Eq, a, b) => [a, b].iter().all(|x| is_v(x) || !old_mentions(x, &names, true)),
+        ExprT::BinOp(BinOp::Eq, a, b) => [a, b]
+            .iter()
+            .all(|x| is_v(x) || !old_mentions(x, &names, true)),
         _ => !old_mentions(e, &names, true),
     }
 }
@@ -33186,8 +33301,8 @@ fn emit_body(
                 && let Some(src) = lvalue_name(p)
                 && sig.pieces.contains(&src)
                 && let Ok(link) = env.infer_expr(rhs)
-                && let Some(target) = pointee(tds, peel(tds, &link.to_rc()))
-                    .and_then(|t| palow_name(tds, t))
+                && let Some(target) =
+                    pointee(tds, peel(tds, &link.to_rc())).and_then(|t| palow_name(tds, t))
                 && let Ok(node) = env.infer_expr(base)
                 && palow_name(tds, &node.to_rc()).as_ref() == Some(&target)
             {
@@ -33252,6 +33367,11 @@ fn emit_body(
         pieces: &pieces,
         piece_types: &sig.piece_types,
         ghost_piece_types: ghost_stmt_pieces(&defn.body),
+        uninit_array_fields: uninit_array_offsets(&format!(
+            "{}\n{}",
+            sig.decl,
+            ghost_stmt_text(&defn.body)
+        )),
         asserted_pieces: HashMap::new(),
         asserted_uninit: HashSet::new(),
         guarded: &sig.guarded,
@@ -33553,10 +33673,19 @@ pub(crate) fn may_exit(stmts: &Stmts) -> bool {
 
 // A direct or nested conditional may leave an output initialized only on
 // success. Carry the actual return read into each path rather than joining.
-fn branches_on_return(cond: &Expr, then_branch: &Stmts, else_branch: &Stmts, after: &[Rc<Stmt>]) -> bool {
+fn branches_on_return(
+    cond: &Expr,
+    then_branch: &Stmts,
+    else_branch: &Stmts,
+    after: &[Rc<Stmt>],
+) -> bool {
     let [ret] = after else { return false };
-    let StmtT::Return(Some(e)) = &ret.val else { return false };
-    let Some(name) = lvalue_name(e) else { return false };
+    let StmtT::Return(Some(e)) = &ret.val else {
+        return false;
+    };
+    let Some(name) = lvalue_name(e) else {
+        return false;
+    };
     lvalue_name(cond).as_ref() == Some(&name)
         || [then_branch, else_branch].iter().all(|arm| {
             matches!(arm.last().map(|s| &s.val), Some(StmtT::If { cond, .. })
