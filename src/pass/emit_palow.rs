@@ -18747,7 +18747,11 @@ impl<'a> Body<'a> {
                 return Ok(None);
             };
             if let TypeT::TypeRef(TypeRefKind::Union(un)) = &peel(self.tds, &bty).val {
-                let name = un.val.strip_suffix("__island").unwrap_or(&un.val).to_string();
+                let name = un
+                    .val
+                    .strip_suffix("__island")
+                    .unwrap_or(&un.val)
+                    .to_string();
                 if island_member(self.tds, &name).is_some()
                     && matches!(self.clone().overlay_leaf(&b, false),
                                 Ok(Some(ref fo)) if fo.pn.ends_with("__island"))
@@ -18783,7 +18787,11 @@ impl<'a> Body<'a> {
         let t = self.fresh(&steps[steps.len() - 1].1.val.to_string());
         self.lines.push(format!(
             "let {} = (Union_{}_{}?.v {}){};",
-            t, u, m0, v, proj.concat()
+            t,
+            u,
+            m0,
+            v,
+            proj.concat()
         ));
         Ok(Some(t))
     }
