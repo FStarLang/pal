@@ -27145,7 +27145,11 @@ impl<'a> Body<'a> {
             // says its lifetime has ended.
             let released = self.lines.len();
             self.release_from(mark);
-            self.forget_loop_storage()?;
+            // A body that always leaves has given its storage back at each
+            // jump; the closing brace is not reached.
+            if !exits(&folded) {
+                self.forget_loop_storage()?;
+            }
             if SPLIT_INVARIANTS.load(std::sync::atomic::Ordering::Relaxed)
                 && !contract
                 && !self.diverged

@@ -89,6 +89,20 @@ static bool hasTopLevelBreak(const Stmt *s) {
   return false;
 }
 
+// Whether control never reaches the end of `s`: its last statement, looking
+// through nested blocks, is a `break`, `continue`, `return` or `goto`. Only
+// the plain last statement counts; an `if` whose arms both jump is not
+// recognized, which is the conservative answer.
+static bool endsInJump(const Stmt *s) {
+  while (auto *c = dyn_cast_or_null<CompoundStmt>(s)) {
+    if (c->body_empty())
+      return false;
+    s = c->body_back();
+  }
+  return s && (isa<BreakStmt>(s) || isa<ContinueStmt>(s) ||
+               isa<ReturnStmt>(s) || isa<GotoStmt>(s));
+}
+
 // The variable an lvalue such as `v`, `v.f` or `v[i].f` designates part of.
 static const VarDecl *lvalueRoot(const Expr *e) {
   while (e) {
@@ -3177,9 +3191,13 @@ public:
         body = attrBody->getSubStmt();
       }
       auto savedIncrement = forLoopIncrement;
+      // A `break` in a loop body exits the loop, even inside a switch.
+      auto savedSwitchBreakForLoop = switchBreakId;
+      switchBreakId = nullptr;
       forLoopIncrement = nullptr;
       auto bodyStmts = trStmts(body);
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
       return stmts.push(mk_while(loc.clone(), trRValue(w->getCond()),
                                  std::move(invs), std::move(reqs),
                                  std::move(enss), std::move(bodyStmts)));
@@ -3382,9 +3400,13 @@ public:
         // Build body: original_body; first = false; cont = cond;
         auto bodyStmts = Vec<Rc<ir::Stmt>>::new_();
         auto savedIncrement = forLoopIncrement;
+        // A `break` in a loop body exits the loop, even inside a switch.
+        auto savedSwitchBreakForLoop = switchBreakId;
+        switchBreakId = nullptr;
         forLoopIncrement = nullptr;
         trStmt(bodyStmts, body);
         forLoopIncrement = savedIncrement;
+        switchBreakId = savedSwitchBreakForLoop;
         bodyStmts.push(mk_assign(loc.clone(),
                                  mk_lvalue_var(loc.clone(), firstId.clone()),
                                  mk_bool_lit(loc.clone(), false)));
@@ -3438,9 +3460,13 @@ public:
                                mk_lvalue_var(loc.clone(), firstId.clone()),
                                mk_bool_lit(loc.clone(), false)));
       auto savedIncrement = forLoopIncrement;
+      // A `break` in a loop body exits the loop, even inside a switch.
+      auto savedSwitchBreakForLoop = switchBreakId;
+      switchBreakId = nullptr;
       forLoopIncrement = nullptr;
       trStmt(bodyStmts, body);
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
 
       return stmts.push(mk_while(std::move(loc), std::move(whileCond),
                                  std::move(invs), std::move(reqs),
@@ -3797,11 +3823,22 @@ public:
       }
 
       auto savedIncrement = forLoopIncrement;
+
+      // A `break` in a loop body exits the loop, even inside a switch.
+
+      auto savedSwitchBreakForLoop = switchBreakId;
+
+      switchBreakId = nullptr;
       forLoopIncrement = f->getInc();
       auto bodyStmts = trStmts(body);
-      if (f->getInc())
+      // The increment runs where an iteration reaches the end of the body. A
+      // body whose last statement is a jump never does (a `continue` already
+      // carries its own copy), and the increment after the jump would be
+      // dead code the verifier still has to check.
+      if (f->getInc() && !endsInJump(body))
         trStmt(bodyStmts, f->getInc());
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
 
       return stmts.push(mk_while(loc.clone(), std::move(cond), std::move(invs),
                                  std::move(reqs), std::move(enss),
