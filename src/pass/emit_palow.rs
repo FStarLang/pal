@@ -16652,6 +16652,12 @@ struct Body<'a> {
     /// its arms may write. Every other slot keeps the value it holds at the
     /// `if`, bound by a `with` just before it.
     join_written: Option<HashSet<String>>,
+    /// Proof annotation for the next lowered conditional; useful when the
+    /// conditional comes from a C initializer rather than a statement with
+    /// an `_ensures` of its own. Both arms must establish the clause.
+    next_if_contract: Option<String>,
+    // Only annotated arms opt into cut points for unrolled overlay writes.
+    checkpoint_overlay_writes: bool,
     /// While reading through a walked pointer whose pointee is the element
     /// type at the other signedness (`walk_sign_view`).
     sign_view: bool,
@@ -21151,7 +21157,9 @@ impl<'a> Body<'a> {
             _ => return,
         };
         let ExprT::Var(name) = &strip_vattr(&place).val else {
-            if matches!(strip_vattr(&place).val, ExprT::Deref(_))
+            // An assertion on &base.field names the storage of that
+            // field, not the containing object. Keep its structural key.
+            if matches!(strip_vattr(&place).val, ExprT::Deref(_) | ExprT::Member(..))
                 && self
                     .ty_of(&place)
                     .is_ok_and(|ty| palow_name(self.tds, &ty).as_deref() == Some(pn.as_str()))
@@ -22274,6 +22282,22 @@ impl<'a> Body<'a> {
         }
         let mut vs = Vec::new();
         self.init_flat(ty, e, &mut vs)?;
+        // init_flat has already evaluated the initializers in storage
+        // order and supplied C's implicit tail. Do not make F* count a
+        // potentially very large list for a uniform zero byte array.
+        if let Some((leaf, len)) = flat_array(self.tds, ty)
+            && matches!(
+                peel(self.tds, leaf).val,
+                TypeT::Int {
+                    signed: false,
+                    width: 8
+                }
+            )
+            && vs.len() as u64 == len
+            && vs.iter().all(|v| v == "0uy")
+        {
+            return Ok(format!("(Seq.create {len} 0uy)"));
+        }
         Ok(format!("(Seq.seq_of_list [{}])", vs.join("; ")))
     }
 
@@ -22780,10 +22804,19 @@ impl<'a> Body<'a> {
                         n.val
                     ));
                 }
-                if !self.tds.unions.contains_key(&*n.val) {
-                    return Err(format!("an initialiser for union {}", n.val));
-                }
-                let v = self.rvalue(e)?;
+                let member_ty = self
+                    .tds
+                    .unions
+                    .get(&*n.val)
+                    .and_then(|u| u.members.iter().find(|f| f.name == *m.val))
+                    .ok_or_else(|| {
+                        format!("an unknown union initializer member {}.{}", n.val, m.val)
+                    })?
+                    .ty
+                    .clone();
+                // No array-to-pointer conversion: this is the value of
+                // the selected member, just as for a struct initializer.
+                let v = self.init_value(&member_ty, e)?;
                 Ok(format!("(Union_{}_{} {})", n.val, m.val, v))
             }
             ExprT::IntLit(n, ty) => int_literal(self.tds, n, ty),
@@ -26052,6 +26085,16 @@ impl<'a> Body<'a> {
         if matches!(lhs.val, ExprT::Member(..) | ExprT::Index(..)) {
             let before = self.own_before_write(lhs);
             let f = self.access(lhs, true)?;
+            // Only the aligned whole-struct field of a parent already in
+            // pieces. Keep ordinary addressing (including actual pointer
+            // loads), never initialize an entire parent or a bit-field unit.
+            let member_first = initialising
+                && matches!(&lhs.val, ExprT::Member(base, _) if self.in_pieces(base)
+                    && self.union_of(base).is_none())
+                && pn.starts_with("struct_")
+                && !f.unaligned
+                && f.bits.is_none()
+                && f.write_fn == format!("{pn}_write");
             self.lines.extend(f.open_write.iter().cloned());
             match &f.bits {
                 // Storing into a bit-field is a read, a substitution and a
@@ -26067,6 +26110,9 @@ impl<'a> Body<'a> {
                     self.lines
                         .push(format!("{} {} {};", f.write_fn, f.at, pos.put(&u, &value)));
                 }
+                None if member_first => self
+                    .lines
+                    .push(format!("{pn}_write_uninit {} {};", f.at, value)),
                 None => self
                     .lines
                     .push(format!("{} {} {};", f.write_fn, f.at, value)),
@@ -27303,6 +27349,19 @@ impl<'a> Body<'a> {
                         "{repr} {} {} {}_alignof {i}sz {off}",
                         ap.addr, ap.esize, ap.pn
                     );
+                    // An uninitialized field starts with an existential sequence
+                    // of its declared length. Carry the established prefix
+                    // through each real write without nesting concrete values.
+                    let slots = if ap.maybe && self.checkpoint_overlay_writes {
+                        let slots = format!("overlay_slots{}_{}", self.tmp, i);
+                        self.lines.push(format!(
+                            "with {slots}. assert (array_pts_to {repr} (SizeT.v {}) (SizeT.v {}_alignof) {} 1.0R {slots});",
+                            ap.esize, ap.pn, ap.addr
+                        ));
+                        Some(slots)
+                    } else {
+                        None
+                    };
                     self.lines.push(format!("array_focus {args};"));
                     if ap.maybe {
                         self.lines.push(format!(
@@ -27315,12 +27374,24 @@ impl<'a> Body<'a> {
                         self.lines.push(format!("{}_forget {at};", ap.pn));
                     }
                     self.write_literal_storage(elem, &v, &at)?;
+                    if let Some(ref slots) = slots {
+                        self.lines.push(format!(
+                            "with {slots}_value. assert ({}_pts_to {at} 1.0R {slots}_value);",
+                            ap.pn
+                        ));
+                    }
                     self.lines.push(format!("{}_to_elem {at};", ap.pn));
                     if ap.maybe {
                         self.lines
                             .push(format!("elem_maybe_put {}_repr {} {at};", ap.pn, ap.esize));
                     }
                     self.lines.push(format!("array_unfocus {args};"));
+                    if let Some(slots) = slots {
+                        self.lines.push(format!(
+                            "Pulse.Lib.C.Palow.ArrayCheckpoint.seal {}_repr {} {} {}_alignof {n} {i}sz {slots} #{slots}_value;",
+                            ap.pn, ap.addr, ap.esize, ap.pn
+                        ));
+                    }
                 }
                 self.lines.extend(ap.close_write);
                 self.lines.append(&mut self.pending_close);
@@ -28579,8 +28650,21 @@ impl<'a> Body<'a> {
                 // emitted fragment gets the statement's indent, so a hint the
                 // author wrote across several lines has to become one line
                 // before it lands somewhere its original column means nothing.
-                self.lines
-                    .push(format!("{};", flatten_fragment(t?.trim())?));
+                let hint = flatten_fragment(t?.trim())?;
+                if let Some(contract) = hint.strip_prefix("pal_next_if ") {
+                    if !contract.starts_with("requires ")
+                        || !contract.contains(" ensures ")
+                        || self.next_if_contract.is_some()
+                    {
+                        return Err(
+                            "expected one requires/ensures contract for the next conditional"
+                                .into(),
+                        );
+                    }
+                    self.next_if_contract = Some(contract.to_string());
+                    return Ok(());
+                }
+                self.lines.push(format!("{};", hint));
                 Ok(())
             }
             StmtT::Return(None) => Ok(()),
@@ -28797,6 +28881,10 @@ impl<'a> Body<'a> {
             } => {
                 // Either arm may make a different member live, and the two
                 // arms need not agree, so nothing survives the join.
+                let source_contract = self.next_if_contract.take();
+                if source_contract.is_some() && !ensures.is_empty() {
+                    return Err("competing conditional proof annotations".into());
+                }
                 self.active.clear();
                 // A `_ensures` that says only what is live needs no
                 // translation: Pulse computes the join of an `if` itself, so
@@ -28884,6 +28972,8 @@ impl<'a> Body<'a> {
                 if let Some((p, _)) = pt.as_ref().filter(|_| pt_live_then) {
                     self.unguarded.push(p.clone());
                 }
+                let outer_checkpoints = self.checkpoint_overlay_writes;
+                self.checkpoint_overlay_writes |= source_contract.is_some();
                 let then = self.branch(then_branch);
                 if pt.is_some() && pt_live_then {
                     self.unguarded.pop();
@@ -28908,6 +28998,7 @@ impl<'a> Body<'a> {
                     self.unguarded.push(p.clone());
                 }
                 let els = self.branch(else_branch);
+                self.checkpoint_overlay_writes = outer_checkpoints;
                 if pt.is_some() && !pt_live_then {
                     self.unguarded.pop();
                 }
@@ -29094,6 +29185,9 @@ impl<'a> Body<'a> {
                     None
                 };
                 self.lines.push(format!("if ({})", c));
+                if let Some(contract) = &source_contract {
+                    self.lines.push(format!("  {contract}"));
+                }
                 if let Some(j) = join {
                     self.lines.push(format!("  ensures {}", j));
                 }
@@ -29142,7 +29236,7 @@ impl<'a> Body<'a> {
                 // `if`'s arm, or of a loop body -- as two postconditions for
                 // one statement. A unit after it is the tail instead, checked
                 // against the outer expectation from the `if`'s own.
-                if pure_join || states_own {
+                if pure_join || states_own || source_contract.is_some() {
                     self.lines.push("();".to_string());
                 }
                 for (addr, key) in fps {
@@ -33685,6 +33779,8 @@ fn emit_body(
         break_flag: None,
         frame_slots: Vec::new(),
         join_written: None,
+        next_if_contract: None,
+        checkpoint_overlay_writes: false,
         sign_view: false,
         divergent_fns,
         blocks: Vec::new(),
@@ -33815,6 +33911,9 @@ fn emit_body(
     }
 
     b.rest(&defn.body)?;
+    if b.next_if_contract.is_some() {
+        return Err("unused next conditional proof annotation".into());
+    }
     Ok(TranslatedBody {
         lines: b.lines,
         divergent: b.divergent,
