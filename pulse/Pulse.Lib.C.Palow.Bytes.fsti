@@ -52,13 +52,6 @@ let zero_byte : byte = { value = Some 0uy; prov = None }
 
 let zeroed (n: nat) : b:bytes { len b == n } = Seq.create n zero_byte
 
-(* Every byte set to `c`, with no provenance: what `memset` with a constant
-   leaves behind. Unlike `zeroed` it says nothing about what any type reads
-   back from it; it is the bytes, for a client that reads them as bytes. *)
-let fill_byte (c: U8.t) : byte = { value = Some c; prov = None }
-
-let filled (n: nat) (c: U8.t) : b:bytes { len b == n } = Seq.create n (fill_byte c)
-
 (* ---------------------------------------------------------------------------
    Pointwise predicates
    --------------------------------------------------------------------------- *)
@@ -111,11 +104,6 @@ let zeroed_slice (n: nat) (i: nat) (j: nat { i <= j /\ j <= n })
   : Lemma (slice (zeroed n) i j == zeroed (j - i))
           [SMTPat (slice (zeroed n) i j)]
   = Seq.lemma_eq_elim (slice (zeroed n) i j) (zeroed (j - i))
-
-let filled_slice (n: nat) (c: U8.t) (i: nat) (j: nat { i <= j /\ j <= n })
-  : Lemma (slice (filled n c) i j == filled (j - i) c)
-          [SMTPat (slice (filled n c) i j)]
-  = Seq.lemma_eq_elim (slice (filled n c) i j) (filled (j - i) c)
 
 let slice_append (b: bytes) (i: nat { i <= len b })
   : Lemma (append (slice b 0 i) (slice b i (len b)) == b)

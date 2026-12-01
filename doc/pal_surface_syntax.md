@@ -123,6 +123,7 @@ fn func_f (var_x: ptr) (#val_x: erased T)
 | `_array T *x` / `T x[]`   | `array_pts_to T_repr <size> (SizeT.v T_alignof) var_x 1.0R val_x`, `val_x : Seq.seq T` |
 | `_arrayptr T *x`          | nothing: a pointer into an array owned elsewhere (stated by hand, see `test/arrayptrs`) |
 | `_cursor T **x`           | `ptr_pts_to var_x 1.0R var_x__arr` plus `unless_null var_x__arr (array_pts_to ... var_x__arr 1.0R val_x__arr)`: `*x` is null or points into an array the function owns for the call (see below) |
+| `_cursor_from(s) T **x`   | as `_cursor`, but the slot is `null_or var_s (ptr_pts_to var_x 1.0R var_x__arr) (ptr_pts_to_uninit var_x)` on entry and the array starts at `s` when `s` is not null (see below) |
 | `struct s x` (by value)   | `struct_s_own var_x 1.0R own_x` when `struct s` has owned pointer fields |
 | `_core_ref T *f` (a field)| nothing: a non-owning back-pointer, left out of the struct's `_own` |
 
@@ -133,6 +134,8 @@ fn func_f (var_x: ptr) (#val_x: erased T)
 The body may dereference a `_nullable` parameter only where a null test on it has settled that it is not null: in the matching arm of `if (p)`, `if (p != NULL)` or `if (!p) return ...;`, of `p ? ... : ...`, or on the right of `p && ...` / `p == NULL || ...`. The translation opens the guard there (`elim_unless_null`) and closes it again where the arm ends. A contract still cannot mention `*p` of a `_nullable T *p`, and a `_refine` behind the guard keeps the body from opening it. A `_nullable _array` parameter's contents and length (`a[k]`, `a._length`) can be named; each clause that does is read under `a != 0`.
 
 `_cursor T **x` is an in/out position in a terminated array, as in `strsep(char **str, ...)`: `*x` is null or points at the start of an array the function owns for the call, and the function may store back a pointer into that array, or null. In the contract `*x` is the incoming pointer, `(*x)[k]` / `(*x)._length` the array's entry contents and length (in an `_ensures` written `_old((*x)[k])`), and `_old(*x)[k]` its contents at exit. In an `_ensures`, `*x` is the outgoing pointer: it can be compared with null and measured from the incoming one, `*x - _old(*x)`. `(*x)[k]` in an `_ensures` is rejected, since `*x` may have moved. The body reads `*x` into a local, tests it for null, and walks, reads and writes the array through it like an `_array` parameter (`test/cursor_strsep`). The parameter must be a plain `T **`, and callers of a function with a `_cursor` parameter are not supported yet.
+
+`_cursor_from(s) T **x` is a `_cursor` that starts at the parameter `s` (a `_nullable _array T *s`) when `s` is not null, and at the incoming `*x` when it is, as in `strtok_r(char *s, const char *sep, char **p)`. With `s` not null `*x` need not be initialised on entry and is not read; the function stores the cursor there. In the contract `_old(*x)` (and `*x` in a `_requires`) is that starting point, `s` or the incoming `*x`, and the clauses are otherwise those of a `_cursor`: a `_requires` on `*x` (a terminator, a length bound) is about `s`'s array when `s` is not null. The body may test `s`, assign `s = *x`, and write `**x` and `*(*x)++ = 0` (`test/cursor_strtok`, `test/cursor_strtok_bad`). `return - _old(*x)` is the returned pointer's position in the cursor's array, so a contract can name where the token starts: `_exists(size_t l0 = return - _old(*x), ...)`.
 
 Beyond ownership, the user typically also wants to constrain values. PAL provides the following annotations for adding extra contract clauses:
 
@@ -148,6 +151,7 @@ Inside any of these predicates the following spec-only constructs are available:
 - `_old(x)` — value of `x` at function entry.
 - `*p`, `p->f`, `a[i]` — the value behind a pointer, read off the contract's existential (`val_p`, `(val_p).fld_f`, `Seq.index val_a i`); no read is performed.
 - `_exists(T i = w, p)` — an existential with a named witness: it means `_exists(T i, i == w && p)`, and is emitted as `p` with `i` bound to `w` (plus the range condition that makes `w` a `T`), so the solver need not find the instance itself. Any `_exists` whose body has a conjunct `i == w` (`w` not mentioning `i`) is emitted the same way; the two forms are the same proposition, so this changes no contract's meaning, only how easily it is proved. It is the way to discharge a callee's existential precondition whose witness the solver cannot guess: assert it, in the caller's terms, just before the call, quantifying over whatever the witness depends on (`_assert(_forall(size_t t, t < _old(h)._length && _old(h)[t] == 0 ==> _exists(size_t i = t - (h - _old(h)), ...)))`; `test/exists_witness`, `test/exists_witness_bad`). `_forall` takes no witness.
+- `_forall(T i, _trigger(e1, ..., en), p)` / `_exists(T i, _trigger(...), p)` — a quantifier with an explicit SMT trigger (pattern). Without one the solver picks its own, typically `SizeT.v i`, which fires on every `size_t` in the context; under an invariant of the shape `_forall(size_t b, Q(b) ==> _exists(size_t j, R(j)))` every instance brings a fresh `j`, which instantiates every such quantifier again, and the solver loops. With `_trigger` the quantifier is instantiated only for the terms the trigger names: `_forall(size_t b, _trigger(_BIT(b)), b < 256 && _BIT(b) ==> ...)` only on the `_BIT(...)` reads the context actually has. A `_trigger` takes one or more terms, which form a multi-pattern (the instance needs all of them); several `_trigger(...)` groups, all before the body, are alternatives (any one suffices). It is emitted as `forall (var_i: SizeT.t). {:pattern (t1); (t2) \/ (t3)} ...`, where each `tk` is the term's translation exactly as the body's translation reads it (`seen[b]` is `Seq.index val_seen (SizeT.v var_b)`, and a `_let` call is the `_let`'s application), so that the pattern matches the body's own terms; what the term needs to be defined (the index bound) is the body's, not the pattern's. A trigger is a term, not a proposition: comparisons, connectives, `!`, conditionals, quantifiers and constants are rejected, as are a trigger group that does not mention the bound variable and a trigger that is just the variable itself; in an `_assert` a trigger may not read memory the body does not. A trigger may contain arithmetic (`b / 64`), but since the solver matches modulo equalities rather than arithmetic, it fires only on terms that contain the same arithmetic. An `_exists` that is emitted with its witness (see below) has no quantifier left, and its triggers are dropped (`test/quantifier_trigger`, `test/quantifier_trigger_bad`).
 - `x._length` — length of an `_array`'s sequence (`Seq.length val_x`). It is a `_specint`, so arithmetic on it is mathematical: `j < s._length - m` states `m + j < s._length` without `size_t` wraparound (`test/spec_length_sub`).
 - `_live(x)` — the storage of `x` exists. For a local in a loop invariant, or a parameter, the generated frame already says so, and `_live` translates to `True`; for a mutable global it is the global's points-to (see below).
 - `_specint` — arbitrary-precision integer (ghost arithmetic); `(_specint) e` turns a machine integer into a mathematical one, so overflow bounds can be stated.
@@ -231,7 +235,7 @@ In a loop `_invariant` or an `_assert` -- not a function's `_requires`/`_ensures
 - `p - q` is the number of elements between them, a mathematical integer; `p < q` and `p <= q` compare positions. Either may be the array parameter itself (`p - s`, `s <= p`). `_old(s)` is the parameter's entry value, the array's base. The same holds in `_assert`. A pointer of another element type walked over the array (`word *wd = (void *)d;` over bytes) steps by its own type -- `wd + 1` is 8 bytes on -- but `wd - w0` is refused, since its position counts the array's elements: write `(unsigned char *)wd - d` (`test/ptr_word_step`, `test/ptr_word_diff_diag`).
 - Anything combined with a position is mathematical too: `(l - _old(l)) + n == _old(n)`, `l - _old(l) == _old(n) - n` and `_forall(size_t k, k < s - a ==> ...)` compare numbers, not `ptrdiff_t` values, and a `_exists(size_t i, ...)` whose witness is where a pointer stopped needs no hint. A conversion that keeps every distance (to `ptrdiff_t`, `int64_t` or `_specint`) is read through; one that can change it is the converted value, as in C: `(uint8_t)(p - a)` is the count modulo 256, not the count. The `size_t` arithmetic itself still wraps: `_old(n) - n` is the wrapped difference, so an invariant using it also states `n <= _old(n)`.
 - A `_specint` subscript need not be bounded below by a literal `0`: `_forall(_specint k, d - a <= k && k < a._length ==> a[k] == _old(d[k]))` reads `a[k]` only where `0 <= k` too, as PAL makes the subscript's well-formedness (`0 <= k`, `k < length`) part of the read.
-- `p[k]`, `*p` and `p._length` are relative to where `p` points: `p._length` is the number of elements left. `_old(p)[k]` is the array at entry. A `_specint` subscript may reach behind `p`, so a walked parameter with no local keeping its base names the array's *current* element `k` counted from the entry position as `d[k - (d - _old(d))]` (musl's `__stpcpy`, `test/array_walk_relative`).
+- `p[k]`, `*p` and `p._length` are relative to where `p` points: `p._length` is the number of elements left. `_old(p)[k]` is the array at entry. A `_specint` subscript may reach behind `p`, so a walked parameter with no local keeping its base names the array's *current* element `k` counted from the entry position as `d[k - (d - _old(d))]` (musl's `__stpcpy`, `test/array_walk_relative`). `_base(d)[k]` is sugar for it, `d[(_specint)k - (d - _old(d))]`: the current element `k` counted from where `d` started (`test/array_walk_base_sugar`). Both are emitted as the array's element `k`, the same term as a base local's `a[k]`.
 - A walked pointer the loop does not move (`a` above) keeps its value; a `const` array's contents are its entry contents.
 - A local that copies an array parameter before the parameter moves and is never reassigned (`wchar_t *a = d;`) is the array's base for the whole body, and `a[k]` is the same term as the contract's `d[k]`: a quantified `_assert` or `_invariant` through `a` matches an `_ensures` that says it about `d` (`test/array_walk_base`).
 
@@ -314,13 +318,7 @@ The contents of a mutable array the arms may write are bound afresh, so restate 
 
 Annotated `if`s nest: one may end an arm of another, or a loop body, and an explicit `_ensures` on an `if` directly before a loop is used as written rather than replaced by the loop's invariant (`test/if_ensures_tail`).
 
-An arm of an annotated `if` may also leave it, by `return` or by a `goto` out of the `if`. The `_ensures` is then the join of the arms that reach its end, and is checked on those arms only; an arm that leaves becomes a Pulse `return` from the rest of the function, and the code after the `if` is translated once, after the join (`test/if_ensures_exit`, `test/if_ensures_exit_bad`). Without an `_ensures`, the code after such an `if` is copied into each arm that reaches the end, so it is checked, and its size counted, once per arm.
-
-A `switch` with an `_ensures` whose case values are constants and whose cases all end in `break` is lowered to a `match`, with the `_ensures` as its join. A case written as a block, `case v: { ...; break; }`, ends in the block's last statement (`test/switch_block_case`, `test/switch_block_case_reject`). A `switch` that is not lowered to a `match` becomes one `if` per case, and each carries the switch's `_ensures` as its join, so a later case starts from it. A case that may leave the switch, by `return` or `goto`, is the exception: its `if` is skipped until the case is reached, where the clause need not hold yet, so it gets no `_ensures` and the code after it is copied as above. The clause is still checked on the cases that reach the end of the switch (`test/switch_ensures_exit`, `test/switch_ensures_exit_bad`).
-
 PAL supplies two joins of its own. An `if` without `_ensures` whose arms write locals and that is directly followed by a loop with pure `_invariant`s gets those invariants as its join, since they are what the loop needs on entry (`test/if_loop_join`). An `if` without `_ensures` with a loop in an arm, followed by nothing but straight-line code ending in `return` (musl's `wmemmove`), has that tail copied into both arms, so there is no join at all (`test/if_loops_tail`).
-
-A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:` inside an initializer, for instance, makes the store of the whole initializer a conditional, and each arm writes every field. `_ghost_stmt(pal_next_if requires P ensures Q)` attaches the Pulse clauses `requires P ensures Q` to the next conditional of the lowered body; `P` and `Q` are Pulse, with antiquotation, and both arms must establish `Q`. In those arms, each store of an element into fresh storage of an array of overlay-containing records is followed by a checked step (`Pulse.Lib.C.Palow.ArrayCheckpoint.seal`) that names the array's contents after the write, instead of carrying the update of the contents before it (`test/overlay_array_next_if`). What the step keeps about the new contents is their length and that every slot written so far, in order, is initialised -- not the values written, which would bring the chain of updates back into every later proof. So `Q` can say the array is fully written, but not what it holds. PAL rejects a hint that no conditional follows, a second hint before the first is used, a hint without both clauses, and a hint before an `if` that has its own `_ensures` (`test/next_if_hint_bad`).
 
 ### Labels
 
@@ -393,23 +391,6 @@ a call's ghost arguments, supply a witness with a ghost statement,
 or indirect; the callee's precondition must still hold. Taking a function's address requires no witness.
 See `test/func_pointer/func_pointer.c` for examples.
 
-A `_ghost_stmt` runs before the statement after it, and so before that
-statement's call evaluates its arguments. A ghost step that consumes what an
-argument reads -- a lend that takes away the points-to of `*p`, before
-`f(p, *p)` -- has to come between the two. `_ghost_stmt(pal_at_call S)` runs
-the Pulse statement `S` there: after the arguments of the next statement's
-outermost call are evaluated, in their order, and immediately before the
-call. Inside `S`, `$arg(k)` is the call's `k`-th argument (from 0) as it was
-passed -- a value, so a pointer argument `&s` is the pointer, not what it
-points at -- and the arguments' own calls have all run by then, without `S`.
-The next statement must be `f(...);`, `x = f(...);`, `T x = f(...);` or
-`return f(...);` with `f` a function PAL calls directly, not a `_pure` one;
-a `$witness` for the same call may come between. PAL rejects a hint before
-anything else -- a condition, a `switch`, a `&&`/`||`/`?:` operand, a label, an
-indirect call -- a hint with no such call after it in its block, a second
-hint before the first is used, and `$arg` out of range or outside a hint
-(`test/at_call_weaken`, `test/at_call_hint_bad`, `test/at_call_nested_bad`).
-
 ## Pulse interop
 
 - `_inline_pulse(expr)` — embed a Pulse expression in a spec position. Cast it to `_slprop` (or `(bool)`) to say what it is when that is not clear from context.
@@ -432,17 +413,16 @@ Inside an `_inline_pulse(...)` body — and the spec macros built on it — text
 | `$unfold(T)` / `$fold(T)`                 | the ghost step that splits a struct into its fields / joins them again (`struct_T_scatter` / `struct_T_gather`) |
 | `$unfold-uninit(T)` / `$fold-uninit(T)`   | the same for uninitialised storage (`struct_T_scatter_uninit` / `struct_T_gather_uninit`) |
 | `$unfold(U::f)` / `$fold(U::f)`           | the unfold / fold step for union field `f` |
-| `$scattered(struct T) $(p)`               | nothing — says `*p` is already in pieces, as after `T_scatter_uninit`, possibly with fields the body does not write holding values; the body's field writes then fill the rest by address (`write_uninit`), its field reads go by address to the field's own points-to (which must hold a value), and `*p` is gathered only if every field gets written. An array field of a `$scattered` `*p` that the contract or a ghost step holds in pieces is at its `maybe` view (`array_pts_to (maybe_repr R esize) ...`): an element write fills that element, and an element read needs it to have been written. `$(&p->f)` for a struct-typed field of a `$scattered` `*p` says `p->f` is in pieces inside it |
+| `$scattered(struct T) $(p)`               | nothing — says `*p` is already in pieces, as after `T_scatter_uninit`, possibly with fields the body does not write holding values; the body's field writes then fill the rest by address (`write_uninit`), and `*p` is gathered only if every field gets written |
 | `$gathered(struct T) $(p)`                | nothing — the closing form of `$scattered`: says a ghost step has made `*p` whole again, so later accesses focus its fields instead of filling them |
 | `$witness <term>`                         | nothing — in a `_ghost_stmt` immediately before a call, `<term>` is the tuple of ghost arguments that instantiates the callee's contract; only the author knows it, so the call site has to say it. Before a direct call it is the erased tuple of the callee's `_ghost_arg`s, in order (`hide 5ul`, `hide (1ul, 2ul)`); everything else is inferred |
-| `$arg(k)`                                 | in a `_ghost_stmt(pal_at_call ...)` only: the `k`-th argument (from 0) of the call the hint runs at, as passed -- for `&s` the pointer |
 
 Notes:
 
 - **Context sensitivity.** A parameter is a value (`var_p`), and a local lives at an address (`loc_x`). `$(x)` of a local in body position (a block / `if` `_ensures`, a `_ghost_stmt`) reads it first and substitutes the result; in a loop invariant it is the invariant's existential (`inv_x`). Use `$&(x)` to talk about a local's storage.
 - **Special names.** `this` (inside `_refine*`, the value being refined; reach fields with `this.f`) and `return` (inside `_ensures`, the returned value).
 - **Field accesses are automatic.** PAL focuses a field before reading or writing it and unfocuses afterwards, and scatters / gathers a struct being initialised field by field; `$unfold` / `$fold` are only needed when your own ghost code wants the pieces.
-- **Explicit field loans.** An `_assert(_inline_pulse(...))` naming a generated `struct_T_hole_field` selects direct field access for that object. After returning the loan, assert its `struct_T_pts_to` to resume automatic focusing. Both assertions are proof obligations; asserting the whole cannot recover a missing field. The hole may also be your own predicate, in any module, whose name ends in `struct_T_hole_<suffix>` (`Loan.struct_packet_hole_lent`): one that leaves out several fields, or holds some at a smaller fraction, selects direct access the same way (`test/native_struct_user_hole`, `test/native_struct_user_hole_bad`).
+- **Explicit field loans.** An `_assert(_inline_pulse(...))` naming a generated `struct_T_hole_field` selects direct field access for that object. After returning the loan, assert its `struct_T_pts_to` to resume automatic focusing. Both assertions are proof obligations; asserting the whole cannot recover a missing field.
 
 `test/antiquot/antiquot.c` exercises every form.
 
@@ -628,11 +608,7 @@ fn func_bump () (#gval_counter: erased UInt32.t)
 
 In spec position `g` reads as the contract's value `gval_g`, and `_old(g)` as
 its pre-state value. Ownership threads through calls like any other: a caller
-holding `_live(g)` hands it to the callee and gets it back. This holds for a
-function with no body, too (defined in another unit): its `_live(g)` is the
-same points-to, so its callers give `g` up for the call and know of `g`'s
-value afterwards only what its `_ensures` says (`test/global_live_extern_decl`,
-`test/global_live_extern_decl_bad`).
+holding `_live(g)` hands it to the callee and gets it back.
 
 The permission has to enter the program somewhere, and that somewhere is the
 entrypoint: `main` (or whatever the build treats as one) simply *assumes* it in

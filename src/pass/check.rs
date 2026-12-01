@@ -418,13 +418,6 @@ impl<'a> Checker<'a> {
                     // these at the arity the library function has.
                     return;
                 }
-                if &*f.val == "sizeof" && args.len() == 1 && !self.check_types {
-                    // `sizeof(<expression>)` from an annotation; `sizeof` is a
-                    // keyword, so no C function has this name. `elab` replaces
-                    // it with `sizeof` of the operand's type. The type-checking
-                    // runs after `elab` reject any such call that is left.
-                    return;
-                }
                 let Some(fn_decl) = env.lookup_fn(f) else {
                     self.report(format!("unknown function {}", f.val), &rval.loc);
                     return;
@@ -465,27 +458,16 @@ impl<'a> Checker<'a> {
             ExprT::Live(lval) => self.check_rvalue(env, lval),
             ExprT::Unchanged(lval) => self.check_lvalue(env, lval),
             ExprT::Old(rval) => self.check_rvalue(env, rval),
-            ExprT::Forall(var, ty, body) | ExprT::Exists(var, ty, body) => {
+            ExprT::Forall(var, ty, trigs, body) | ExprT::Exists(var, ty, trigs, body) => {
                 self.check_type(env, ty);
                 let mut env = env.clone();
                 env.push_var_decl(var, ty.clone(), LocalDeclKind::RValue);
+                for t in trigs.iter().flatten() {
+                    self.check_rvalue(&env, t);
+                }
                 self.check_rvalue(&env, body);
             }
             ExprT::StructInit(name, fields) => {
-                // A compound literal in a spec expression is parsed with the
-                // name it is written with, which may be a typedef; elab
-                // replaces it with the struct's name, but runs after merge.
-                let mut name = name.clone();
-                if env.lookup_struct(&name).is_none() && env.lookup_type(&name).is_some() {
-                    let ty = TypeT::TypeRef(TypeRefKind::Typedef(name.clone()))
-                        .with_loc(name.loc.clone());
-                    if let TypeT::TypeRef(TypeRefKind::Struct(struct_name)) =
-                        &env.vtype_whnf(ty.into()).val
-                    {
-                        name = struct_name.clone();
-                    }
-                }
-                let name = &name;
                 let Some(s) = env.lookup_struct(name) else {
                     self.report(format!("unknown struct {}", name), &rval.loc);
                     return;

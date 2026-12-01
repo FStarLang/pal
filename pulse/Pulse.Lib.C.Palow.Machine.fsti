@@ -112,15 +112,6 @@ fn memset_zero (dst: ptr) (n: SZ.t) (#bd: erased bytes)
   requires pure (len bd == SZ.v n)
   ensures  mem_pts_to dst 1.0R (zeroed (SZ.v n))
 
-(* `memset` with any other constant, for storage whose owner reads it as bytes
-   -- an overlay union, whose value is its bytes. As for `memset_zero` this
-   says only what the destination holds; no type is claimed to read back a
-   value from it. *)
-fn memset_fill (dst: ptr) (n: SZ.t) (c: U8.t) (#bd: erased bytes)
-  requires mem_pts_to dst 1.0R bd
-  requires pure (len bd == SZ.v n)
-  ensures  mem_pts_to dst 1.0R (filled (SZ.v n) c)
-
 (* ---------------------------------------------------------------------------
    Automatic storage
 

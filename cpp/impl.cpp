@@ -6,9 +6,11 @@
 #include "clang/Lex/MacroArgs.h"
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
+#ifdef _WIN32
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
-#ifndef _WIN32
+#include <cstdlib>
+#else
 #include <dlfcn.h>
 #endif
 #include <map>
@@ -310,14 +312,15 @@ public:
       return;
     if (auto *ds = dyn_cast<DeclStmt>(s))
       for (auto *d : ds->decls())
-        if (auto *v = dyn_cast<VarDecl>(d); v && v->isStaticLocal() &&
-            v->getTLSKind() == VarDecl::TLS_None &&
+        if (auto *v = dyn_cast<VarDecl>(d);
+            v && v->isStaticLocal() && v->getTLSKind() == VarDecl::TLS_None &&
             !astCtx->getBaseElementType(v->getType()).isConstQualified() &&
             takesAddressOf(v, fn->getBody())) {
           // A per-body ordinal distinguishes same-line macro expansions and
           // stays stable when the caller selects only some function bodies.
-          blockObjects[v->getCanonicalDecl()] =
-              "__pal_block_" + std::to_string(n++) + "_" + fn->getNameAsString();
+          blockObjects[v->getCanonicalDecl()] = "__pal_block_" +
+                                                std::to_string(n++) + "_" +
+                                                fn->getNameAsString();
         }
     for (auto *child : s->children())
       indexBlockObjects(child, fn, n);
@@ -519,14 +522,14 @@ public:
         if (anchor)
           continue;
         ctx.add_c_symbol(toStr(fd->getName()), 0,
-                         toStr(linkageType(fd->getType())),
+                         toStr(fd->getType().getCanonicalType().getAsString()),
                          !fd->hasExternalFormalLinkage(),
                          fd->doesThisDeclarationHaveABody(), fd->isInlined(),
                          ignored, isAdmitted(fd),
                          getRange(fd->getSourceRange()));
       } else if (auto *vd = dyn_cast<VarDecl>(d); vd && vd->isFileVarDecl()) {
         ctx.add_c_symbol(toStr(vd->getName()), 1,
-                         toStr(linkageType(vd->getType())),
+                         toStr(vd->getType().getCanonicalType().getAsString()),
                          !vd->hasExternalFormalLinkage(),
                          vd->isThisDeclarationADefinition() !=
                              VarDecl::DeclarationOnly,
@@ -541,7 +544,7 @@ public:
           for (auto *field : rd->fields()) {
             signature +=
                 "|" + fieldNameStr(field) + ":" +
-                linkageType(field->getType()) + ":" +
+                field->getType().getCanonicalType().getAsString() + ":" +
                 std::to_string(layout.getFieldOffset(field->getFieldIndex()));
             if (field->isBitField())
               signature += ":" + std::to_string(field->getBitWidthValue());
@@ -555,7 +558,7 @@ public:
       } else if (auto *td = dyn_cast<TypedefNameDecl>(d)) {
         ctx.add_c_symbol(
             toStr(td->getName()), 4,
-            toStr(linkageType(td->getUnderlyingType())),
+            toStr(td->getUnderlyingType().getCanonicalType().getAsString()),
             false, false, false, ignored, false,
             getRange(td->getSourceRange()));
       } else if (auto *ed = dyn_cast<EnumDecl>(d)) {
@@ -610,28 +613,6 @@ public:
   // from the field's index within its record. The index is deterministic and
   // shared by the field definition and every member access referring to it, so
   // the synthesized names stay consistent across the whole translation.
-  // A linkage signature spells an unnamed tag type by where it is declared.
-  // Two translation units can reach one header by different paths (`a.h`,
-  // `sub/../a.h`), so the location is printed with its path normalized:
-  // one declaration, one spelling, and distinct unnamed members stay distinct.
-  struct LinkagePaths : PrintingCallbacks {
-    std::string remapPath(StringRef path) const override {
-      SmallString<256> real;
-      if (!llvm::sys::fs::real_path(path, real))
-        return std::string(real);
-      SmallString<256> lexical(path);
-      llvm::sys::path::remove_dots(lexical, /*remove_dot_dot=*/true);
-      return std::string(lexical);
-    }
-  };
-
-  std::string linkageType(QualType type) {
-    static const LinkagePaths paths;
-    PrintingPolicy policy = astCtx->getPrintingPolicy();
-    policy.Callbacks = &paths;
-    return type.getCanonicalType().getAsString(policy);
-  }
-
   std::string fieldNameStr(FieldDecl const *f) {
     if (f->getIdentifier())
       return f->getName().str();
@@ -1009,7 +990,7 @@ public:
     // meaning for the contract, so the type is rebuilt from the pointee.
     for (auto attr : attrs) {
       auto ann = dyn_cast<AnnotateAttr>(attr);
-      if (!ann || ann->getAnnotation() != "pal-cursor" || ann->args_size() != 0)
+      if (!ann || ann->getAnnotation() != "pal-cursor" || ann->args_size() > 1)
         continue;
       auto outer = declQt.isNull()
                        ? nullptr
@@ -2302,16 +2283,10 @@ public:
               astCtx->getTypeSize(lhsType) <= 64 &&
               astCtx->getTypeSize(rhsType) <= 64 && !outputType.isNull() &&
               outputType->isUnsignedIntegerType() &&
-              (astCtx->getTypeSize(outputType) == 32 ||
-               astCtx->getTypeSize(outputType) == 64) &&
+              astCtx->getTypeSize(outputType) == 32 &&
               !outputType.isVolatileQualified()) {
-            // A 64-bit destination has its own definition: the product
-            // modulo 2^64 and whether it fits.
             auto prim = ctx.mk_ident(
-                toStr(StringRef(astCtx->getTypeSize(outputType) == 64
-                                    ? "__pal_mul_overflow_u64_u64"
-                                    : "__pal_mul_overflow_u64_u32")),
-                loc.clone());
+                toStr(StringRef("__pal_mul_overflow_u64_u32")), loc.clone());
             auto primArgs = Vec<Rc<ir::Expr>>::new_();
             for (unsigned i = 0; i < 2; ++i) {
               primArgs.push(mk_rvalue_cast(
@@ -2325,7 +2300,7 @@ public:
           reportUnsupported(e->getSourceRange(), loc,
                             "unsupported __builtin_mul_overflow operand types",
                             " (requires unsigned operands up to 64 bits and a "
-                            "nonvolatile uint32 or uint64 destination)");
+                            "nonvolatile uint32 destination)");
           return mk_rvalue_err(std::move(loc),
                                trQualType(e->getType(), e->getSourceRange()));
         }
@@ -2469,11 +2444,10 @@ public:
                 return mk_memset_zero(std::move(loc), std::move(objTy),
                                       trRValue(ptrArg));
               }
-              // Filling a whole structure or union with a nonzero byte (a
-              // debug scribble). A structure is left holding no value of its
-              // type; an overlay union, whose value is its bytes, holds them.
+              // Filling a whole structure with a nonzero byte (a debug
+              // scribble) leaves it holding no value of its type.
               if (!valIsZero && !pointeeQt.isNull() &&
-                  (pointeeQt->isStructureType() || pointeeQt->isUnionType()) &&
+                  pointeeQt->isStructureType() &&
                   astCtx->hasSameUnqualifiedType(objQt, pointeeQt)) {
                 auto objTy = trQualType(pointeeQt, szof->getSourceRange());
                 return mk_memset_fill(std::move(loc), std::move(objTy),
@@ -3568,19 +3542,6 @@ public:
         }
       }
 
-      // A case written as a block, `case v: { ...; break; }`, ends in the
-      // block's last statement. A block opens no scope here (see the
-      // `CompoundStmt` case of `trStmt`), so the block's statements are the
-      // case's own.
-      for (auto &group : groups) {
-        while (!group.body.empty() && isa<CompoundStmt>(group.body.back())) {
-          auto *last = cast<CompoundStmt>(group.body.back());
-          group.body.pop_back();
-          for (auto *s : last->body())
-            group.body.push_back(s);
-        }
-      }
-
       // A switch whose cases all end in a direct break has no fall-through.
       // Emit it as one match and omit the terminal breaks.
       bool hasOnlyTerminalBreaks = !groups.empty();
@@ -3703,17 +3664,9 @@ public:
       auto savedSwitchBreak = switchBreakId;
       switchBreakId = new Rc<ir::Ident>(brkId.clone());
 
-      // The switch's `_ensures` is its join, and each case's `if` carries it
-      // as its own, so a later case starts from it. That `if` is skipped
-      // until its case is reached, and the clause need not hold before then.
-      // As the join of an `if` whose arm may leave (`return`, `goto`) the
-      // clause would be checked on the skipping arm too (an `if`'s
-      // `_ensures` joins the arms that reach its end), so such a case gets
-      // none: the cases and code after it are copied into the arms that
-      // reach its end, as for any `if` that may leave without an `_ensures`.
-      auto caseEnss = [&](Vec<Rc<ir::Stmt>> &caseStmts) {
+      auto caseEnss = [&]() {
         auto enss = Vec<Rc<ir::Expr>>::new_();
-        if (!switchEnss.empty() && !stmts_may_exit(caseStmts)) {
+        if (!switchEnss.empty()) {
           auto combined = switchEnss.front().clone();
           for (size_t i = 1; i < switchEnss.size(); i++) {
             combined =
@@ -3767,10 +3720,9 @@ public:
             trStmt(thenStmts, bodyStmt);
 
           auto elseStmts = Vec<Rc<ir::Stmt>>::new_();
-          auto enss = caseEnss(thenStmts);
           stmts.push(mk_if(std::move(childLoc), std::move(cond),
                            std::move(thenStmts), std::move(elseStmts),
-                           std::move(enss)));
+                           caseEnss()));
 
         } else {
           if (!switchCanBreak) {
@@ -3798,10 +3750,9 @@ public:
             trStmt(thenStmts, bodyStmt);
 
           auto elseStmts = Vec<Rc<ir::Stmt>>::new_();
-          auto enss = caseEnss(thenStmts);
           stmts.push(mk_if(std::move(childLoc), std::move(notBrk),
                            std::move(thenStmts), std::move(elseStmts),
-                           std::move(enss)));
+                           caseEnss()));
         }
       }
 
@@ -3896,6 +3847,10 @@ public:
       return trStmt(stmts, subStmt);
     } else if (auto *ds = dyn_cast<DeclStmt>(stmt)) {
       for (auto d : ds->decls()) {
+        // Like file-scope assertions, these are checked by Clang and have no
+        // runtime effect.
+        if (isa<StaticAssertDecl>(d))
+          continue;
         if (hasAnnotation(d, "pal-ignore"))
           continue;
         auto dloc = getRange(d->getSourceRange());
@@ -3914,22 +3869,27 @@ public:
               continue;
             }
             if (shadowsBlockExtern(fn, vd)) {
-              ctx.report_diag(dloc.clone(), true,
-                              "shadowed block-scope extern is not supported"_rs);
+              ctx.report_diag(
+                  dloc.clone(), true,
+                  "shadowed block-scope extern is not supported"_rs);
               stmts.push(mk_stmt_err(dloc.clone()));
               continue;
             }
             if (vd->getTLSKind() != VarDecl::TLS_None) {
-              ctx.report_diag(dloc.clone(), true,
-                              "block-scope thread-local storage is not supported"_rs);
+              ctx.report_diag(
+                  dloc.clone(), true,
+                  "block-scope thread-local storage is not supported"_rs);
               stmts.push(mk_stmt_err(dloc.clone()));
               continue;
             }
-            if (!vd->getCanonicalDecl()->getLexicalDeclContext()->isFileContext()) {
-              ctx.add_c_symbol(toStr(vd->getName()), 1,
-                               toStr(linkageType(vd->getType())),
-                               !vd->hasExternalFormalLinkage(), false, false,
-                               isIgnored(vd), false, dloc.clone());
+            if (!vd->getCanonicalDecl()
+                     ->getLexicalDeclContext()
+                     ->isFileContext()) {
+              ctx.add_c_symbol(
+                  toStr(vd->getName()), 1,
+                  toStr(vd->getType().getCanonicalType().getAsString()),
+                  !vd->hasExternalFormalLinkage(), false, false, isIgnored(vd),
+                  false, dloc.clone());
               HandleDecl(vd);
             }
             continue;
@@ -4113,7 +4073,13 @@ public:
     } else if (dyn_cast<NullStmt>(stmt) || dyn_cast<IntegerLiteral>(stmt)) {
       return rust::Unit();
     } else if (auto *as = dyn_cast<GCCAsmStmt>(stmt);
+#if LLVM_VERSION_MAJOR >= 21
+               // Since LLVM 21, the template may be a constant expression
+               // (getAsmStringExpr), and getAsmString returns its value.
+               as && as->getAsmString().empty() &&
+#else
                as && as->getAsmString()->getString().empty() &&
+#endif
                as->getNumOutputs() == 0 && as->getNumLabels() == 0) {
       // An empty template executes no instructions, and without outputs or
       // labels it cannot change a C variable or jump: it is a compiler
@@ -4296,6 +4262,21 @@ public:
                     std::move(ty), std::move(mode));
       } else {
         builder.arg_anon(std::move(ty), std::move(mode));
+      }
+      // `_cursor_from(s)`: the parameter the cursor starts from when it is
+      // not null.
+      for (auto *attr : param->getAttrs()) {
+        auto *ann = dyn_cast<AnnotateAttr>(attr);
+        if (!ann || ann->getAnnotation() != "pal-cursor" ||
+            ann->args_size() != 1)
+          continue;
+        auto *lit =
+            dyn_cast<StringLiteral>(ann->args_begin()[0]->IgnoreParenCasts());
+        if (!lit)
+          continue;
+        builder.cursor_from(
+            ctx.mk_ident(toStr(lit->getString()), getRange(ann->getRange())));
+        break;
       }
     }
     builder.return_type(trTypeAttrs(
@@ -4505,16 +4486,19 @@ public:
         inSystemBody =
             sm.isInSystemHeader(sm.getExpansionLoc(FD->getLocation()));
         unsigned site = 0;
-        if (!astCtx->getLangOpts().CPlusPlus && hasAnnotation(FD, "pal-block-storage"))
+        if (!astCtx->getLangOpts().CPlusPlus &&
+            hasAnnotation(FD, "pal-block-storage"))
           indexBlockObjects(FD->getBody(), FD, site);
         auto body = trStmts(FD->getBody());
         inSystemBody = outer;
         return ctx.add_fn_defn(std::move(builder), std::move(body));
       } else {
         if (FD->doesThisDeclarationHaveABody() && !admit) {
-          ctx.exclude_function_body(getRange(FD->getSourceRange()),
-                                    getRange(FD->getBody()->getSourceRange()),
-                                    toStr(FD->getName()));
+          std::string message =
+              "--only-function excludes body of `" + FD->getName().str() +
+              "`; only its external declaration is translated";
+          ctx.report_diag(getRange(FD->getSourceRange()), false,
+                          toStr(message));
         }
         return ctx.add_fn_decl(std::move(builder));
       }
@@ -4732,9 +4716,32 @@ std::string getBinaryForResourcesPath() {
 }
 #endif
 
+#ifdef _WIN32
+// The clang resource directory, in order of preference:
+// $PAL_CLANG_RESOURCE_DIR, <dir of pal.exe>/../lib/clang/<major> (relocatable
+// binary package, see opt/package.sh), and the directory of the clang used to
+// build PAL.
+std::string getWindowsResourcesPath() {
+  if (const char *env = std::getenv("PAL_CLANG_RESOURCE_DIR"); env && *env)
+    return env;
+  std::string exe = llvm::sys::fs::getMainExecutable(nullptr, nullptr);
+  if (!exe.empty()) {
+    llvm::SmallString<256> dir(
+        llvm::sys::path::parent_path(llvm::sys::path::parent_path(exe)));
+    llvm::sys::path::append(dir, "lib", "clang",
+                            std::to_string(LLVM_VERSION_MAJOR));
+    llvm::SmallString<256> include(dir);
+    llvm::sys::path::append(include, "include");
+    if (llvm::sys::fs::is_directory(include))
+      return std::string(dir);
+  }
+  return PAL_CLANG_RESOURCE_DIR;
+}
+#endif
+
 std::string getResourcesPath() {
 #ifdef _WIN32
-  return PAL_CLANG_RESOURCE_DIR;
+  return getWindowsResourcesPath();
 #else
   return GetResourcesPath(getBinaryForResourcesPath());
 #endif
@@ -4904,6 +4911,12 @@ static void parse_file(RefMut<Ctx> ctx) {
       ArgumentInsertPosition::END));
   Tool.appendArgumentsAdjuster(getInsertArgumentAdjuster(
       {"-resource-dir", getResourcesPath()}, ArgumentInsertPosition::BEGIN));
+  // The C library headers to compile against, if not the toolchain's default.
+  // On Windows (MinGW target), clang otherwise only finds them through a MinGW
+  // gcc on PATH, e.g. PAL_SYSROOT=C:/msys64/ucrt64 for <dir>/include/stdlib.h.
+  if (const char *sysroot = std::getenv("PAL_SYSROOT"); sysroot && *sysroot)
+    Tool.appendArgumentsAdjuster(getInsertArgumentAdjuster(
+        {std::string("--sysroot=") + sysroot}, ArgumentInsertPosition::BEGIN));
 
   // Preserve platform preincludes from the compilation database before
   // applying the caller's annotation headers, in their requested order.

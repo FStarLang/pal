@@ -270,8 +270,11 @@ fn scan_expr(deps: &mut HashSet<DeclName>, rv: &Expr) {
         ExprT::BoolLit(_) => {}
         ExprT::Live(v) | ExprT::Unchanged(v) => scan_expr(deps, v),
         ExprT::Old(v) => scan_expr(deps, v),
-        ExprT::Forall(_, ty, body) | ExprT::Exists(_, ty, body) => {
+        ExprT::Forall(_, ty, trigs, body) | ExprT::Exists(_, ty, trigs, body) => {
             scan_type(deps, ty);
+            for t in trigs.iter().flatten() {
+                scan_expr(deps, t);
+            }
             scan_expr(deps, body);
         }
         ExprT::StructInit(name, fields) => {
@@ -413,23 +416,6 @@ fn decl_name(decl: &Decl) -> DeclName {
     }
 }
 
-/// The struct a `_plain` typedef names, if `ty` is one's body.
-fn plain_struct_name(ty: &Type) -> Option<Rc<str>> {
-    fn go(ty: &Type, plain: bool) -> Option<Rc<str>> {
-        match &ty.val {
-            TypeT::Plain(t) => go(t, true),
-            TypeT::Refine(t, _)
-            | TypeT::RefineAlways(t, _)
-            | TypeT::RefineUninit(t, _)
-            | TypeT::RefineValue(t, ..)
-            | TypeT::Nullable(t) => go(t, plain),
-            TypeT::TypeRef(TypeRefKind::Struct(n)) if plain => Some(n.val.clone()),
-            _ => None,
-        }
-    }
-    go(ty, false)
-}
-
 fn scan_translation_unit(deps: &mut Deps<DeclName>, tu: &TranslationUnit) {
     fn scan_fn_decl(
         ds: &mut HashSet<DeclName>,
@@ -478,17 +464,7 @@ fn scan_translation_unit(deps: &mut Deps<DeclName>, tu: &TranslationUnit) {
                 name: _,
                 body,
                 is_pointer_view: _,
-            }) => {
-                // A `_plain` typedef of a struct makes the struct plain
-                // (emit_palow's plain_structs) wherever the struct is used,
-                // though nothing need name the typedef: keep it with the
-                // struct, or one in a header is pruned and the struct gets
-                // its ownership back.
-                if let Some(s) = plain_struct_name(body) {
-                    deps.deps_for(DeclName::Struct(s)).insert(n.clone());
-                }
-                scan_type(deps.deps_for(n), body)
-            }
+            }) => scan_type(deps.deps_for(n), body),
             DeclT::StructDefn(StructDefn {
                 name: _,
                 refines,
@@ -549,15 +525,7 @@ fn scan_translation_unit(deps: &mut Deps<DeclName>, tu: &TranslationUnit) {
     }
 }
 
-/// Keep the declarations of the main files, the `required_functions`, and
-/// what they use. `selected_units`, if given, holds the TU-local name prefixes
-/// of the units the selection applies to (`--only-function-in`): a selected
-/// TU-local function of another unit is kept only if something uses it.
-pub fn prune(
-    tu: &mut TranslationUnit,
-    required_functions: &[String],
-    selected_units: Option<&HashSet<String>>,
-) {
+pub fn prune(tu: &mut TranslationUnit, required_functions: &[String]) {
     let mut deps = Deps::new();
     scan_translation_unit(&mut deps, tu);
     for name in required_functions {
@@ -566,13 +534,9 @@ pub fn prune(
     // A selected TU-local function is known by its renamed name.
     for decl in &tu.decls {
         if let DeclT::FnDefn(f) = &decl.val
-            && let name = &*f.decl.name.val
-            && let source = crate::pass::linkage::source_name(name)
-            && required_functions.iter().any(|n| n == source)
-            && (source.len() == name.len()
-                || selected_units.is_none_or(|units| {
-                    units.iter().any(|prefix| name.starts_with(prefix.as_str()))
-                }))
+            && required_functions
+                .iter()
+                .any(|n| n == crate::pass::linkage::source_name(&f.decl.name.val))
         {
             deps.add_root(decl_name(decl));
         }

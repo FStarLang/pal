@@ -219,7 +219,6 @@ For the full antiquotation reference see the **Antiquotation** section of `doc/p
 - `$type(T)` / `$field(T::f)` — the generated F* type for a C type, and a field accessor.
 - `$unfold(T)` / `$fold(T)` — the name of the ghost step that opens a struct into its fields / closes it again (Palow's `struct_T_scatter` / `struct_T_gather`), e.g. `_ghost_stmt($unfold(my_pair) $(p))`. Rarely needed: PAL focuses on a field around each access itself.
 - `$scattered(struct T) $(p)` / `$gathered(struct T) $(p)` — tell PAL that your own ghost step has taken the object apart / put it back, so its field-by-field initialisation tracking stays in sync (`test/nested_scatter`).
-- `$released(struct T) $(p)` — the other close: your ghost step has given the written fields' values up and gathered the storage back (e.g. to hand it on as raw bytes); PAL forgets the object and emits nothing. It also closes an object a `$unfold-uninit` noted once the body has written it whole and your step has taken the value, so a later join does not ask for it. A `_plain` pointer local set to an element's address (`q = &b->slots[i];`) is filled by address when the next non-ghost statement is `$unfold-uninit` naming it; your ghost steps bringing the element's storage to `q` may sit between (`test/native_struct_elem_literal`). A pointer local set to `NULL` and then loaded once (`h = b->h;`) before a `$scattered` hint is filled by address too, when the load and the hint are both at the top level or both in the same `if` arm / `goto` block (not a loop body), and that is the only `$scattered` hint on it (`test/scatter_member_load`). One set to `NULL` and then once from a call (`h = get(c);`) is too, wherever the `$scattered` hint after the call sits, for instance in one arm of a later `if` or `switch` (`test/scatter_call_null`, `test/scatter_call_null_reject`).
 
 Pulse ghost-fn body syntax you will write inside `_ghost_stmt(...)`:
 
@@ -286,7 +285,7 @@ is tracked too: PAL scatters the uninitialised object, fills each field, and
 gathers it once the last one is written. You normally write none of these steps.
 
 When you *do* take an object apart in your own ghost code, tell PAL with
-`$scattered(...)` / `$gathered(...)` / `$released(...)` (§5.1); otherwise the next access is
+`$scattered(...)` / `$gathered(...)` (§5.1); otherwise the next access is
 generated against a shape that is no longer in the context, and fails with
 **Error 228** naming `struct_X_pts_to`.
 
@@ -314,7 +313,14 @@ When a function won't verify, **localize before you theorize**:
    single lemma — you are usually one type-ascription away.
 5. **Slow, not failing? Suspect structure first.** An opaque slprop hiding a
    `pts_to`, an existential keyed on the wrong name, or a quantified
-   invariant with a bad trigger. Only after ruling those out, raise the budget —
+   invariant with a bad trigger. A `_forall`/`_exists` without a `_trigger`
+   is left to the solver, which usually picks `SizeT.v i` and so fires on
+   every `size_t` in the context; when an invariant
+   `_forall(size_t b, Q(b) ==> _exists(size_t j, ...))` brings a fresh `j` per
+   instance, that is a matching loop. Give such quantifiers an explicit
+   trigger naming the term the proof actually goes through —
+   `_forall(size_t b, _trigger(_BIT(b)), ...)`, `_trigger(a[k])` — see
+   `_trigger` in `pal_surface_syntax.md`. Only after ruling those out, raise the budget —
    prefer a *target-specific* `--z3rlimit_factor` over a global bump, and
    keep it as low as still passes. Note that `--z3rlimit` does not bound
    wall time: a matching loop can run for hours while using only a few rlimit
