@@ -330,6 +330,8 @@ A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:`
 
 A label may carry `_ensures` clauses, which hold whenever control reaches it, by a `goto` or by falling through: `finish: _ensures(...)`. PAL checks them at every path into the label, so they accept the same language as `_assert`: array contents of parameters and of locals that alias them, `_length`, quantifiers over memory, `_old(p)[k]` and `_old(p[k])` (`test/label_array_ensures`, after musl's `strlcpy`).
 
+The code after a label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local of the same name as a variable that code names: the name there means the outer variable, which PAL reports rather than confuse with the local; rename the local (`test/goto_shadow_reject`, `test/goto_shadow`).
+
 ### Refinements for data types
 
 PAL generates predicates for compound types (`palow.md`). These can be further enriched with user-supplied predicates carried by the type itself:

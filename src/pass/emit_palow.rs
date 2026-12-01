@@ -16589,7 +16589,10 @@ struct Body<'a> {
     /// when control reaches it. A `goto` is translated by translating its
     /// label's continuation there and then: Pulse has no jump, and every path
     /// to a label has to be typed on its own anyway.
-    gotos: Vec<(String, Vec<Rc<Stmt>>, Rc<Exprs>)>,
+    /// The fourth component lists the names the continuation mentions that
+    /// a scope nested in the labelled block also declares, each with how many
+    /// slots bore it when the block began.
+    gotos: Vec<(String, Vec<Rc<Stmt>>, Rc<Exprs>, Vec<(String, usize)>)>,
     /// Whether a loop encloses the statement being translated, so `break` and
     /// `continue` have something to leave.
     in_loop: bool,
@@ -29497,8 +29500,21 @@ impl<'a> Body<'a> {
                     ensures,
                 } => {
                     let cont: Vec<Rc<Stmt>> = stmts[i + 1..].to_vec();
+                    let text: String = cont.iter().map(|s| format!("{}\n", s.val)).collect();
+                    let mut inner = Vec::new();
+                    nested_decl_names(body, false, &mut inner);
+                    inner.sort();
+                    inner.dedup();
+                    let shadowed = inner
+                        .into_iter()
+                        .filter(|n| mentions_ident(&text, n))
+                        .map(|n| {
+                            let k = self.slots.iter().filter(|s| s.name == n).count();
+                            (n, k)
+                        })
+                        .collect();
                     self.gotos
-                        .push((label.val.to_string(), cont, ensures.clone()));
+                        .push((label.val.to_string(), cont, ensures.clone(), shadowed));
                     let mut seq = body.to_vec();
                     seq.push(StmtT::Goto(label.clone()).with_loc(s.loc.clone()));
                     let r = self.rest(&seq);
@@ -29509,14 +29525,26 @@ impl<'a> Body<'a> {
                     let Some(at) = self
                         .gotos
                         .iter()
-                        .rposition(|(n, _, _)| *n == label.val.to_string())
+                        .rposition(|(n, _, _, _)| *n == label.val.to_string())
                     else {
                         return Err(format!(
                             "a `goto {}`, whose label is not in scope",
                             label.val
                         ));
                     };
-                    let (_, cont, ensures) = self.gotos[at].clone();
+                    let (_, cont, ensures, shadowed) = self.gotos[at].clone();
+                    // The continuation is translated here, where a local of
+                    // the scope the `goto` leaves is still bound. A name it
+                    // mentions must mean what it means at the label, not
+                    // that local.
+                    for (n, k) in shadowed.iter() {
+                        if self.slots.iter().filter(|s| s.name == *n).count() > *k {
+                            return Err(format!(
+                                "a `goto {}` from a scope declaring `{}`, which the code after the label names: rename the local",
+                                label.val, n
+                            ));
+                        }
+                    }
                     // A label's `_ensures` is what the old translator needs to
                     // join the paths that reach it. Here there is no join --
                     // each path carries the continuation with it -- so what is
@@ -31564,6 +31592,42 @@ fn returned_place_k(env: &Env, e: &Expr) -> Option<(Rc<Expr>, bool)> {
 /// `Seq.index s (walk_idx e a a + k)`), which quantifier triggers need.
 /// Whether `t` names the identifier `id`, or a primed version of it, as a
 /// whole word rather than as part of a longer name.
+/// The locals declared in scopes nested in `body`; with `nested` false,
+/// `body`'s own declarations are left out. A labelled block's body is the
+/// same scope as the statements around it.
+fn nested_decl_names(body: &Stmts, nested: bool, out: &mut Vec<String>) {
+    for s in body.iter() {
+        match &s.val {
+            StmtT::Decl(n, _) | StmtT::Let(n, _, _) | StmtT::DeclStackArray { name: n, .. } => {
+                if nested {
+                    out.push(n.val.to_string());
+                }
+            }
+            StmtT::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                nested_decl_names(then_branch, true, out);
+                nested_decl_names(else_branch, true, out);
+            }
+            StmtT::Match {
+                branches,
+                default_branch,
+                ..
+            } => {
+                for b in branches.iter() {
+                    nested_decl_names(&b.body, true, out);
+                }
+                nested_decl_names(default_branch, true, out);
+            }
+            StmtT::While { body, .. } => nested_decl_names(body, true, out),
+            StmtT::GotoBlock { body, .. } => nested_decl_names(body, nested, out),
+            _ => {}
+        }
+    }
+}
+
 fn mentions_ident(t: &str, id: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     t.match_indices(id).any(|(i, _)| {
