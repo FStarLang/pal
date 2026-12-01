@@ -1487,8 +1487,12 @@ modelled instead as its bytes:
   representation of the value (what the padding gets is not said) and no
   other byte, so the other views' fields keep theirs. The outer overlay
   union's `union_V_union_U__island_read`/`_write` do the same at a constant
-  offset. Reading a member of an island, or an island whose first member
-  holds a union, is rejected; `_unchanged` of it works as for any region.
+  offset. A field of the island's first member, when that member is a struct
+  (`p->status.lo`), is read by loading the island whole (so it needs
+  `union_U__island_readable`) and projecting the field from the first member's
+  value. Reading any other member of an island, a field below a nested union
+  or array, a bit-field, or an island whose first member holds a union, is
+  rejected; `_unchanged` of it works as for any region.
   Members of an overlay union may be structs, unions, scalars (with the same
   `is`/`get`/`focus` functions as a struct member) or integer arrays (whose
   elements are reached by the scalar accessors below, at constant
