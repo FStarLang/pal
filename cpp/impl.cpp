@@ -2469,10 +2469,11 @@ public:
                 return mk_memset_zero(std::move(loc), std::move(objTy),
                                       trRValue(ptrArg));
               }
-              // Filling a whole structure with a nonzero byte (a debug
-              // scribble) leaves it holding no value of its type.
+              // Filling a whole structure or union with a nonzero byte (a
+              // debug scribble). A structure is left holding no value of its
+              // type; an overlay union, whose value is its bytes, holds them.
               if (!valIsZero && !pointeeQt.isNull() &&
-                  pointeeQt->isStructureType() &&
+                  (pointeeQt->isStructureType() || pointeeQt->isUnionType()) &&
                   astCtx->hasSameUnqualifiedType(objQt, pointeeQt)) {
                 auto objTy = trQualType(pointeeQt, szof->getSourceRange());
                 return mk_memset_fill(std::move(loc), std::move(objTy),
