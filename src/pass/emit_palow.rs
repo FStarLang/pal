@@ -20687,6 +20687,29 @@ impl<'a> Body<'a> {
                         ));
                     }
                 };
+                // An array field of a struct held in pieces is held at its
+                // own address, as a scalar field of one is: there is no
+                // struct value to focus it out of, and the subscript still
+                // needs whatever array ownership the pieces give there.
+                if self.in_pieces(base) {
+                    let ff = self.open_field(base, f, false)?;
+                    if self.unaligned_field(&ff.sn, &ff.field) {
+                        return Err(format!(
+                            "array field `{}`, which is not aligned as its struct is packed, of a struct the contract holds in pieces",
+                            f.val
+                        ));
+                    }
+                    return Ok(ArrayPlace {
+                        addr: ff.at,
+                        pn,
+                        esize: format!("{}sz", esize),
+                        base: 0,
+                        close_read: ff.close_read,
+                        close_write: ff.close_write,
+                        maybe: false,
+                        walk: None,
+                    });
+                }
                 let ff = self.focus_field(base, f, false)?;
                 // A read goes back with the field's read-only unfocus, which
                 // hands the struct back at the very value it had. The general
