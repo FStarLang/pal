@@ -13,7 +13,7 @@ struct rec {
 	uint32_t spare;
 };
 
-void *take(struct rec *p, _plain struct rec *o)
+void *take(_plain struct rec *p, _plain struct rec *o)
 _requires(_inline_pulse(Rec_pieces.pieces $(p) ** Rec_pieces.pieces $(o)))
 _ensures(_inline_pulse(Rec_pieces.parts $(p) ** Rec_pieces.pieces $(o)))
 {

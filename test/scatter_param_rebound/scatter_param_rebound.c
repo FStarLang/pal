@@ -18,7 +18,7 @@ struct rec {
 
 typedef struct rec *PREC;
 
-void *take(PREC p)
+void *take(_plain PREC p)
 _requires(_inline_pulse(Rec_pieces.pieces $(p)))
 _ensures(_inline_pulse(Rec_pieces.pieces $(p)))
 {
