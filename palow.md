@@ -8059,7 +8059,7 @@ Limitations:
     for omitted members. An explicitly false flag does not imply a zero
     storage byte (`bitfield_init_padding_bad`). This does not publish new
     bit-field constants for static objects.
-105. **Reading an object that arrived in pieces.** `$scattered(struct T) $(p)`
+108. **Reading an object that arrived in pieces.** `$scattered(struct T) $(p)`
     made the body's writes fill `*p` by address, but a read of a field the
     body had not written still focused the whole object, which needs every
     field to hold a value -- so a handler could not read a wrapper whose
