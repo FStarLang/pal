@@ -3166,9 +3166,13 @@ public:
         body = attrBody->getSubStmt();
       }
       auto savedIncrement = forLoopIncrement;
+      // A `break` in a loop body exits the loop, even inside a switch.
+      auto savedSwitchBreakForLoop = switchBreakId;
+      switchBreakId = nullptr;
       forLoopIncrement = nullptr;
       auto bodyStmts = trStmts(body);
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
       return stmts.push(mk_while(loc.clone(), trRValue(w->getCond()),
                                  std::move(invs), std::move(reqs),
                                  std::move(enss), std::move(bodyStmts)));
@@ -3371,9 +3375,13 @@ public:
         // Build body: original_body; first = false; cont = cond;
         auto bodyStmts = Vec<Rc<ir::Stmt>>::new_();
         auto savedIncrement = forLoopIncrement;
+        // A `break` in a loop body exits the loop, even inside a switch.
+        auto savedSwitchBreakForLoop = switchBreakId;
+        switchBreakId = nullptr;
         forLoopIncrement = nullptr;
         trStmt(bodyStmts, body);
         forLoopIncrement = savedIncrement;
+        switchBreakId = savedSwitchBreakForLoop;
         bodyStmts.push(mk_assign(loc.clone(),
                                  mk_lvalue_var(loc.clone(), firstId.clone()),
                                  mk_bool_lit(loc.clone(), false)));
@@ -3427,9 +3435,13 @@ public:
                                mk_lvalue_var(loc.clone(), firstId.clone()),
                                mk_bool_lit(loc.clone(), false)));
       auto savedIncrement = forLoopIncrement;
+      // A `break` in a loop body exits the loop, even inside a switch.
+      auto savedSwitchBreakForLoop = switchBreakId;
+      switchBreakId = nullptr;
       forLoopIncrement = nullptr;
       trStmt(bodyStmts, body);
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
 
       return stmts.push(mk_while(std::move(loc), std::move(whileCond),
                                  std::move(invs), std::move(reqs),
@@ -3786,6 +3798,12 @@ public:
       }
 
       auto savedIncrement = forLoopIncrement;
+
+      // A `break` in a loop body exits the loop, even inside a switch.
+
+      auto savedSwitchBreakForLoop = switchBreakId;
+
+      switchBreakId = nullptr;
       forLoopIncrement = f->getInc();
       auto bodyStmts = trStmts(body);
       // The increment runs where an iteration reaches the end of the body. A
@@ -3795,6 +3813,7 @@ public:
       if (f->getInc() && !endsInJump(body))
         trStmt(bodyStmts, f->getInc());
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
 
       return stmts.push(mk_while(loc.clone(), std::move(cond), std::move(invs),
                                  std::move(reqs), std::move(enss),
