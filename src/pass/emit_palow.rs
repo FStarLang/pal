@@ -2991,22 +2991,10 @@ fn field_refines(tds: &Typedefs, ty: &Type) -> Vec<FieldRefinement> {
         let Ok((mut ps, _, _)) = field_refinements(tds, &f.ty) else {
             continue;
         };
-        // An embedded struct carries its declaration's invariant just
-        // as a parameter of that type does. Do not follow pointers:
-        // storing an address is not ownership of the pointed-to object.
-        let nested = !is_plain(tds, &f.ty)
-            && !is_plain_chain(&f.ty)
-            && matches!(peel(tds, &f.ty).val, TypeT::TypeRef(TypeRefKind::Struct(_)));
-        if nested {
-            if let TypeT::TypeRef(TypeRefKind::Struct(child)) = &peel(tds, &f.ty).val
-                && let Some(r) = tds.refined_structs.get(&*child.val)
-                && let Ok((clauses, _, _)) = refinements(tds, r)
-            {
-                for cl in clauses {
-                    if !ps.iter().any(|p| Rc::ptr_eq(p, &cl)) {
-                        ps.push(cl);
-                    }
-                }
+        let nested = embedded_field(tds, &f.ty);
+        for cl in embedded_decl_refines(tds, &f.ty) {
+            if !ps.iter().any(|p| Rc::ptr_eq(p, &cl)) {
+                ps.push(cl);
             }
         }
         for cl in ps {
@@ -3026,6 +3014,42 @@ fn field_refines(tds: &Typedefs, ty: &Type) -> Vec<FieldRefinement> {
         }
     }
     out
+}
+
+/// Whether a struct field holds a struct by value whose invariant it carries.
+/// Pointers are not followed -- storing an address is not ownership of the
+/// pointed-to object -- and a `_plain` field leaves its type's clauses to the
+/// enclosing protocol.
+fn embedded_field(tds: &Typedefs, fty: &Type) -> bool {
+    !is_plain(tds, fty)
+        && !is_plain_chain(fty)
+        && matches!(peel(tds, fty).val, TypeT::TypeRef(TypeRefKind::Struct(_)))
+}
+
+/// The clauses of the `_refine` on the declaration of the struct a field
+/// embeds. An embedded struct carries its declaration's invariant just as a
+/// parameter of that type does, so `field_refines` states them wherever the
+/// container is held.
+fn embedded_decl_refines(tds: &Typedefs, fty: &Type) -> Vec<Rc<Expr>> {
+    if !embedded_field(tds, fty) {
+        return Vec::new();
+    }
+    let TypeT::TypeRef(TypeRefKind::Struct(child)) = &peel(tds, fty).val else {
+        return Vec::new();
+    };
+    tds.refined_structs
+        .get(&*child.val)
+        .and_then(|r| refinements(tds, r).ok())
+        .map(|(ps, _, _)| ps)
+        .unwrap_or_default()
+}
+
+/// Whether field `f` of struct `container` is an embedded struct whose
+/// ownership record is a field of the container's.
+fn embedded_own_item(tds: &Typedefs, container: &str, f: &str) -> bool {
+    tds.structs
+        .get(container)
+        .is_some_and(|si| si.own.iter().any(|i| i.embedded && i.name == f))
 }
 
 fn is_nullable(tds: &Typedefs, ty: &Type) -> bool {
@@ -3966,6 +3990,10 @@ impl<'a> Spec<'a> {
                     k => Ok(format!("({} +! {}sz)", a, k)),
                 }
             }
+            // A local in a body-level annotation lives in a slot, and the slot
+            // is its address. A function contract has no locals, so `addrs` is
+            // empty there.
+            ExprT::Var(v) if self.addrs.contains_key(&*v.val) => Ok(self.addrs[&*v.val].clone()),
             // A mutable global's address is a closed term the model already
             // publishes, so `&g` in a contract is that term. Ownership of it
             // is a separate matter and still has to be stated; what this says
@@ -4973,6 +5001,10 @@ impl<'a> Spec<'a> {
                                 .unwrap_or_else(|| format!("var_{}", n))
                         }
                         ExprT::Deref(p) => self.value(p, w)?,
+                        // A field or constant element of a place the
+                        // clause can already address -- a local's slot, a
+                        // pointer's pointee -- is that address plus an offset.
+                        ExprT::Member(..) | ExprT::Index(..) => self.addr_of(expr, w)?,
                         _ => {
                             return Err("`$&` of something a contract cannot address".to_string());
                         }
@@ -7388,6 +7420,7 @@ fn emit_fn(
         let mut pointees = spec.pointees.clone();
         let mut arrays = spec.arrays.clone();
         let mut olens = spec.olens.clone();
+        let mut owns = spec.owns.clone();
         let mut locals = HashMap::new();
         // A refinement read against the *storage* rather than the value --
         // which is the only reading an `_out` parameter has on the way in --
@@ -7444,12 +7477,19 @@ fn emit_fn(
                 // in the struct's ownership record, so the caller hands it
                 // over here: without it the only refinement anyone writes on
                 // an array field -- its length -- could not be stated.
-                if let Some((_, Some(pt), _)) = this_value {
-                    pointees.insert(
-                        "this".to_string(),
-                        (Some(pt.to_string()), Some(pt.to_string())),
-                    );
-                    arrays.insert("this".to_string());
+                // A `this` bound to an embedded struct is a value too, and
+                // what it owns is a record rather than a sequence: it goes
+                // where `this.f` looks for the ownership of a field.
+                if let Some((v, Some(pt), _)) = this_value {
+                    if matches!(peel(tds, ty).val, TypeT::TypeRef(TypeRefKind::Struct(_))) {
+                        owns.insert(v.to_string(), (Some(pt.to_string()), Some(pt.to_string())));
+                    } else {
+                        pointees.insert(
+                            "this".to_string(),
+                            (Some(pt.to_string()), Some(pt.to_string())),
+                        );
+                        arrays.insert("this".to_string());
+                    }
                 }
                 true
             }
@@ -7496,7 +7536,7 @@ fn emit_fn(
             olds: spec.olds.clone(),
             arrays,
             olens,
-            owns: spec.owns.clone(),
+            owns,
             addrs: spec.addrs.clone(),
             guarded: spec.guarded.clone(),
             guards: RefCell::new(Vec::new()),
@@ -7599,9 +7639,14 @@ fn emit_fn(
         // elements are inside the object and their number is not in the type.
         // So `this` and the sequence behind it are the same term, which is
         // what makes `this._length == len` sayable at all.
+        // An embedded struct with ownership of its own has its record in the
+        // container's, so a clause its declaration states about that
+        // ownership -- the length of an `_array` field, say -- reads it there.
         let own = if flex_elem(tds, fty).is_some() {
             Some(format!("({}).fld_{}", this, fname))
-        } else if matches!(extent(tds, fty), Some(Extent::Array)) {
+        } else if matches!(extent(tds, fty), Some(Extent::Array))
+            || embedded_own_item(tds, &field.container, fname)
+        {
             container_own.map(|o| format!("({}).own_{}", o, fname))
         } else {
             None
@@ -11712,6 +11757,33 @@ fn has_pure_refine(tds: &Typedefs, ty: &Type) -> bool {
     }
 }
 
+/// Whether a field carries a `_refine` about its value that the struct record
+/// could have carried and did not: see the note `emit_struct` writes.
+///
+/// For a field that embeds a struct, only the clauses written on the field
+/// itself count. What it reaches through the struct's typedef is that type's
+/// invariant, which every contract holding the container states the way it
+/// states the embedded struct's own: see `field_refines`.
+fn field_written_refine(tds: &Typedefs, ty: &Type) -> bool {
+    if !embedded_field(tds, ty) {
+        return field_refined(tds, ty) && has_pure_refine(tds, ty);
+    }
+    let mut t = ty;
+    loop {
+        t = match &t.val {
+            TypeT::Refine(u, p) | TypeT::RefineAlways(u, p) => {
+                if slprop_refine(tds, p).is_none() {
+                    return true;
+                }
+                u
+            }
+            TypeT::RefineUninit(..) => return true,
+            TypeT::RefineValue(u, ..) | TypeT::Nullable(u) | TypeT::Overread(u) => u,
+            _ => return false,
+        };
+    }
+}
+
 fn own_kind(tds: &Typedefs, ty: &Type) -> bool {
     extent(tds, ty) == Some(Extent::Array) && flex_elem(tds, ty).is_none()
 }
@@ -11801,12 +11873,16 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
     // position a contract has: a parameter that is such a struct, a parameter
     // that points at one, and a result. That is the same place the old model
     // puts it, in the struct predicate rather than in the struct type.
+    //
+    // Nor is a `_refine` a field reaches through the type of a struct it
+    // embeds, on the struct's declaration or its typedef. It is that type's
+    // invariant, not one written on the field, and it is stated where the
+    // embedded struct's own one is: on the record when it is about the value
+    // alone, and otherwise -- a length of an `_array` field it owns, say --
+    // in the contract of every function that holds the container, which
+    // `field_refines` sees to. A contract that cannot state it says so there.
     for f in &si.fields {
-        if field_refined(tds, &f.ty)
-            && f.inv.is_none()
-            && si.inv.is_none()
-            && has_pure_refine(tds, &f.ty)
-        {
+        if field_written_refine(tds, &f.ty) && f.inv.is_none() && si.inv.is_none() {
             c += &format!(
                 "(* contract dropped: the `_refine` on field `{}` is not a \
                  property of the field's value alone *)\n",
@@ -15117,6 +15193,8 @@ pub fn emit_palow(
     let mut decayed: HashSet<String> = HashSet::new();
     // Passing a global address to a plain parameter needs no permission
     // when the callee does not request anything through that parameter.
+    // A clause that only tests the parameter against NULL requests nothing
+    // through it: the caller discharges it from `addr_var_g_not_null`.
     // Its separate, transitive global grants still propagate normally.
     let mut address_args: HashMap<String, HashSet<usize>> = HashMap::new();
     for decl in &tu.decls {
@@ -15149,6 +15227,7 @@ pub fn emit_palow(
                             .any(|w| w == formal),
                         _ => true,
                     }),
+                    _ if Body::null_tested(e).is_some_and(|(v, _)| v == **name) => false,
                     _ => old_mentions(e, &names, true),
                 });
                 (!used).then_some(i)
@@ -15184,6 +15263,29 @@ pub fn emit_palow(
         lived.extend(t.lived.iter().cloned());
         decayed.extend(t.refs.iter().cloned());
         touched.push((d.decl.name.val.to_string(), t));
+    }
+    // A function defined in another unit has only its contract here, and the
+    // contract is what its callers are checked against: `_live(g)` in it is
+    // `g`'s points-to exactly as in one with a body. Without this the
+    // declaration claimed nothing of `g`, and a caller kept `g`'s permission,
+    // and what it knew of `g`'s value, across a call that may write `g`.
+    for decl in &tu.decls {
+        let DeclT::FnDecl(d) = &decl.val else {
+            continue;
+        };
+        let name = d.name.val.to_string();
+        if defined.contains(&name) {
+            continue;
+        }
+        let mut t = Touched {
+            inferring_globals: true,
+            ..Touched::default()
+        };
+        touch_exprs(&d.requires, &mut t);
+        touch_exprs(&d.ensures, &mut t);
+        written.extend(t.written.iter().cloned());
+        lived.extend(t.lived.iter().cloned());
+        touched.push((name, t));
     }
     // A function's address can also be written down in a global's initialiser,
     // where no body mentions it. That is in fact the interesting case -- a
@@ -16581,10 +16683,18 @@ struct Body<'a> {
     /// when control reaches it. A `goto` is translated by translating its
     /// label's continuation there and then: Pulse has no jump, and every path
     /// to a label has to be typed on its own anyway.
-    gotos: Vec<(String, Vec<Rc<Stmt>>, Rc<Exprs>)>,
+    /// The fourth component lists the names the continuation mentions that
+    /// a scope nested in the labelled block also declares, each with how many
+    /// slots bore it when the block began.
+    gotos: Vec<(String, Vec<Rc<Stmt>>, Rc<Exprs>, Vec<(String, usize)>)>,
     /// Whether a loop encloses the statement being translated, so `break` and
     /// `continue` have something to leave.
     in_loop: bool,
+    /// Whether an arm of an `if` the author joined with `_ensures` encloses
+    /// the statement being translated. A `return` or `goto` there leaves by
+    /// Pulse's own `return`, as it does from a loop body, so the code after
+    /// the `if` is translated once, after the join, and not once per arm.
+    early_exit: bool,
     /// Ghost steps owed at the end of the current statement. A local array
     /// handed to a callee is converted to the view the callee asks for and
     /// back again, and the way back cannot be emitted until the call has been.
@@ -18734,6 +18844,74 @@ impl<'a> Body<'a> {
         }))
     }
 
+    /// `p.M.f.g`, with `p` an island in an overlay union and `M` the member
+    /// it is loaded through: the island is loaded whole -- the load says `M`
+    /// is the live member -- and the rest is a projection of that value, so
+    /// the read needs what the whole load needs and nothing more. `None` for
+    /// any other shape, including a path through another member, a union or
+    /// an array below `M`, or a bit-field: those stay rejected.
+    fn island_member_read(&mut self, e: &Expr) -> Result<Option<String>, String> {
+        let mut steps = Vec::new();
+        let mut cur = strip_vattr(e).clone();
+        let (island, u) = loop {
+            let ExprT::Member(b, f) = &cur.val else {
+                return Ok(None);
+            };
+            let b = strip_vattr(b).clone();
+            steps.push((b.clone(), f.clone()));
+            let Ok(bty) = self.ty_of(&b) else {
+                return Ok(None);
+            };
+            if let TypeT::TypeRef(TypeRefKind::Union(un)) = &peel(self.tds, &bty).val {
+                let name = un
+                    .val
+                    .strip_suffix("__island")
+                    .unwrap_or(&un.val)
+                    .to_string();
+                if island_member(self.tds, &name).is_some()
+                    && matches!(self.clone().overlay_leaf(&b, false),
+                                Ok(Some(ref fo)) if fo.pn.ends_with("__island"))
+                {
+                    break (b, name);
+                }
+            }
+            cur = b;
+        };
+        steps.reverse();
+        let Some((m0, _)) = island_member(self.tds, &u) else {
+            return Ok(None);
+        };
+        if *steps[0].1.val != *m0 {
+            return Ok(None);
+        }
+        let mut proj = Vec::new();
+        for (b, f) in &steps[1..] {
+            let bty = self.ty_of(b)?;
+            let TypeT::TypeRef(TypeRefKind::Struct(sn)) = &peel(self.tds, &bty).val else {
+                return Ok(None);
+            };
+            if bitfield_at(self.tds, &bty, &f.val).is_some() {
+                return Ok(None);
+            }
+            let fty = self.field_ty(b, f)?;
+            if matches!(peel(self.tds, &fty).val, TypeT::FixedArray(..)) {
+                return Ok(None);
+            }
+            proj.push(format!(".Struct_{}.fld_{}", sn.val, f.val));
+        }
+        let v = self.rvalue(&island)?;
+        let t = self.fresh(&steps[steps.len() - 1].1.val.to_string());
+        self.lines.push(format!(
+            "let {} = (Union_{}_{}?.v {}){};",
+            t,
+            u,
+            m0,
+            v,
+            proj.concat()
+        ));
+        Ok(Some(t))
+    }
+
     /// The union a member belongs to, if the emitter generated a type for it.
     fn union_of(&self, base: &Expr) -> Option<String> {
         let bty = self.ty_of(base).ok()?;
@@ -20644,6 +20822,29 @@ impl<'a> Body<'a> {
                         ));
                     }
                 };
+                // An array field of a struct held in pieces is held at its
+                // own address, as a scalar field of one is: there is no
+                // struct value to focus it out of, and the subscript still
+                // needs whatever array ownership the pieces give there.
+                if self.in_pieces(base) {
+                    let ff = self.open_field(base, f, false)?;
+                    if self.unaligned_field(&ff.sn, &ff.field) {
+                        return Err(format!(
+                            "array field `{}`, which is not aligned as its struct is packed, of a struct the contract holds in pieces",
+                            f.val
+                        ));
+                    }
+                    return Ok(ArrayPlace {
+                        addr: ff.at,
+                        pn,
+                        esize: format!("{}sz", esize),
+                        base: 0,
+                        close_read: ff.close_read,
+                        close_write: ff.close_write,
+                        maybe: false,
+                        walk: None,
+                    });
+                }
                 let ff = self.focus_field(base, f, false)?;
                 // A read goes back with the field's read-only unfocus, which
                 // hands the struct back at the very value it had. The general
@@ -22532,6 +22733,20 @@ impl<'a> Body<'a> {
                     // no ownership at all -- which is the whole point of
                     // publishing it as one.
                     Ok(value)
+                } else if self.env.lookup_global_var(v).is_some()
+                    && self.env.addressable_global(v).is_some()
+                    && let Ok(ty) = self.ty_of(e)
+                    && readable_field(self.tds, &ty)
+                    && let Some(pn) = palow_name(self.tds, &ty)
+                {
+                    // A mutable global the contract does not hand in. Its
+                    // address is fixed, so the read is `*(&g)`: it needs a
+                    // points-to of `g` at some fraction, which ghost code has
+                    // to bring, and a fraction never allows a write.
+                    let t = self.fresh(&v.val);
+                    self.lines
+                        .push(format!("let {} = {}_read addr_var_{};", t, pn, v.val));
+                    Ok(t)
                 } else if self.env.lookup_global_var(v).is_some() {
                     Err(format!(
                         "a read of `{}`, a global whose value is not fixed here",
@@ -22712,6 +22927,9 @@ impl<'a> Body<'a> {
                         .ok_or_else(|| format!("a field of {}", describe(&bty)))?;
                     let v = self.rvalue(base)?;
                     return Ok(format!("(({} <: {}).fld_{})", v, pn, f.val));
+                }
+                if let Some(x) = self.island_member_read(e)? {
+                    return Ok(x);
                 }
                 let hint = match &e.val {
                     ExprT::Member(_, f) => f.val.to_string(),
@@ -23656,6 +23874,23 @@ impl<'a> Body<'a> {
                 values.insert(i, self.arg_value(a)?);
             }
         }
+        // A call returning a struct or union is evaluated before the lends
+        // too: in `f(&u->m, g(&u->m))` g borrows the member itself, and has
+        // to give it back before f's lend takes it.
+        for (i, a) in args.iter().enumerate() {
+            if !values.contains_key(&i)
+                && outs.get(i) != Some(&true)
+                && matches!(&strip_casts(a).val, ExprT::FnCall(..))
+                && self.ty_of(a).is_ok_and(|t| {
+                    matches!(
+                        peel(self.tds, &t).val,
+                        TypeT::TypeRef(TypeRefKind::Struct(_) | TypeRefKind::Union(_))
+                    )
+                })
+            {
+                values.insert(i, self.arg_value(a)?);
+            }
+        }
         // A read-only callee leaves the union as it was, and the ownership
         // with it; only a callee that may store needs the follow.
         let mut follows: Vec<(String, String, String)> = Vec::new();
@@ -24564,6 +24799,17 @@ impl<'a> Body<'a> {
         // already holds a value gives it up first, which is the same step a
         // written local takes on its way to an `_out` parameter.
         if let Some(p) = self.out_place(a) {
+            // A field of an object the body holds in pieces (an asserted
+            // hole) that an `_assert` has just proved to be storage -- its
+            // `_pts_to_uninit` -- goes to the callee as that storage, as an
+            // initialising store would write it: there is no value to give
+            // up. Leaving the `_forget` out drops no obligation, since the
+            // callee's own precondition is still checked against what is
+            // there; it only stops asking for a value that never was.
+            let storage = matches!(&strip_vattr(&p).val, ExprT::Member(base, _) if self.in_pieces(base))
+                && self
+                    .place_path(&p)
+                    .is_some_and(|key| self.asserted_uninit.remove(&key));
             let f = self.place(&p, true)?;
             if f.unaligned {
                 let name = match &strip_vattr(&p).val {
@@ -24573,7 +24819,7 @@ impl<'a> Body<'a> {
                 return Err(misaligned_addr(&name));
             }
             self.lines.extend(f.open_write.iter().cloned());
-            if f.write_fn == format!("{}_write", f.pn) {
+            if !storage && f.write_fn == format!("{}_write", f.pn) {
                 self.lines.push(format!("{}_forget {};", f.pn, f.at));
             }
             self.pending_close.extend(f.close_write);
@@ -26955,7 +27201,11 @@ impl<'a> Body<'a> {
             // says its lifetime has ended.
             let released = self.lines.len();
             self.release_from(mark);
-            self.forget_loop_storage()?;
+            // A body that always leaves has given its storage back at each
+            // jump; the closing brace is not reached.
+            if !exits(&folded) {
+                self.forget_loop_storage()?;
+            }
             if SPLIT_INVARIANTS.load(std::sync::atomic::Ordering::Relaxed)
                 && !contract
                 && !self.diverged
@@ -27415,7 +27665,7 @@ impl<'a> Body<'a> {
                 self.close_own();
                 return Ok(());
             }
-            if self.atomic_literal_field(lhs, rhs) {
+            if self.atomic_literal_field(lhs, rhs) && !self.overlay_island_store(lhs) {
                 self.check_alias_snaps(s)?;
                 self.union_values.clear();
                 self.clear_fn_notes(lhs);
@@ -27659,6 +27909,22 @@ impl<'a> Body<'a> {
             && self
                 .ty_of(lhs)
                 .is_ok_and(|t| self.clone().write_literal_storage(&t, rhs, "a").is_ok())
+    }
+
+    // A literal stored to an island inside an overlay union is a whole-island
+    // byte store like any other value (`overlay_leaf`): it needs no arm on the
+    // path to be readable, where focusing member by member does.
+    fn overlay_island_store(&self, lhs: &Expr) -> bool {
+        let island = self
+            .ty_of(lhs)
+            .is_ok_and(|t| match &peel(self.tds, &t).val {
+                TypeT::TypeRef(TypeRefKind::Union(u)) => u
+                    .val
+                    .strip_suffix("__island")
+                    .is_some_and(|o| island_member(self.tds, o).is_some()),
+                _ => false,
+            });
+        island && matches!(self.clone().overlay_leaf(lhs, true), Ok(Some(_)))
     }
 
     fn zero_byte_arm_size(&self, rhs: &Expr) -> Option<u64> {
@@ -29425,7 +29691,7 @@ impl<'a> Body<'a> {
                         r?;
                     }
                     self.release_from(0);
-                    if self.in_loop {
+                    if self.returns_early() {
                         self.lines.push(match v {
                             Some(v) => format!("return {};", v),
                             None => "return ();".to_string(),
@@ -29437,6 +29703,26 @@ impl<'a> Body<'a> {
                         self.lines.push(v);
                     }
                     return Ok(has);
+                }
+                // An `_ensures` on an `if` is the author's join, and C reaches
+                // the code after the `if` only through it: an arm that leaves
+                // by `return` or `goto` leaves the function, not the join.
+                // Copying the rest of the block into each arm instead -- what
+                // the case below does for an `if` without one -- would never
+                // check the clause, and would translate (and verify) that rest
+                // once per arm. So the arms are translated against the join,
+                // with their exits as Pulse `return`s, and the rest once.
+                StmtT::If {
+                    then_branch,
+                    else_branch,
+                    ensures,
+                    ..
+                } if !ensures.is_empty() && (may_exit(then_branch) || may_exit(else_branch)) => {
+                    let outer = std::mem::replace(&mut self.early_exit, true);
+                    self.env.push_stmt(s);
+                    let r = self.stmt(s);
+                    self.early_exit = outer;
+                    r?;
                 }
                 StmtT::If {
                     cond,
@@ -29602,8 +29888,21 @@ impl<'a> Body<'a> {
                     ensures,
                 } => {
                     let cont: Vec<Rc<Stmt>> = stmts[i + 1..].to_vec();
+                    let text: String = cont.iter().map(|s| format!("{}\n", s.val)).collect();
+                    let mut inner = Vec::new();
+                    nested_decl_names(body, false, &mut inner);
+                    inner.sort();
+                    inner.dedup();
+                    let shadowed = inner
+                        .into_iter()
+                        .filter(|n| mentions_ident(&text, n))
+                        .map(|n| {
+                            let k = self.slots.iter().filter(|s| s.name == n).count();
+                            (n, k)
+                        })
+                        .collect();
                     self.gotos
-                        .push((label.val.to_string(), cont, ensures.clone()));
+                        .push((label.val.to_string(), cont, ensures.clone(), shadowed));
                     let mut seq = body.to_vec();
                     seq.push(StmtT::Goto(label.clone()).with_loc(s.loc.clone()));
                     let r = self.rest(&seq);
@@ -29614,14 +29913,26 @@ impl<'a> Body<'a> {
                     let Some(at) = self
                         .gotos
                         .iter()
-                        .rposition(|(n, _, _)| *n == label.val.to_string())
+                        .rposition(|(n, _, _, _)| *n == label.val.to_string())
                     else {
                         return Err(format!(
                             "a `goto {}`, whose label is not in scope",
                             label.val
                         ));
                     };
-                    let (_, cont, ensures) = self.gotos[at].clone();
+                    let (_, cont, ensures, shadowed) = self.gotos[at].clone();
+                    // The continuation is translated here, where a local of
+                    // the scope the `goto` leaves is still bound. A name it
+                    // mentions must mean what it means at the label, not
+                    // that local.
+                    for (n, k) in shadowed.iter() {
+                        if self.slots.iter().filter(|s| s.name == *n).count() > *k {
+                            return Err(format!(
+                                "a `goto {}` from a scope declaring `{}`, which the code after the label names: rename the local",
+                                label.val, n
+                            ));
+                        }
+                    }
                     // A label's `_ensures` is what the old translator needs to
                     // join the paths that reach it. Here there is no join --
                     // each path carries the continuation with it -- so what is
@@ -29651,10 +29962,17 @@ impl<'a> Body<'a> {
             return Ok(false);
         }
         self.release_from(0);
-        if self.in_loop {
+        if self.returns_early() {
             self.lines.push("return ();".to_string());
         }
         Ok(false)
+    }
+
+    /// Whether a `return` here is Pulse's early `return` rather than the
+    /// value of the enclosing block: in a loop body, and in an arm of an `if`
+    /// with an `_ensures` join, nothing after the exit is in the same block.
+    fn returns_early(&self) -> bool {
+        self.in_loop || self.early_exit
     }
 
     /// One arm of a returning `if`, translated into its own line buffer
@@ -29738,7 +30056,7 @@ impl<'a> Body<'a> {
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, false);
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
 
-        let folded = if self.in_loop {
+        let folded = if self.returns_early() {
             fold_exits(stmts)
         } else {
             stmts.clone()
@@ -29748,7 +30066,7 @@ impl<'a> Body<'a> {
                 if self.diverged {
                     break;
                 }
-                if self.in_loop && matches!(s.val, StmtT::Goto(_)) {
+                if self.returns_early() && matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     return Ok(true);
                 }
@@ -29758,12 +30076,14 @@ impl<'a> Body<'a> {
                     // arranges by folding the statements after an `if` into
                     // the arm that falls through. A loop body has no tail to
                     // be -- but Pulse has a `return` of its own, and this is
-                    // the one place worth spending it. Everything the frame
+                    // the place worth spending it, along with an arm of an
+                    // `if` whose `_ensures` joins the arms that stay.
+                    // Everything the frame
                     // holds is given back first, because nothing after this
                     // runs; whether what is left implies the postcondition is
                     // the loop invariant's business, which is where it
                     // belongs.
-                    if !self.in_loop {
+                    if !self.returns_early() {
                         return Err("a `return` that is not in tail position".to_string());
                     }
                     if let Some(e) = e {
@@ -29863,11 +30183,27 @@ impl<'a> Body<'a> {
     /// on its own.
     fn drop_seeded(&mut self, mark: usize) {
         for (addr, pre, post, g) in self.seeded.split_off(mark) {
-            self.lines.push(if self.laundered.contains(&g) {
-                "drop_is_valid _ _ _;".to_string()
-            } else {
-                format!("drop_is_valid {} {} {};", addr, pre, post)
-            });
+            self.lines
+                .push(Self::drop_line(&self.laundered, &g, &addr, &pre, &post));
+        }
+    }
+
+    /// The `drop_is_valid` for a validity seeded at `addr` with `pre`/`post`.
+    /// A laundered one is no longer stated at `addr`, so the address is left
+    /// to inference -- but only the address: with two validities in context,
+    /// `_ _ _` matches neither, while the pre and post it was seeded at are
+    /// still the target's own and pick it out.
+    fn drop_line(
+        laundered: &HashSet<String>,
+        g: &str,
+        addr: &str,
+        pre: &str,
+        post: &str,
+    ) -> String {
+        if laundered.contains(g) {
+            format!("drop_is_valid _ {} {};", pre, post)
+        } else {
+            format!("drop_is_valid {} {} {};", addr, pre, post)
         }
     }
 
@@ -29951,11 +30287,8 @@ impl<'a> Body<'a> {
                 if self.post_valid.contains(&g) {
                     continue;
                 }
-                self.lines.push(if self.laundered.contains(&g) {
-                    "drop_is_valid _ _ _;".to_string()
-                } else {
-                    format!("drop_is_valid {} {} {};", addr, pre, post)
-                });
+                self.lines
+                    .push(Self::drop_line(&self.laundered, &g, &addr, &pre, &post));
             }
         }
         // An `_out` array was handed over as storage and has to leave as a
@@ -30504,7 +30837,11 @@ fn zero_value(tds: &Typedefs, ty: &Type) -> Result<String, String> {
         // bytes here -- `null_addr` says its address is 0 -- but it is the
         // value that matters, because that is what a comparison with `NULL`
         // will ask about.
-        TypeT::Pointer(..) => Ok("null".to_string()),
+        // A function pointer is the same `ptr` as a data pointer
+        // (Pulse.Lib.C.Palow.FnPtr), so its zero is the same `null`, as in
+        // `zero_initializer`. Being null grants no `is_valid`, so a zeroed
+        // callback still cannot be called.
+        TypeT::Pointer(..) | TypeT::FnPtr { .. } => Ok("null".to_string()),
         TypeT::TypeRef(TypeRefKind::Struct(name)) => {
             let Some(si) = tds.structs.get(&*name.val) else {
                 return Err(format!("a zeroed struct {}", name.val));
@@ -31660,6 +31997,42 @@ fn returned_place_k(env: &Env, e: &Expr) -> Option<(Rc<Expr>, bool)> {
 /// `Seq.index s (walk_idx e a a + k)`), which quantifier triggers need.
 /// Whether `t` names the identifier `id`, or a primed version of it, as a
 /// whole word rather than as part of a longer name.
+/// The locals declared in scopes nested in `body`; with `nested` false,
+/// `body`'s own declarations are left out. A labelled block's body is the
+/// same scope as the statements around it.
+fn nested_decl_names(body: &Stmts, nested: bool, out: &mut Vec<String>) {
+    for s in body.iter() {
+        match &s.val {
+            StmtT::Decl(n, _) | StmtT::Let(n, _, _) | StmtT::DeclStackArray { name: n, .. } => {
+                if nested {
+                    out.push(n.val.to_string());
+                }
+            }
+            StmtT::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                nested_decl_names(then_branch, true, out);
+                nested_decl_names(else_branch, true, out);
+            }
+            StmtT::Match {
+                branches,
+                default_branch,
+                ..
+            } => {
+                for b in branches.iter() {
+                    nested_decl_names(&b.body, true, out);
+                }
+                nested_decl_names(default_branch, true, out);
+            }
+            StmtT::While { body, .. } => nested_decl_names(body, true, out),
+            StmtT::GotoBlock { body, .. } => nested_decl_names(body, nested, out),
+            _ => {}
+        }
+    }
+}
+
 fn mentions_ident(t: &str, id: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     t.match_indices(id).any(|(i, _)| {
@@ -33824,6 +34197,7 @@ fn emit_body(
         copied_call: false,
         gotos: Vec::new(),
         in_loop: false,
+        early_exit: false,
         pending_close: Vec::new(),
         open_elems: Vec::new(),
         nested_scatter: BTreeMap::new(),
@@ -34091,7 +34465,7 @@ fn is_zero(e: &Expr) -> bool {
 }
 
 /// A nested exit needs continuation lowering even when its sibling falls through.
-fn may_exit(stmts: &Stmts) -> bool {
+pub(crate) fn may_exit(stmts: &Stmts) -> bool {
     stmts.iter().any(|s| match &s.val {
         StmtT::Return(_) | StmtT::Goto(_) => true,
         StmtT::If {

@@ -1,0 +1,2 @@
+# one per function
+a `goto out` from a scope declaring `x`, which the code after the label names

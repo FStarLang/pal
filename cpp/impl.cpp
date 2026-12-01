@@ -6,9 +6,9 @@
 #include "clang/Lex/MacroArgs.h"
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
-#ifdef _WIN32
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#ifdef _WIN32
 #include <cstdlib>
 #else
 #include <dlfcn.h>
@@ -87,6 +87,20 @@ static bool hasTopLevelBreak(const Stmt *s) {
     if (hasTopLevelBreak(child))
       return true;
   return false;
+}
+
+// Whether control never reaches the end of `s`: its last statement, looking
+// through nested blocks, is a `break`, `continue`, `return` or `goto`. Only
+// the plain last statement counts; an `if` whose arms both jump is not
+// recognized, which is the conservative answer.
+static bool endsInJump(const Stmt *s) {
+  while (auto *c = dyn_cast_or_null<CompoundStmt>(s)) {
+    if (c->body_empty())
+      return false;
+    s = c->body_back();
+  }
+  return s && (isa<BreakStmt>(s) || isa<ContinueStmt>(s) ||
+               isa<ReturnStmt>(s) || isa<GotoStmt>(s));
 }
 
 // The variable an lvalue such as `v`, `v.f` or `v[i].f` designates part of.
@@ -507,19 +521,17 @@ public:
         }
         if (anchor)
           continue;
-        ctx.add_c_symbol(toStr(fd->getName()), 0,
-                         toStr(fd->getType().getCanonicalType().getAsString()),
-                         !fd->hasExternalFormalLinkage(),
-                         fd->doesThisDeclarationHaveABody(), fd->isInlined(),
-                         ignored, isAdmitted(fd),
-                         getRange(fd->getSourceRange()));
+        ctx.add_c_symbol(
+            toStr(fd->getName()), 0, toStr(linkageType(fd->getType())),
+            !fd->hasExternalFormalLinkage(), fd->doesThisDeclarationHaveABody(),
+            fd->isInlined(), ignored, isAdmitted(fd),
+            getRange(fd->getSourceRange()));
       } else if (auto *vd = dyn_cast<VarDecl>(d); vd && vd->isFileVarDecl()) {
-        ctx.add_c_symbol(toStr(vd->getName()), 1,
-                         toStr(vd->getType().getCanonicalType().getAsString()),
-                         !vd->hasExternalFormalLinkage(),
-                         vd->isThisDeclarationADefinition() !=
-                             VarDecl::DeclarationOnly,
-                         false, ignored, false, getRange(vd->getSourceRange()));
+        ctx.add_c_symbol(
+            toStr(vd->getName()), 1, toStr(linkageType(vd->getType())),
+            !vd->hasExternalFormalLinkage(),
+            vd->isThisDeclarationADefinition() != VarDecl::DeclarationOnly,
+            false, ignored, false, getRange(vd->getSourceRange()));
       } else if (auto *rd = dyn_cast<RecordDecl>(d);
                  rd && rd->isCompleteDefinition()) {
         if (rd->getIdentifier()) {
@@ -530,7 +542,7 @@ public:
           for (auto *field : rd->fields()) {
             signature +=
                 "|" + fieldNameStr(field) + ":" +
-                field->getType().getCanonicalType().getAsString() + ":" +
+                linkageType(field->getType()) + ":" +
                 std::to_string(layout.getFieldOffset(field->getFieldIndex()));
             if (field->isBitField())
               signature += ":" + std::to_string(field->getBitWidthValue());
@@ -542,11 +554,10 @@ public:
         if (!ignored)
           collectLinkage(rd);
       } else if (auto *td = dyn_cast<TypedefNameDecl>(d)) {
-        ctx.add_c_symbol(
-            toStr(td->getName()), 4,
-            toStr(td->getUnderlyingType().getCanonicalType().getAsString()),
-            false, false, false, ignored, false,
-            getRange(td->getSourceRange()));
+        ctx.add_c_symbol(toStr(td->getName()), 4,
+                         toStr(linkageType(td->getUnderlyingType())), false,
+                         false, false, ignored, false,
+                         getRange(td->getSourceRange()));
       } else if (auto *ed = dyn_cast<EnumDecl>(d)) {
         for (auto *constant : ed->enumerators()) {
           SmallString<32> value;
@@ -599,6 +610,28 @@ public:
   // from the field's index within its record. The index is deterministic and
   // shared by the field definition and every member access referring to it, so
   // the synthesized names stay consistent across the whole translation.
+  // A linkage signature spells an unnamed tag type by where it is declared.
+  // Two translation units can reach one header by different paths (`a.h`,
+  // `sub/../a.h`), so the location is printed with its path normalized:
+  // one declaration, one spelling, and distinct unnamed members stay distinct.
+  struct LinkagePaths : PrintingCallbacks {
+    std::string remapPath(StringRef path) const override {
+      SmallString<256> real;
+      if (!llvm::sys::fs::real_path(path, real))
+        return std::string(real);
+      SmallString<256> lexical(path);
+      llvm::sys::path::remove_dots(lexical, /*remove_dot_dot=*/true);
+      return std::string(lexical);
+    }
+  };
+
+  std::string linkageType(QualType type) {
+    static const LinkagePaths paths;
+    PrintingPolicy policy = astCtx->getPrintingPolicy();
+    policy.Callbacks = &paths;
+    return type.getCanonicalType().getAsString(policy);
+  }
+
   std::string fieldNameStr(FieldDecl const *f) {
     if (f->getIdentifier())
       return f->getName().str();
@@ -3158,9 +3191,13 @@ public:
         body = attrBody->getSubStmt();
       }
       auto savedIncrement = forLoopIncrement;
+      // A `break` in a loop body exits the loop, even inside a switch.
+      auto savedSwitchBreakForLoop = switchBreakId;
+      switchBreakId = nullptr;
       forLoopIncrement = nullptr;
       auto bodyStmts = trStmts(body);
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
       return stmts.push(mk_while(loc.clone(), trRValue(w->getCond()),
                                  std::move(invs), std::move(reqs),
                                  std::move(enss), std::move(bodyStmts)));
@@ -3363,9 +3400,13 @@ public:
         // Build body: original_body; first = false; cont = cond;
         auto bodyStmts = Vec<Rc<ir::Stmt>>::new_();
         auto savedIncrement = forLoopIncrement;
+        // A `break` in a loop body exits the loop, even inside a switch.
+        auto savedSwitchBreakForLoop = switchBreakId;
+        switchBreakId = nullptr;
         forLoopIncrement = nullptr;
         trStmt(bodyStmts, body);
         forLoopIncrement = savedIncrement;
+        switchBreakId = savedSwitchBreakForLoop;
         bodyStmts.push(mk_assign(loc.clone(),
                                  mk_lvalue_var(loc.clone(), firstId.clone()),
                                  mk_bool_lit(loc.clone(), false)));
@@ -3419,9 +3460,13 @@ public:
                                mk_lvalue_var(loc.clone(), firstId.clone()),
                                mk_bool_lit(loc.clone(), false)));
       auto savedIncrement = forLoopIncrement;
+      // A `break` in a loop body exits the loop, even inside a switch.
+      auto savedSwitchBreakForLoop = switchBreakId;
+      switchBreakId = nullptr;
       forLoopIncrement = nullptr;
       trStmt(bodyStmts, body);
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
 
       return stmts.push(mk_while(std::move(loc), std::move(whileCond),
                                  std::move(invs), std::move(reqs),
@@ -3656,9 +3701,17 @@ public:
       auto savedSwitchBreak = switchBreakId;
       switchBreakId = new Rc<ir::Ident>(brkId.clone());
 
-      auto caseEnss = [&]() {
+      // The switch's `_ensures` is its join, and each case's `if` carries it
+      // as its own, so a later case starts from it. That `if` is skipped
+      // until its case is reached, and the clause need not hold before then.
+      // As the join of an `if` whose arm may leave (`return`, `goto`) the
+      // clause would be checked on the skipping arm too (an `if`'s
+      // `_ensures` joins the arms that reach its end), so such a case gets
+      // none: the cases and code after it are copied into the arms that
+      // reach its end, as for any `if` that may leave without an `_ensures`.
+      auto caseEnss = [&](Vec<Rc<ir::Stmt>> &caseStmts) {
         auto enss = Vec<Rc<ir::Expr>>::new_();
-        if (!switchEnss.empty()) {
+        if (!switchEnss.empty() && !stmts_may_exit(caseStmts)) {
           auto combined = switchEnss.front().clone();
           for (size_t i = 1; i < switchEnss.size(); i++) {
             combined =
@@ -3712,9 +3765,10 @@ public:
             trStmt(thenStmts, bodyStmt);
 
           auto elseStmts = Vec<Rc<ir::Stmt>>::new_();
+          auto enss = caseEnss(thenStmts);
           stmts.push(mk_if(std::move(childLoc), std::move(cond),
                            std::move(thenStmts), std::move(elseStmts),
-                           caseEnss()));
+                           std::move(enss)));
 
         } else {
           if (!switchCanBreak) {
@@ -3742,9 +3796,10 @@ public:
             trStmt(thenStmts, bodyStmt);
 
           auto elseStmts = Vec<Rc<ir::Stmt>>::new_();
+          auto enss = caseEnss(thenStmts);
           stmts.push(mk_if(std::move(childLoc), std::move(notBrk),
                            std::move(thenStmts), std::move(elseStmts),
-                           caseEnss()));
+                           std::move(enss)));
         }
       }
 
@@ -3778,11 +3833,22 @@ public:
       }
 
       auto savedIncrement = forLoopIncrement;
+
+      // A `break` in a loop body exits the loop, even inside a switch.
+
+      auto savedSwitchBreakForLoop = switchBreakId;
+
+      switchBreakId = nullptr;
       forLoopIncrement = f->getInc();
       auto bodyStmts = trStmts(body);
-      if (f->getInc())
+      // The increment runs where an iteration reaches the end of the body. A
+      // body whose last statement is a jump never does (a `continue` already
+      // carries its own copy), and the increment after the jump would be
+      // dead code the verifier still has to check.
+      if (f->getInc() && !endsInJump(body))
         trStmt(bodyStmts, f->getInc());
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
 
       return stmts.push(mk_while(loc.clone(), std::move(cond), std::move(invs),
                                  std::move(reqs), std::move(enss),
@@ -3873,11 +3939,10 @@ public:
             if (!vd->getCanonicalDecl()
                      ->getLexicalDeclContext()
                      ->isFileContext()) {
-              ctx.add_c_symbol(
-                  toStr(vd->getName()), 1,
-                  toStr(vd->getType().getCanonicalType().getAsString()),
-                  !vd->hasExternalFormalLinkage(), false, false, isIgnored(vd),
-                  false, dloc.clone());
+              ctx.add_c_symbol(toStr(vd->getName()), 1,
+                               toStr(linkageType(vd->getType())),
+                               !vd->hasExternalFormalLinkage(), false, false,
+                               isIgnored(vd), false, dloc.clone());
               HandleDecl(vd);
             }
             continue;
@@ -4482,11 +4547,9 @@ public:
         return ctx.add_fn_defn(std::move(builder), std::move(body));
       } else {
         if (FD->doesThisDeclarationHaveABody() && !admit) {
-          std::string message =
-              "--only-function excludes body of `" + FD->getName().str() +
-              "`; only its external declaration is translated";
-          ctx.report_diag(getRange(FD->getSourceRange()), false,
-                          toStr(message));
+          ctx.exclude_function_body(getRange(FD->getSourceRange()),
+                                    getRange(FD->getBody()->getSourceRange()),
+                                    toStr(FD->getName()));
         }
         return ctx.add_fn_decl(std::move(builder));
       }
