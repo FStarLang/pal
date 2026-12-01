@@ -3733,7 +3733,11 @@ Limitations:
    made the object whole again: without it the emitter would go on treating
    the object as a heap of fields, and the next write through it would be
    lowered as a write into storage that the author's gather has already
-   consumed. A branch carries all of this: which fields of each slot have
+   consumed. The other closing form, `$released(struct T) $(p)`, says the
+   author's step has taken the pieces back *without* making a value --
+   typically to hand the object on as raw storage -- and the emitter simply
+   forgets the object: nothing is emitted, and a piece the step did not
+   consume is still in the context for Pulse to reject. A branch carries all of this: which fields of each slot have
    been written, which objects are scattered one level further in, and the
    slots standing for a nested field's own storage all cross the join, and
    the two arms must agree on them. Without that, the code after the join
@@ -8059,7 +8063,52 @@ Limitations:
     for omitted members. An explicitly false flag does not imply a zero
     storage byte (`bitfield_init_padding_bad`). This does not publish new
     bit-field constants for static objects.
-108. **A constant fill of a whole overlay union.** `memset(p, c, sizeof(*p))`
+108. **Reading an object that arrived in pieces.** `$scattered(struct T) $(p)`
+    made the body's writes fill `*p` by address, but a read of a field the
+    body had not written still focused the whole object, which needs every
+    field to hold a value -- so a handler could not read a wrapper whose
+    submitter left one field unwritten, even with the other fields' cells in
+    hand. A read of any field of a `$scattered` object now goes by address
+    to that field's own points-to, which the contract or the author's ghost
+    step must hold with a value; a field that is storage, or that nothing
+    holds, is still rejected (`scattered_read_uninit`,
+    `scattered_read_no_cell`). `$scattered` of a struct-typed field of an
+    object that is itself `$scattered` -- `$scattered(struct S) $(&p->f)` --
+    marks the field as in pieces inside it, as a write would have, so
+    `p->f.g` is read by address too, where it was refused as a read of a
+    field that had not been written (`scattered_read`). An object that is
+    not `$scattered` is read as before.
+109. **Filling an object reached through a loaded pointer.** A pointer local
+    declared `NULL` and then loaded exactly once from a field or through a
+    pointer (`h = NULL; ... h = b->h;`) was not given a storage snapshot,
+    because only a call's result was: a `$scattered` hint on it found
+    nothing to fill by address, and every write focused the whole object.
+    When a later `$scattered` hint names such a local, the load is now the
+    one assignment the snapshot stands for, exactly as a call result is --
+    one assignment between the `NULL` and the hint and none after, and the
+    only such hint in the body. The load and the hint sit either both at the
+    top level of the body, or both in the same arm of a conditional or the
+    same block a `goto` was lowered into (as when the fill follows a failed
+    status check); a nested snapshot covers that block only. Each use
+    asserts that the local still holds the snapshot, which F* checks;
+    nothing is assumed. A second load, a load in only one arm with the hint
+    outside it, a reassignment after the hint, a load and hint in a loop
+    body, or a second hint after the block that holds the load gets no
+    snapshot and fails in F* as before (`scatter_member_load_twice`,
+    `scatter_member_load_branch`, `scatter_member_load_retarget`,
+    `scatter_member_load_loop`, `scatter_member_load_after_block`). The fill
+    has a new closing form, `$released(struct T) $(p)`: the author's own
+    step has given the written fields' values up and gathered the storage,
+    and the emitter forgets the object -- no code, no new facts. Pieces the
+    step leaves behind are rejected by Pulse
+    (`scatter_released_leftover`), and `$released` of an object the body is
+    not filling is an emitter error (`scatter_released_unscattered`).
+    `$gathered` now resolves a snapshot local the same way, and a join frame
+    over a slot named for an address rather than a variable -- such a
+    snapshot -- binds its value under a fresh name where it used to emit a
+    binder that was not an identifier (`scatter_member_load`,
+    `scatter_gathered_join`).
+110. **A constant fill of a whole overlay union.** `memset(p, c, sizeof(*p))`
     with a nonzero `c` over a structure models the structure as held
     uninitialized, because the bytes need not encode any value of it. An
     `_overlay` union is different: its value *is* its bytes, so the fill
