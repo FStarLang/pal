@@ -507,19 +507,17 @@ public:
         }
         if (anchor)
           continue;
-        ctx.add_c_symbol(toStr(fd->getName()), 0,
-                         toStr(linkageType(fd->getType())),
-                         !fd->hasExternalFormalLinkage(),
-                         fd->doesThisDeclarationHaveABody(), fd->isInlined(),
-                         ignored, isAdmitted(fd),
-                         getRange(fd->getSourceRange()));
+        ctx.add_c_symbol(
+            toStr(fd->getName()), 0, toStr(linkageType(fd->getType())),
+            !fd->hasExternalFormalLinkage(), fd->doesThisDeclarationHaveABody(),
+            fd->isInlined(), ignored, isAdmitted(fd),
+            getRange(fd->getSourceRange()));
       } else if (auto *vd = dyn_cast<VarDecl>(d); vd && vd->isFileVarDecl()) {
-        ctx.add_c_symbol(toStr(vd->getName()), 1,
-                         toStr(linkageType(vd->getType())),
-                         !vd->hasExternalFormalLinkage(),
-                         vd->isThisDeclarationADefinition() !=
-                             VarDecl::DeclarationOnly,
-                         false, ignored, false, getRange(vd->getSourceRange()));
+        ctx.add_c_symbol(
+            toStr(vd->getName()), 1, toStr(linkageType(vd->getType())),
+            !vd->hasExternalFormalLinkage(),
+            vd->isThisDeclarationADefinition() != VarDecl::DeclarationOnly,
+            false, ignored, false, getRange(vd->getSourceRange()));
       } else if (auto *rd = dyn_cast<RecordDecl>(d);
                  rd && rd->isCompleteDefinition()) {
         if (rd->getIdentifier()) {
@@ -542,11 +540,10 @@ public:
         if (!ignored)
           collectLinkage(rd);
       } else if (auto *td = dyn_cast<TypedefNameDecl>(d)) {
-        ctx.add_c_symbol(
-            toStr(td->getName()), 4,
-            toStr(linkageType(td->getUnderlyingType())),
-            false, false, false, ignored, false,
-            getRange(td->getSourceRange()));
+        ctx.add_c_symbol(toStr(td->getName()), 4,
+                         toStr(linkageType(td->getUnderlyingType())), false,
+                         false, false, ignored, false,
+                         getRange(td->getSourceRange()));
       } else if (auto *ed = dyn_cast<EnumDecl>(d)) {
         for (auto *constant : ed->enumerators()) {
           SmallString<32> value;
@@ -3889,11 +3886,10 @@ public:
             if (!vd->getCanonicalDecl()
                      ->getLexicalDeclContext()
                      ->isFileContext()) {
-              ctx.add_c_symbol(
-                  toStr(vd->getName()), 1,
-                  toStr(linkageType(vd->getType())),
-                  !vd->hasExternalFormalLinkage(), false, false, isIgnored(vd),
-                  false, dloc.clone());
+              ctx.add_c_symbol(toStr(vd->getName()), 1,
+                               toStr(linkageType(vd->getType())),
+                               !vd->hasExternalFormalLinkage(), false, false,
+                               isIgnored(vd), false, dloc.clone());
               HandleDecl(vd);
             }
             continue;
