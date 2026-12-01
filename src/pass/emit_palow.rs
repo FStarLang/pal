@@ -3990,6 +3990,10 @@ impl<'a> Spec<'a> {
                     k => Ok(format!("({} +! {}sz)", a, k)),
                 }
             }
+            // A local in a body-level annotation lives in a slot, and the slot
+            // is its address. A function contract has no locals, so `addrs` is
+            // empty there.
+            ExprT::Var(v) if self.addrs.contains_key(&*v.val) => Ok(self.addrs[&*v.val].clone()),
             // A mutable global's address is a closed term the model already
             // publishes, so `&g` in a contract is that term. Ownership of it
             // is a separate matter and still has to be stated; what this says
@@ -4997,6 +5001,10 @@ impl<'a> Spec<'a> {
                                 .unwrap_or_else(|| format!("var_{}", n))
                         }
                         ExprT::Deref(p) => self.value(p, w)?,
+                        // A field or constant element of a place the
+                        // clause can already address -- a local's slot, a
+                        // pointer's pointee -- is that address plus an offset.
+                        ExprT::Member(..) | ExprT::Index(..) => self.addr_of(expr, w)?,
                         _ => {
                             return Err("`$&` of something a contract cannot address".to_string());
                         }
@@ -16675,10 +16683,18 @@ struct Body<'a> {
     /// when control reaches it. A `goto` is translated by translating its
     /// label's continuation there and then: Pulse has no jump, and every path
     /// to a label has to be typed on its own anyway.
-    gotos: Vec<(String, Vec<Rc<Stmt>>, Rc<Exprs>)>,
+    /// The fourth component lists the names the continuation mentions that
+    /// a scope nested in the labelled block also declares, each with how many
+    /// slots bore it when the block began.
+    gotos: Vec<(String, Vec<Rc<Stmt>>, Rc<Exprs>, Vec<(String, usize)>)>,
     /// Whether a loop encloses the statement being translated, so `break` and
     /// `continue` have something to leave.
     in_loop: bool,
+    /// Whether an arm of an `if` the author joined with `_ensures` encloses
+    /// the statement being translated. A `return` or `goto` there leaves by
+    /// Pulse's own `return`, as it does from a loop body, so the code after
+    /// the `if` is translated once, after the join, and not once per arm.
+    early_exit: bool,
     /// Ghost steps owed at the end of the current statement. A local array
     /// handed to a callee is converted to the view the callee asks for and
     /// back again, and the way back cannot be emitted until the call has been.
@@ -29558,7 +29574,7 @@ impl<'a> Body<'a> {
                         r?;
                     }
                     self.release_from(0);
-                    if self.in_loop {
+                    if self.returns_early() {
                         self.lines.push(match v {
                             Some(v) => format!("return {};", v),
                             None => "return ();".to_string(),
@@ -29570,6 +29586,26 @@ impl<'a> Body<'a> {
                         self.lines.push(v);
                     }
                     return Ok(has);
+                }
+                // An `_ensures` on an `if` is the author's join, and C reaches
+                // the code after the `if` only through it: an arm that leaves
+                // by `return` or `goto` leaves the function, not the join.
+                // Copying the rest of the block into each arm instead -- what
+                // the case below does for an `if` without one -- would never
+                // check the clause, and would translate (and verify) that rest
+                // once per arm. So the arms are translated against the join,
+                // with their exits as Pulse `return`s, and the rest once.
+                StmtT::If {
+                    then_branch,
+                    else_branch,
+                    ensures,
+                    ..
+                } if !ensures.is_empty() && (may_exit(then_branch) || may_exit(else_branch)) => {
+                    let outer = std::mem::replace(&mut self.early_exit, true);
+                    self.env.push_stmt(s);
+                    let r = self.stmt(s);
+                    self.early_exit = outer;
+                    r?;
                 }
                 StmtT::If {
                     cond,
@@ -29735,8 +29771,21 @@ impl<'a> Body<'a> {
                     ensures,
                 } => {
                     let cont: Vec<Rc<Stmt>> = stmts[i + 1..].to_vec();
+                    let text: String = cont.iter().map(|s| format!("{}\n", s.val)).collect();
+                    let mut inner = Vec::new();
+                    nested_decl_names(body, false, &mut inner);
+                    inner.sort();
+                    inner.dedup();
+                    let shadowed = inner
+                        .into_iter()
+                        .filter(|n| mentions_ident(&text, n))
+                        .map(|n| {
+                            let k = self.slots.iter().filter(|s| s.name == n).count();
+                            (n, k)
+                        })
+                        .collect();
                     self.gotos
-                        .push((label.val.to_string(), cont, ensures.clone()));
+                        .push((label.val.to_string(), cont, ensures.clone(), shadowed));
                     let mut seq = body.to_vec();
                     seq.push(StmtT::Goto(label.clone()).with_loc(s.loc.clone()));
                     let r = self.rest(&seq);
@@ -29747,14 +29796,26 @@ impl<'a> Body<'a> {
                     let Some(at) = self
                         .gotos
                         .iter()
-                        .rposition(|(n, _, _)| *n == label.val.to_string())
+                        .rposition(|(n, _, _, _)| *n == label.val.to_string())
                     else {
                         return Err(format!(
                             "a `goto {}`, whose label is not in scope",
                             label.val
                         ));
                     };
-                    let (_, cont, ensures) = self.gotos[at].clone();
+                    let (_, cont, ensures, shadowed) = self.gotos[at].clone();
+                    // The continuation is translated here, where a local of
+                    // the scope the `goto` leaves is still bound. A name it
+                    // mentions must mean what it means at the label, not
+                    // that local.
+                    for (n, k) in shadowed.iter() {
+                        if self.slots.iter().filter(|s| s.name == *n).count() > *k {
+                            return Err(format!(
+                                "a `goto {}` from a scope declaring `{}`, which the code after the label names: rename the local",
+                                label.val, n
+                            ));
+                        }
+                    }
                     // A label's `_ensures` is what the old translator needs to
                     // join the paths that reach it. Here there is no join --
                     // each path carries the continuation with it -- so what is
@@ -29784,10 +29845,17 @@ impl<'a> Body<'a> {
             return Ok(false);
         }
         self.release_from(0);
-        if self.in_loop {
+        if self.returns_early() {
             self.lines.push("return ();".to_string());
         }
         Ok(false)
+    }
+
+    /// Whether a `return` here is Pulse's early `return` rather than the
+    /// value of the enclosing block: in a loop body, and in an arm of an `if`
+    /// with an `_ensures` join, nothing after the exit is in the same block.
+    fn returns_early(&self) -> bool {
+        self.in_loop || self.early_exit
     }
 
     /// One arm of a returning `if`, translated into its own line buffer
@@ -29871,7 +29939,7 @@ impl<'a> Body<'a> {
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, false);
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
 
-        let folded = if self.in_loop {
+        let folded = if self.returns_early() {
             fold_exits(stmts)
         } else {
             stmts.clone()
@@ -29881,7 +29949,7 @@ impl<'a> Body<'a> {
                 if self.diverged {
                     break;
                 }
-                if self.in_loop && matches!(s.val, StmtT::Goto(_)) {
+                if self.returns_early() && matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     return Ok(true);
                 }
@@ -29891,12 +29959,14 @@ impl<'a> Body<'a> {
                     // arranges by folding the statements after an `if` into
                     // the arm that falls through. A loop body has no tail to
                     // be -- but Pulse has a `return` of its own, and this is
-                    // the one place worth spending it. Everything the frame
+                    // the place worth spending it, along with an arm of an
+                    // `if` whose `_ensures` joins the arms that stay.
+                    // Everything the frame
                     // holds is given back first, because nothing after this
                     // runs; whether what is left implies the postcondition is
                     // the loop invariant's business, which is where it
                     // belongs.
-                    if !self.in_loop {
+                    if !self.returns_early() {
                         return Err("a `return` that is not in tail position".to_string());
                     }
                     if let Some(e) = e {
@@ -31810,6 +31880,42 @@ fn returned_place_k(env: &Env, e: &Expr) -> Option<(Rc<Expr>, bool)> {
 /// `Seq.index s (walk_idx e a a + k)`), which quantifier triggers need.
 /// Whether `t` names the identifier `id`, or a primed version of it, as a
 /// whole word rather than as part of a longer name.
+/// The locals declared in scopes nested in `body`; with `nested` false,
+/// `body`'s own declarations are left out. A labelled block's body is the
+/// same scope as the statements around it.
+fn nested_decl_names(body: &Stmts, nested: bool, out: &mut Vec<String>) {
+    for s in body.iter() {
+        match &s.val {
+            StmtT::Decl(n, _) | StmtT::Let(n, _, _) | StmtT::DeclStackArray { name: n, .. } => {
+                if nested {
+                    out.push(n.val.to_string());
+                }
+            }
+            StmtT::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                nested_decl_names(then_branch, true, out);
+                nested_decl_names(else_branch, true, out);
+            }
+            StmtT::Match {
+                branches,
+                default_branch,
+                ..
+            } => {
+                for b in branches.iter() {
+                    nested_decl_names(&b.body, true, out);
+                }
+                nested_decl_names(default_branch, true, out);
+            }
+            StmtT::While { body, .. } => nested_decl_names(body, true, out),
+            StmtT::GotoBlock { body, .. } => nested_decl_names(body, nested, out),
+            _ => {}
+        }
+    }
+}
+
 fn mentions_ident(t: &str, id: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     t.match_indices(id).any(|(i, _)| {
@@ -33881,6 +33987,7 @@ fn emit_body(
         copied_call: false,
         gotos: Vec::new(),
         in_loop: false,
+        early_exit: false,
         pending_close: Vec::new(),
         open_elems: Vec::new(),
         nested_scatter: BTreeMap::new(),
@@ -34148,7 +34255,7 @@ fn is_zero(e: &Expr) -> bool {
 }
 
 /// A nested exit needs continuation lowering even when its sibling falls through.
-fn may_exit(stmts: &Stmts) -> bool {
+pub(crate) fn may_exit(stmts: &Stmts) -> bool {
     stmts.iter().any(|s| match &s.val {
         StmtT::Return(_) | StmtT::Goto(_) => true,
         StmtT::If {

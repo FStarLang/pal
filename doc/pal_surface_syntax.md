@@ -318,6 +318,10 @@ The contents of a mutable array the arms may write are bound afresh, so restate 
 
 Annotated `if`s nest: one may end an arm of another, or a loop body, and an explicit `_ensures` on an `if` directly before a loop is used as written rather than replaced by the loop's invariant (`test/if_ensures_tail`).
 
+An arm of an annotated `if` may also leave it, by `return` or by a `goto` out of the `if`. The `_ensures` is then the join of the arms that reach its end, and is checked on those arms only; an arm that leaves becomes a Pulse `return` from the rest of the function, and the code after the `if` is translated once, after the join (`test/if_ensures_exit`, `test/if_ensures_exit_bad`). Without an `_ensures`, the code after such an `if` is copied into each arm that reaches the end, so it is checked, and its size counted, once per arm.
+
+A `switch` that is not lowered to a `match` becomes one `if` per case, and each carries the switch's `_ensures` as its join, so a later case starts from it. A case that may leave the switch, by `return` or `goto`, is the exception: its `if` is skipped until the case is reached, where the clause need not hold yet, so it gets no `_ensures` and the code after it is copied as above. The clause is still checked on the cases that reach the end of the switch (`test/switch_ensures_exit`, `test/switch_ensures_exit_bad`).
+
 PAL supplies two joins of its own. An `if` without `_ensures` whose arms write locals and that is directly followed by a loop with pure `_invariant`s gets those invariants as its join, since they are what the loop needs on entry (`test/if_loop_join`). An `if` without `_ensures` with a loop in an arm, followed by nothing but straight-line code ending in `return` (musl's `wmemmove`), has that tail copied into both arms, so there is no join at all (`test/if_loops_tail`).
 
 A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:` inside an initializer, for instance, makes the store of the whole initializer a conditional, and each arm writes every field. `_ghost_stmt(pal_next_if requires P ensures Q)` attaches the Pulse clauses `requires P ensures Q` to the next conditional of the lowered body; `P` and `Q` are Pulse, with antiquotation, and both arms must establish `Q`. In those arms, each store of an element into fresh storage of an array of overlay-containing records is followed by a checked step (`Pulse.Lib.C.Palow.ArrayCheckpoint.seal`) that names the array's contents after the write, instead of carrying the update of the contents before it (`test/overlay_array_next_if`). What the step keeps about the new contents is their length and that every slot written so far, in order, is initialised -- not the values written, which would bring the chain of updates back into every later proof. So `Q` can say the array is fully written, but not what it holds. PAL rejects a hint that no conditional follows, a second hint before the first is used, a hint without both clauses, and a hint before an `if` that has its own `_ensures` (`test/next_if_hint_bad`).
@@ -325,6 +329,8 @@ A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:`
 ### Labels
 
 A label may carry `_ensures` clauses, which hold whenever control reaches it, by a `goto` or by falling through: `finish: _ensures(...)`. PAL checks them at every path into the label, so they accept the same language as `_assert`: array contents of parameters and of locals that alias them, `_length`, quantifiers over memory, `_old(p)[k]` and `_old(p[k])` (`test/label_array_ensures`, after musl's `strlcpy`).
+
+The code after a label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local of the same name as a variable that code names: the name there means the outer variable, which PAL reports rather than confuse with the local; rename the local (`test/goto_shadow_reject`, `test/goto_shadow`).
 
 ### Refinements for data types
 
