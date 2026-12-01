@@ -1487,8 +1487,12 @@ modelled instead as its bytes:
   representation of the value (what the padding gets is not said) and no
   other byte, so the other views' fields keep theirs. The outer overlay
   union's `union_V_union_U__island_read`/`_write` do the same at a constant
-  offset. Reading a member of an island, or an island whose first member
-  holds a union, is rejected; `_unchanged` of it works as for any region.
+  offset. A field of the island's first member, when that member is a struct
+  (`p->status.lo`), is read by loading the island whole (so it needs
+  `union_U__island_readable`) and projecting the field from the first member's
+  value. Reading any other member of an island, a field below a nested union
+  or array, a bit-field, or an island whose first member holds a union, is
+  rejected; `_unchanged` of it works as for any region.
   Members of an overlay union may be structs, unions, scalars (with the same
   `is`/`get`/`focus` functions as a struct member) or integer arrays (whose
   elements are reached by the scalar accessors below, at constant
@@ -8059,3 +8063,18 @@ Limitations:
     for omitted members. An explicitly false flag does not imply a zero
     storage byte (`bitfield_init_padding_bad`). This does not publish new
     bit-field constants for static objects.
+108. **Reading an object that arrived in pieces.** `$scattered(struct T) $(p)`
+    made the body's writes fill `*p` by address, but a read of a field the
+    body had not written still focused the whole object, which needs every
+    field to hold a value -- so a handler could not read a wrapper whose
+    submitter left one field unwritten, even with the other fields' cells in
+    hand. A read of any field of a `$scattered` object now goes by address
+    to that field's own points-to, which the contract or the author's ghost
+    step must hold with a value; a field that is storage, or that nothing
+    holds, is still rejected (`scattered_read_uninit`,
+    `scattered_read_no_cell`). `$scattered` of a struct-typed field of an
+    object that is itself `$scattered` -- `$scattered(struct S) $(&p->f)` --
+    marks the field as in pieces inside it, as a write would have, so
+    `p->f.g` is read by address too, where it was refused as a read of a
+    field that had not been written (`scattered_read`). An object that is
+    not `$scattered` is read as before.
