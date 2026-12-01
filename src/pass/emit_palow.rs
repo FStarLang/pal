@@ -29127,7 +29127,10 @@ impl<'a> Body<'a> {
                             && !slot.init
                             && then.prescattered.contains(&slot.addr)
                             && els.prescattered.contains(&slot.addr)
-                            && !then.nested_scatter.values().any(|(a, _, _)| *a == slot.addr)
+                            && !then
+                                .nested_scatter
+                                .values()
+                                .any(|(a, _, _)| *a == slot.addr)
                             && !els.nested_scatter.values().any(|(a, _, _)| *a == slot.addr)
                         {
                             let common: BTreeSet<String> = then.scattered[i]
