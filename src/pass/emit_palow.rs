@@ -19333,8 +19333,7 @@ impl<'a> Body<'a> {
             // values, and the read needs that field's points-to and nothing
             // more. Focusing it instead would need the whole object to be a
             // value, which it may never be -- a field nobody wrote.
-            if !self.scattered_set(target).contains(&*f.val) && !self.prescattered.contains(&ff.a)
-            {
+            if !self.scattered_set(target).contains(&*f.val) && !self.prescattered.contains(&ff.a) {
                 return None;
             }
             return Some(Focus {
