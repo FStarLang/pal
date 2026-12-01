@@ -318,6 +318,10 @@ The contents of a mutable array the arms may write are bound afresh, so restate 
 
 Annotated `if`s nest: one may end an arm of another, or a loop body, and an explicit `_ensures` on an `if` directly before a loop is used as written rather than replaced by the loop's invariant (`test/if_ensures_tail`).
 
+An arm of an annotated `if` may also leave it, by `return` or by a `goto` out of the `if`. The `_ensures` is then the join of the arms that reach its end, and is checked on those arms only; an arm that leaves becomes a Pulse `return` from the rest of the function, and the code after the `if` is translated once, after the join (`test/if_ensures_exit`, `test/if_ensures_exit_bad`). Without an `_ensures`, the code after such an `if` is copied into each arm that reaches the end, so it is checked, and its size counted, once per arm.
+
+A `switch` that is not lowered to a `match` becomes one `if` per case, and each carries the switch's `_ensures` as its join, so a later case starts from it. A case that may leave the switch, by `return` or `goto`, is the exception: its `if` is skipped until the case is reached, where the clause need not hold yet, so it gets no `_ensures` and the code after it is copied as above. The clause is still checked on the cases that reach the end of the switch (`test/switch_ensures_exit`, `test/switch_ensures_exit_bad`).
+
 PAL supplies two joins of its own. An `if` without `_ensures` whose arms write locals and that is directly followed by a loop with pure `_invariant`s gets those invariants as its join, since they are what the loop needs on entry (`test/if_loop_join`). An `if` without `_ensures` with a loop in an arm, followed by nothing but straight-line code ending in `return` (musl's `wmemmove`), has that tail copied into both arms, so there is no join at all (`test/if_loops_tail`).
 
 A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:` inside an initializer, for instance, makes the store of the whole initializer a conditional, and each arm writes every field. `_ghost_stmt(pal_next_if requires P ensures Q)` attaches the Pulse clauses `requires P ensures Q` to the next conditional of the lowered body; `P` and `Q` are Pulse, with antiquotation, and both arms must establish `Q`. In those arms, each store of an element into fresh storage of an array of overlay-containing records is followed by a checked step (`Pulse.Lib.C.Palow.ArrayCheckpoint.seal`) that names the array's contents after the write, instead of carrying the update of the contents before it (`test/overlay_array_next_if`). What the step keeps about the new contents is their length and that every slot written so far, in order, is initialised -- not the values written, which would bring the chain of updates back into every later proof. So `Q` can say the array is fully written, but not what it holds. PAL rejects a hint that no conditional follows, a second hint before the first is used, a hint without both clauses, and a hint before an `if` that has its own `_ensures` (`test/next_if_hint_bad`).
@@ -325,6 +329,8 @@ A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:`
 ### Labels
 
 A label may carry `_ensures` clauses, which hold whenever control reaches it, by a `goto` or by falling through: `finish: _ensures(...)`. PAL checks them at every path into the label, so they accept the same language as `_assert`: array contents of parameters and of locals that alias them, `_length`, quantifiers over memory, `_old(p)[k]` and `_old(p[k])` (`test/label_array_ensures`, after musl's `strlcpy`).
+
+The code after a label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local of the same name as a variable that code names: the name there means the outer variable, which PAL reports rather than confuse with the local; rename the local (`test/goto_shadow_reject`, `test/goto_shadow`).
 
 ### Refinements for data types
 
@@ -424,7 +430,7 @@ Notes:
 - **Context sensitivity.** A parameter is a value (`var_p`), and a local lives at an address (`loc_x`). `$(x)` of a local in body position (a block / `if` `_ensures`, a `_ghost_stmt`) reads it first and substitutes the result; in a loop invariant it is the invariant's existential (`inv_x`). Use `$&(x)` to talk about a local's storage.
 - **Special names.** `this` (inside `_refine*`, the value being refined; reach fields with `this.f`) and `return` (inside `_ensures`, the returned value).
 - **Field accesses are automatic.** PAL focuses a field before reading or writing it and unfocuses afterwards, and scatters / gathers a struct being initialised field by field; `$unfold` / `$fold` are only needed when your own ghost code wants the pieces.
-- **Explicit field loans.** An `_assert(_inline_pulse(...))` naming a generated `struct_T_hole_field` selects direct field access for that object. After returning the loan, assert its `struct_T_pts_to` to resume automatic focusing. Both assertions are proof obligations; asserting the whole cannot recover a missing field.
+- **Explicit field loans.** An `_assert(_inline_pulse(...))` naming a generated `struct_T_hole_field` selects direct field access for that object. After returning the loan, assert its `struct_T_pts_to` to resume automatic focusing. Both assertions are proof obligations; asserting the whole cannot recover a missing field. The hole may also be your own predicate, in any module, whose unqualified name starts with `struct_T_hole_` (`Loan.struct_packet_hole_lent`, not `Loan.my_struct_packet_hole_lent`): one that leaves out several fields, or holds some at a smaller fraction, selects direct access the same way (`test/native_struct_user_hole`, `test/native_struct_user_hole_bad`).
 
 `test/antiquot/antiquot.c` exercises every form.
 
@@ -610,7 +616,11 @@ fn func_bump () (#gval_counter: erased UInt32.t)
 
 In spec position `g` reads as the contract's value `gval_g`, and `_old(g)` as
 its pre-state value. Ownership threads through calls like any other: a caller
-holding `_live(g)` hands it to the callee and gets it back.
+holding `_live(g)` hands it to the callee and gets it back. This holds for a
+function with no body, too (defined in another unit): its `_live(g)` is the
+same points-to, so its callers give `g` up for the call and know of `g`'s
+value afterwards only what its `_ensures` says (`test/global_live_extern_decl`,
+`test/global_live_extern_decl_bad`).
 
 The permission has to enter the program somewhere, and that somewhere is the
 entrypoint: `main` (or whatever the build treats as one) simply *assumes* it in
