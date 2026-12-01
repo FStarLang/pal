@@ -15256,6 +15256,29 @@ pub fn emit_palow(
         decayed.extend(t.refs.iter().cloned());
         touched.push((d.decl.name.val.to_string(), t));
     }
+    // A function defined in another unit has only its contract here, and the
+    // contract is what its callers are checked against: `_live(g)` in it is
+    // `g`'s points-to exactly as in one with a body. Without this the
+    // declaration claimed nothing of `g`, and a caller kept `g`'s permission,
+    // and what it knew of `g`'s value, across a call that may write `g`.
+    for decl in &tu.decls {
+        let DeclT::FnDecl(d) = &decl.val else {
+            continue;
+        };
+        let name = d.name.val.to_string();
+        if defined.contains(&name) {
+            continue;
+        }
+        let mut t = Touched {
+            inferring_globals: true,
+            ..Touched::default()
+        };
+        touch_exprs(&d.requires, &mut t);
+        touch_exprs(&d.ensures, &mut t);
+        written.extend(t.written.iter().cloned());
+        lived.extend(t.lived.iter().cloned());
+        touched.push((name, t));
+    }
     // A function's address can also be written down in a global's initialiser,
     // where no body mentions it. That is in fact the interesting case -- a
     // dispatch table is a constant, and the whole point of a constant one is
