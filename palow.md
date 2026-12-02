@@ -8174,3 +8174,48 @@ Limitations:
     load that is not of a pointer gets no snapshot. `scatter_param_rebound`
     and `scatter_cast_load` read a field of a record whose other field was
     never written, and both were refused at cfd54a4.
+
+113. **A ghost step between a call's arguments and the call.** A
+    `_ghost_stmt` runs before its statement, so a ghost step that consumes
+    what an argument reads -- a lend taking away the points-to `f(p, *p)`
+    reads -- had nowhere to go but a C change hoisting the arguments into
+    locals. `_ghost_stmt(pal_at_call S)` emits `S` inside the translation of
+    the next statement's outermost direct call, after every argument has been
+    evaluated and immediately before the call, with each `$arg(k)` replaced
+    by the term passed as the `k`-th argument. Those terms are values -- a
+    name an argument's evaluation bound, or a pure term over such names -- so
+    nothing is evaluated twice, and a call among the arguments runs before
+    `S` (`at_call_nested_bad`). `S` is author Pulse that F* checks like any
+    other ghost statement; the hint only moves it. It is taken by the call
+    whose callee is the statement's outermost one, so a call nested in an
+    argument never sees it. A hint before anything but `f(...);`,
+    `x = f(...);`, `T x = f(...);` or `return f(...);` -- a condition, a
+    `switch`, a short-circuit or `?:` operand, a label, an indirect or
+    `_pure` call -- is an error, as are an unused hint, a second pending one,
+    and `$arg` out of range or outside a hint (`at_call_weaken`,
+    `at_call_plain_bad`, `at_call_hint_bad`).
+114. **Interfaces only where they are used, and cycles through divergent
+    functions.** Item 12 gave every function a `.fsti`. Checking an
+    implementation checks its interface with it, so a separate check of the
+    interface is there only for the modules that depend on it -- and with no
+    caller it is an F\* run that loads the whole model to prove nothing new,
+    about 0.5s each. Most functions in the test suite have no caller, and
+    those runs were about 15% of its verification time. An interface is now
+    written only when some other generated module names it
+    (`drop_unused_interfaces`). Hand-written code that wants a function with
+    no caller in the translation names its implementation module instead.
+
+    A divergent function is now split in two: its declaration alone in
+    `Func_f.fsti`, and its body in `FuncImpl_f.fst`. A caller depends only on
+    the declaration, so a cycle through a divergent function is no cycle for
+    F\*, and mutually recursive divergent functions translate. A call cycle
+    among functions that would otherwise terminate makes them divergent
+    rather than being refused: with no `_decreases`, nothing promised they
+    terminate. A function that terminates keeps `Func_f.fst` with its
+    interface, so F\* still forbids it a cycle, which is the termination
+    check. Only a function with a `_decreases` on a cycle through another
+    function still has the call that closes it refused. The two halves are
+    not tied together by F\* the way an interface and its implementation are,
+    but both are written from the one signature string. The declaration, too,
+    is written only when used; a body that calls itself opens it
+    (`test/mutual_recursion`).

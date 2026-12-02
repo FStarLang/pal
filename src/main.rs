@@ -474,9 +474,11 @@ fn main() {
         std::fs::create_dir_all(&outdir).unwrap();
         let mut generated_files: HashSet<PathBuf> = HashSet::new();
         for module in &modules {
-            let path = outdir.join(format!("{}.fst", module.module_name));
-            write_if_changed(&path, module.code.as_bytes());
-            generated_files.insert(path);
+            if let Some(code) = &module.code {
+                let path = outdir.join(format!("{}.fst", module.module_name));
+                write_if_changed(&path, code.as_bytes());
+                generated_files.insert(path);
+            }
             if let Some(iface) = &module.iface {
                 let path = outdir.join(format!("{}.fsti", module.module_name));
                 write_if_changed(&path, iface.as_bytes());
@@ -520,7 +522,10 @@ fn main() {
         }
     } else {
         for module in &modules {
-            println!("{}", module.code);
+            println!(
+                "{}",
+                module.code.as_ref().or(module.iface.as_ref()).unwrap()
+            );
         }
     }
     if !cli.quiet {

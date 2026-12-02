@@ -1858,7 +1858,10 @@ fn describe(ty: &Type) -> String {
 
 pub struct PalowModule {
     pub module_name: String,
-    pub code: String,
+    /// The implementation, `None` for a module that is only an interface:
+    /// the declaration of a divergent function, whose body is in a module of
+    /// its own (see `fn_nodes`).
+    pub code: Option<String>,
     /// The module's interface, for a module that has one: a function's
     /// signature without its body.
     ///
@@ -1868,7 +1871,8 @@ pub struct PalowModule {
     /// everything downstream of it, and a module that names a function it
     /// never calls still drags the implementation in. With it the dependency
     /// is on the contract, which is the thing a caller was ever entitled to
-    /// rely on. The old translator emitted these and Palow should too.
+    /// rely on. The old translator emitted these and Palow should too --
+    /// where some other module uses them (`drop_unused_interfaces`).
     pub iface: Option<String>,
     /// Where in the C source this module came from. An IDE pointed at the
     /// output needs to get from a generated file back to the declaration that
@@ -1894,7 +1898,7 @@ pub struct PalowModule {
 /// weakens anything.
 pub fn weakenings(module: &PalowModule) -> Vec<(String, Option<Location>)> {
     let mut out = Vec::new();
-    for line in module.code.lines() {
+    for line in module.code.iter().flat_map(|c| c.lines()) {
         let t = line.trim_start();
         let said = if let Some(r) = t.strip_prefix("admit() (* body: ") {
             format!("its body is not translated: {}", r)
@@ -4974,6 +4978,13 @@ impl<'a> Spec<'a> {
     /// an `_old` or an `_ensures` is not what the body would read -- and `$&(e)`
     /// names storage directly. `$&(*p)` is `p` without reading its pointee.
     fn inline_pulse(&self, code: &InlinePulseCode, w: When) -> Result<String, String> {
+        if has_arg_antiquot(code) {
+            return Err(
+                "`$arg(k)` names an argument of the call a `pal_at_call` hint \
+                        is attached to, so it belongs only in that hint"
+                    .into(),
+            );
+        }
         let mut out = String::new();
         for tok in &code.tokens {
             match tok {
@@ -14523,6 +14534,11 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
 /// field offsets or holes they name, and whose points-to they do not (the
 /// test `pieces_named` applies to a contract).
 fn ghost_stmt_pieces(body: &Stmts) -> HashSet<String> {
+    pieces_named(&ghost_stmt_text(body))
+}
+
+/// The hand-written Pulse of a function's ghost statements, one per line.
+fn ghost_stmt_text(body: &Stmts) -> String {
     fn go(body: &Stmts, out: &mut String) {
         for s in body.iter() {
             match &s.val {
@@ -14560,7 +14576,31 @@ fn ghost_stmt_pieces(body: &Stmts) -> HashSet<String> {
     }
     let mut text = String::new();
     go(body, &mut text);
-    pieces_named(&text)
+    text
+}
+
+/// The field offsets (`struct_T_offsetof_f`) that `text` names in a clause
+/// holding an array as storage -- `array_pts_to_uninit`, or the `maybe_repr`
+/// view of one being filled -- rather than as values. A clause is the text
+/// since the previous `**`.
+fn uninit_array_offsets(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let b = text.as_bytes();
+    for (i, m) in text.match_indices("_offsetof_") {
+        let mut j = i;
+        while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') {
+            j -= 1;
+        }
+        let mut k = i + m.len();
+        while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+            k += 1;
+        }
+        let clause = &text[text[..j].rfind("**").map_or(0, |c| c + 2)..j];
+        if clause.contains("array_pts_to_uninit") || clause.contains("maybe_repr") {
+            out.insert(text[j..k].to_string());
+        }
+    }
+    out
 }
 
 /// The names a body's ghost statements speak about.
@@ -14887,38 +14927,105 @@ struct FnItem<'a> {
     fp: Option<String>,
 }
 
+/// Which part of a function a node of the sort stands for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FnPart {
+    /// The whole function: `Func_f.fst`, with its interface.
+    Whole,
+    /// A divergent function's declaration, alone in `Func_f.fsti`.
+    Decl,
+    /// A divergent function's body, in `FuncImpl_f.fst`.
+    Impl,
+}
+
+/// A node of the sort: an item, or a part of one, with the names it needs
+/// defined first.
+struct FnNode {
+    /// The function's name.
+    name: String,
+    item: usize,
+    part: FnPart,
+    uses: Vec<String>,
+}
+
+/// The nodes to sort, each function once or -- for one in `split` -- twice.
+///
+/// A divergent function needs no termination argument, so nothing stops it
+/// being on a cycle: it is split into a declaration, which depends only on
+/// what its signature names, and an implementation, which may call anything
+/// whose declaration exists, itself and its own callers included. A name in
+/// `uses` always stands for the function's public node, `Whole` or `Decl`, so
+/// a call to a divergent function never reaches its body.
+///
+/// The halves are not tied together by F* the way an interface and its
+/// implementation are. They do not need to be: both are written from the one
+/// signature string, so they cannot disagree.
+fn fn_nodes(items: &[FnItem], split: &HashSet<String>) -> Vec<FnNode> {
+    let mut nodes = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        let sorted = |u: &HashSet<String>| {
+            let mut v: Vec<String> = u.iter().cloned().collect();
+            v.sort_unstable();
+            v
+        };
+        if split.contains(&it.name) {
+            let sig_uses = it.sig.as_ref().map(|s| sorted(&s.uses)).unwrap_or_default();
+            nodes.push(FnNode {
+                name: it.name.clone(),
+                item: i,
+                part: FnPart::Decl,
+                uses: sig_uses.into_iter().filter(|u| *u != it.name).collect(),
+            });
+            nodes.push(FnNode {
+                name: it.name.clone(),
+                item: i,
+                part: FnPart::Impl,
+                uses: sorted(&it.uses),
+            });
+        } else {
+            nodes.push(FnNode {
+                name: it.name.clone(),
+                item: i,
+                part: FnPart::Whole,
+                uses: sorted(&it.uses),
+            });
+        }
+    }
+    nodes
+}
+
 /// The order to write the functions out in, callees first.
 ///
 /// C only needs a declaration before a call; F* needs the definition, and
-/// everything Palow emits lands in one module. Returning the back edges rather
-/// than an order lets the caller re-translate just the bodies that close a
-/// cycle.
-fn toposort(items: &[FnItem]) -> Result<Vec<usize>, Vec<(String, String)>> {
-    let index: HashMap<&str, usize> = items
+/// everything Palow emits lands in one module. Returning the back edges, as
+/// (caller, callee) names, rather than an order lets the caller re-translate
+/// just the bodies that close a cycle.
+fn toposort(nodes: Vec<FnNode>) -> Result<Vec<FnNode>, Vec<(String, String)>> {
+    // A name leads to the function's public node; nothing names a body.
+    let index: HashMap<&str, usize> = nodes
         .iter()
         .enumerate()
-        .map(|(i, it)| (it.name.as_str(), i))
+        .filter(|(_, n)| n.part != FnPart::Impl)
+        .map(|(i, n)| (n.name.as_str(), i))
         .collect();
-    let mut state = vec![0u8; items.len()];
+    let mut state = vec![0u8; nodes.len()];
     let mut order = Vec::new();
     let mut back = Vec::new();
     // An explicit stack: a deep call chain is not the place to run out of
     // native stack. `(node, next child)`.
     let mut stack: Vec<(usize, usize)> = Vec::new();
-    for start in 0..items.len() {
+    for start in 0..nodes.len() {
         if state[start] != 0 {
             continue;
         }
         state[start] = 1;
         stack.push((start, 0));
         while let Some((n, k)) = stack.pop() {
-            // The neighbours are taken in a fixed order so the output does not
-            // depend on the hash set's iteration order.
-            let mut kids: Vec<&str> = items[n].uses.iter().map(|s| s.as_str()).collect();
-            kids.sort_unstable();
-            if k < kids.len() {
+            // `uses` is sorted, so the output does not depend on the hash
+            // set's iteration order.
+            if k < nodes[n].uses.len() {
                 stack.push((n, k + 1));
-                let Some(&m) = index.get(kids[k]) else {
+                let Some(&m) = index.get(nodes[n].uses[k].as_str()) else {
                     continue;
                 };
                 match state[m] {
@@ -14926,7 +15033,7 @@ fn toposort(items: &[FnItem]) -> Result<Vec<usize>, Vec<(String, String)>> {
                         state[m] = 1;
                         stack.push((m, 0));
                     }
-                    1 => back.push((items[n].name.clone(), items[m].name.clone())),
+                    1 => back.push((nodes[n].name.clone(), nodes[m].name.clone())),
                     _ => {}
                 }
             } else {
@@ -14935,11 +15042,14 @@ fn toposort(items: &[FnItem]) -> Result<Vec<usize>, Vec<(String, String)>> {
             }
         }
     }
-    if back.is_empty() {
-        Ok(order)
-    } else {
-        Err(back)
+    if !back.is_empty() {
+        return Err(back);
     }
+    let mut nodes: Vec<Option<FnNode>> = nodes.into_iter().map(Some).collect();
+    Ok(order
+        .into_iter()
+        .map(|i| nodes[i].take().unwrap())
+        .collect())
 }
 
 pub fn decl_name(decl: &Decl) -> String {
@@ -15557,12 +15667,21 @@ pub fn emit_palow(
         });
     }
 
-    // Recursion has to be broken somewhere: F* would need `let rec`/`rec fn`
-    // and a termination argument that C does not supply, so a call on a cycle
-    // is refused and the rest of the body is kept. `forbidden` grows until the
-    // call graph is acyclic, which it must reach because each round removes at
-    // least one edge.
+    // Recursion has to be broken somewhere. A divergent function is split in
+    // two (see `fn_nodes`), and a call to it depends only on its
+    // declaration, so a cycle through one is no cycle at all for F*. A cycle
+    // of functions that terminate would need `let rec`/`rec fn` and a
+    // termination argument that C does not supply -- and a function with no
+    // `_decreases` was never promised to terminate -- so the function a back
+    // edge reaches is made divergent instead. Only where that is not possible
+    // (a `_decreases` measure, which says the function terminates, or a
+    // function with no `fn` declaration to split off) is a call on a cycle
+    // refused and the rest of the body kept. `forbidden` and `divergent_fns`
+    // only grow, and each round adds to one of them, so this settles.
     let mut forbidden: HashMap<String, HashSet<String>> = HashMap::new();
+    // A module a `_pure` function that did not become an F* definition left
+    // its note in. The `fn` translation is merged into it, so it is not split.
+    let noted: HashSet<String> = chunks.iter().map(|c| c.module.clone()).collect();
     // Which functions are divergent is not known until their bodies are
     // translated, and a caller of a divergent function is divergent in turn,
     // so the set is reached by repeating the whole pass until it settles.
@@ -15589,8 +15708,8 @@ pub fn emit_palow(
                     emit_body(&tds, it.env.clone(), d, sig, &callees, no, &divergent_fns)
                 }
             };
-            let divergent = (it.defn.is_none() && divergent_fns.contains(&it.name))
-                || matches!(&body, Ok(b) if b.divergent);
+            let divergent =
+                divergent_fns.contains(&it.name) || matches!(&body, Ok(b) if b.divergent);
             if divergent {
                 found.insert(it.name.clone());
             }
@@ -15651,26 +15770,63 @@ pub fn emit_palow(
             }
             it.code = out;
         }
+        let split: HashSet<String> = items
+            .iter()
+            .filter(|it| {
+                found.contains(&it.name)
+                    && it.iface.is_some()
+                    && !noted.contains(&format!("Func_{}", it.name))
+            })
+            .map(|it| it.name.clone())
+            .collect();
         let settled = found.is_subset(&divergent_fns);
         divergent_fns.extend(found);
-        match toposort(&items) {
+        match toposort(fn_nodes(&items, &split)) {
             Ok(o) if settled => break o,
             Ok(_) => {}
             Err(back) => {
                 for (from, to) in back {
-                    forbidden.entry(from).or_default().insert(to);
+                    let can_diverge = items.iter().any(|it| {
+                        it.name == to
+                            && it.sig.as_ref().is_some_and(|s| !s.self_rec)
+                            && it.iface.is_some()
+                            && !noted.contains(&format!("Func_{}", it.name))
+                    });
+                    if can_diverge && !divergent_fns.contains(&to) {
+                        divergent_fns.insert(to);
+                    } else {
+                        forbidden.entry(from).or_default().insert(to);
+                    }
                 }
             }
         }
     };
-    for i in order {
+    let mut decl_only: HashSet<String> = HashSet::new();
+    let mut private: HashSet<String> = HashSet::new();
+    for FnNode { item: i, part, .. } in order {
         let name = items[i].name.clone();
+        if part == FnPart::Impl {
+            private.insert(format!("FuncImpl_{}", name));
+            chunks.push(Chunk {
+                module: format!("FuncImpl_{}", name),
+                code: std::mem::take(&mut items[i].code),
+                origin: items[i].origin.clone(),
+            });
+            continue;
+        }
         if let Some(iface) = items[i].iface.take() {
             ifaces.insert(format!("Func_{}", name), iface);
         }
+        if part == FnPart::Decl {
+            decl_only.insert(format!("Func_{}", name));
+        }
         chunks.push(Chunk {
             module: format!("Func_{}", name),
-            code: std::mem::take(&mut items[i].code),
+            code: if part == FnPart::Decl {
+                String::new()
+            } else {
+                std::mem::take(&mut items[i].code)
+            },
             origin: items[i].origin.clone(),
         });
         // The wrapper gets a module of its own, next to the function it
@@ -15690,9 +15846,12 @@ pub fn emit_palow(
     }
 
     let target = (!portable).then(|| target_assumption(tu));
-    let mut modules = into_modules(chunks, &ifaces, target.as_deref());
+    let mut modules = into_modules(chunks, &ifaces, &decl_only, &private, target.as_deref());
+    drop_unused_interfaces(&mut modules);
     for m in &mut modules {
-        m.code = widen_sizet_literals(&m.code);
+        if let Some(c) = &m.code {
+            m.code = Some(widen_sizet_literals(c));
+        }
         if let Some(i) = &m.iface {
             m.iface = Some(widen_sizet_literals(i));
         }
@@ -15923,7 +16082,20 @@ fn module_opens(
 ) -> BTreeSet<String> {
     // A module's own declarations shadow earlier names, including the
     // acquire_literal_<n> helpers independently emitted for each function.
-    let own: HashSet<String> = defined_names(code).into_iter().collect();
+    let mut own: HashSet<String> = defined_names(code).into_iter().collect();
+    // Except in a divergent function's body that calls the function itself:
+    // the `fn` is not recursive, so such a call is a call to its declaration.
+    // The name is there once anyway, defining it.
+    if let Some(f) = module.strip_prefix("FuncImpl_") {
+        let me = format!("func_{}", f);
+        let mentions = code
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
+            .filter(|w| *w == me)
+            .count();
+        if mentions > 1 {
+            own.remove(&me);
+        }
+    }
     let mut opens = BTreeSet::new();
     let mut word = String::new();
     for c in code.chars().chain(std::iter::once(' ')) {
@@ -15956,9 +16128,16 @@ fn module_opens(
 /// cycle -- which matters, because F* modules may not be mutually recursive
 /// and C declarations, unlike F* ones, routinely refer to each other in an
 /// order the file does not fix.
+///
+/// A module in `decl_only` is its interface alone, and one in `private` names
+/// nothing for later modules to open: those two are the halves of a divergent
+/// function (see `fn_nodes`), and a caller has to reach the declaration
+/// rather than the implementation.
 fn into_modules(
     chunks: Vec<Chunk>,
     ifaces: &HashMap<String, String>,
+    decl_only: &HashSet<String>,
+    private: &HashSet<String>,
     target: Option<&str>,
 ) -> Vec<PalowModule> {
     // A C name can produce more than one chunk -- a `_pure` function that did
@@ -16004,11 +16183,16 @@ fn into_modules(
             p
         };
         let iface = public.map(|body| format!("{}{}", preamble(&public_opens), body));
-        let mut code = preamble(&opens);
-        code += target.unwrap_or_default();
-        code += &ch.code;
-        for n in defined_names(public.unwrap_or(&ch.code)) {
-            owner.insert(n, ch.module.clone());
+        let code = (!decl_only.contains(&ch.module)).then(|| {
+            let mut code = preamble(&opens);
+            code += target.unwrap_or_default();
+            code += &ch.code;
+            code
+        });
+        if !private.contains(&ch.module) {
+            for n in defined_names(public.unwrap_or(&ch.code)) {
+                owner.insert(n, ch.module.clone());
+            }
         }
         out.push(PalowModule {
             module_name: ch.module,
@@ -16018,6 +16202,37 @@ fn into_modules(
         });
     }
     out
+}
+
+/// Leave out the interfaces no other module names.
+///
+/// Checking an implementation checks its interface with it, so a separate
+/// check of an interface is there only to give its users something to depend
+/// on. Without users it is an F* run that loads the whole model and proves
+/// nothing new -- and with one interface per function, that is most of them.
+/// A declaration-only module goes altogether: its implementation is elsewhere.
+///
+/// A use is any mention of the module's name, which covers an `open` and a
+/// qualified name alike. Code outside this translation that wants a function
+/// with no caller here names its implementation module instead.
+fn drop_unused_interfaces(modules: &mut Vec<PalowModule>) {
+    let mut used: HashSet<String> = HashSet::new();
+    for m in modules.iter() {
+        for text in m.code.iter().chain(m.iface.iter()) {
+            for w in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')) {
+                if w != m.module_name {
+                    used.insert(w.to_string());
+                }
+            }
+        }
+    }
+    modules.retain_mut(|m| {
+        if used.contains(&m.module_name) {
+            return true;
+        }
+        m.iface = None;
+        m.code.is_some()
+    });
 }
 
 #[cfg(test)]
@@ -16046,15 +16261,19 @@ mod module_import_tests {
             ("Callee".to_owned(), "fn callee (x: outer)\n".to_owned()),
             ("Caller".to_owned(), "fn caller (x: outer)\n".to_owned()),
         ]);
-        let modules = into_modules(chunks, &ifaces, None);
+        let none = HashSet::new();
+        let modules = into_modules(chunks, &ifaces, &none, &none, None);
         let callee = &modules[3];
         let caller = &modules[4];
-        assert!(callee.code.contains("open Helper\n"));
+        assert!(callee.code.as_ref().unwrap().contains("open Helper\n"));
         assert!(!callee.iface.as_ref().unwrap().contains("open Helper\n"));
-        assert!(!caller.code.contains("open Helper\n"));
-        assert!(caller.code.contains("open Callee\n"));
+        assert!(!caller.code.as_ref().unwrap().contains("open Helper\n"));
+        assert!(caller.code.as_ref().unwrap().contains("open Callee\n"));
         for module in [callee, caller] {
-            for text in [&module.code, module.iface.as_ref().unwrap()] {
+            for text in [
+                module.code.as_ref().unwrap(),
+                module.iface.as_ref().unwrap(),
+            ] {
                 assert!(text.contains("open Inner\n"));
                 assert!(text.contains("open Outer\n"));
             }
@@ -16071,8 +16290,9 @@ mod module_import_tests {
             ),
         ];
         let ifaces = HashMap::from([("Private".to_owned(), "fn callee ()\n".to_owned())]);
-        let modules = into_modules(chunks, &ifaces, None);
-        assert!(!modules[1].code.contains("open Private\n"));
+        let none = HashSet::new();
+        let modules = into_modules(chunks, &ifaces, &none, &none, None);
+        assert!(!modules[1].code.as_ref().unwrap().contains("open Private\n"));
     }
 }
 
@@ -16612,6 +16832,9 @@ struct Body<'a> {
     /// (`ghost_stmt_pieces`): a local pointer to one that a ghost statement
     /// names is accessed field by field.
     ghost_piece_types: HashSet<String>,
+    /// The array fields the contract or a ghost statement holds as storage
+    /// (`uninit_array_offsets`), by offset name.
+    uninit_array_fields: HashSet<String>,
     /// Checked storage assertions at an exact place: true for a split
     /// aggregate, false for a member already available as a whole cell.
     asserted_pieces: HashMap<(String, String), bool>,
@@ -16771,6 +16994,15 @@ struct Body<'a> {
     /// conditional comes from a C initializer rather than a statement with
     /// an `_ensures` of its own. Both arms must establish the clause.
     next_if_contract: Option<String>,
+    /// A `pal_at_call` hint waiting for its call: the ghost statement, still
+    /// holding its `$arg(k)`s, that the next statement's outermost direct
+    /// call runs after its arguments are evaluated and before the call.
+    at_call: Option<String>,
+    /// Once the statement after the hint has started: the callee of its
+    /// outermost call, the one the hint is for.
+    at_call_live: Option<String>,
+    /// While translating a `pal_at_call` hint: `$arg(k)` is allowed.
+    at_call_hint: bool,
     // Only annotated arms opt into cut points for unrolled overlay writes.
     checkpoint_overlay_writes: bool,
     /// While reading through a walked pointer whose pointee is the element
@@ -20940,6 +21172,20 @@ impl<'a> Body<'a> {
                             f.val
                         ));
                     }
+                    // An object the author `$scattered` is storage being
+                    // filled, as an allocated block still in pieces is: an
+                    // array field the contract or a ghost step holds as
+                    // storage is at the `maybe` view, each element
+                    // uninitialised until written, unless this body wrote the
+                    // whole field. Any other array field holds values, as the
+                    // contract or the ghost step that broke it up says.
+                    let maybe = self.prescattered.contains(&ff.a)
+                        && self
+                            .uninit_array_fields
+                            .contains(&format!("{}_offsetof_{}", ff.sn, ff.field))
+                        && self
+                            .scatter_target(&ff.a)
+                            .is_some_and(|t| !self.scattered_set(t).contains(&ff.field));
                     return Ok(ArrayPlace {
                         addr: ff.at,
                         pn,
@@ -20947,7 +21193,7 @@ impl<'a> Body<'a> {
                         base: 0,
                         close_read: ff.close_read,
                         close_write: ff.close_write,
-                        maybe: false,
+                        maybe,
                         walk: None,
                     });
                 }
@@ -22178,6 +22424,13 @@ impl<'a> Body<'a> {
     /// own representation of a struct. Palow's representation is different, so
     /// there is nothing honest to point them at, and they are refused.
     fn inline_pulse(&mut self, code: &InlinePulseCode) -> Result<String, String> {
+        if !self.at_call_hint && has_arg_antiquot(code) {
+            return Err(
+                "`$arg(k)` names an argument of the call a `pal_at_call` hint \
+                        is attached to, so it belongs only in that hint"
+                    .into(),
+            );
+        }
         let mut out = String::new();
         for tok in &code.tokens {
             match tok {
@@ -23940,6 +24193,14 @@ impl<'a> Body<'a> {
         let null_inputs = c.null_inputs.clone();
         let refined_pointees = c.refined_pointees.clone();
         let (implicits, ghost_args) = (c.implicits.clone(), c.ghost_args.clone());
+        // The hint belongs to the statement's outermost call, which is entered
+        // first; the calls in its arguments see none.
+        let at_call = if self.at_call_live.as_deref() == Some(&*name.val) {
+            self.at_call.take()
+        } else {
+            None
+        };
+        let mut arg_terms: Vec<String> = Vec::new();
         // A `$witness` before a direct call names the callee's `_ghost_arg`s,
         // which appear only inside `pure`s and so cannot be read off the
         // ownership being handed over. Everything else is still inferred.
@@ -24018,10 +24279,12 @@ impl<'a> Body<'a> {
         })?;
         for (i, a) in args.iter().enumerate() {
             if let Some(value) = values.get(&i) {
+                arg_terms.push(value.clone());
                 out += &format!(" {}", value);
                 continue;
             }
             if let Some(at) = opened.get(&i) {
+                arg_terms.push(at.clone());
                 out += &format!(" {}", at);
                 if nullables.get(i) == Some(&true) && refined_pointees.get(i) != Some(&true) {
                     self.take_back_nullable(
@@ -24152,6 +24415,7 @@ impl<'a> Body<'a> {
                 } else {
                     fo.close_read
                 });
+                arg_terms.push(fo.at.clone());
                 out += &format!(" {}", fo.at);
                 continue;
             }
@@ -24294,10 +24558,18 @@ impl<'a> Body<'a> {
                     implicit_args.push(format!("#(hide {})", value));
                 }
             }
+            arg_terms.push(v.clone());
             out += &format!(" {}", v);
         }
         if args.is_empty() {
             out += " ()";
+        }
+        if let Some(g) = at_call {
+            if arg_terms.len() != args.len() {
+                return Err("internal: a `pal_at_call` call with an argument not recorded".into());
+            }
+            let g = subst_args(&g, &arg_terms)?;
+            self.lines.push(format!("{};", g));
         }
         if nested_witness && self.fp_witness.is_some() {
             return Err("the nested call did not consume its `$witness`".into());
@@ -27291,6 +27563,7 @@ impl<'a> Body<'a> {
             // through to the closing brace.
             let mut tail_if = None;
             for (k, s) in folded.iter().enumerate() {
+                self.at_call_step(s)?;
                 if matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     break;
@@ -27310,6 +27583,7 @@ impl<'a> Body<'a> {
                 self.env.push_stmt(s);
                 self.stmt(s)?;
             }
+            self.at_call_unused()?;
             // Storage declared in the body belongs to the iteration, and the
             // invariant has to hold at the closing brace without it: Pulse
             // would otherwise be asked to carry a local across an edge where C
@@ -29069,7 +29343,10 @@ impl<'a> Body<'a> {
             }
             StmtT::GhostStmt(code) => {
                 let was = std::mem::replace(&mut self.keep_reads, true);
+                let hinted = at_call_hint(code);
+                self.at_call_hint = hinted;
                 let t = self.inline_pulse(code);
+                self.at_call_hint = false;
                 self.keep_reads = was;
                 // Pulse reads indentation, and only the first line of an
                 // emitted fragment gets the statement's indent, so a hint the
@@ -29087,6 +29364,17 @@ impl<'a> Body<'a> {
                         );
                     }
                     self.next_if_contract = Some(contract.to_string());
+                    return Ok(());
+                }
+                if hinted {
+                    let Some(g) = hint.strip_prefix("pal_at_call ") else {
+                        return Err("expected a ghost statement after `pal_at_call`".into());
+                    };
+                    if self.at_call.is_some() {
+                        return Err("a second `pal_at_call` hint before the first was used".into());
+                    }
+                    self.at_call = Some(g.trim().to_string());
+                    self.at_call_live = None;
                     return Ok(());
                 }
                 self.lines.push(format!("{};", hint));
@@ -29739,11 +30027,59 @@ impl<'a> Body<'a> {
     /// here rather than handed back; what comes back is only whether there is
     /// one. That is what lets a returning `if` be a value in its own right,
     /// which is what a chain of early returns needs.
+    /// Starts the statement after a pending `pal_at_call` hint, or reports
+    /// that the previous one did not take it.
+    fn at_call_step(&mut self, s: &Stmt) -> Result<(), String> {
+        if self.at_call.is_none() {
+            return Ok(());
+        }
+        if self.at_call_live.is_some() {
+            return Err(
+                "the statement after a `pal_at_call` hint made no direct call \
+                        that took it"
+                    .into(),
+            );
+        }
+        // A `$witness` belongs to the same call, and a declaration evaluates
+        // nothing: `T x = f(...)` is one followed by the assignment.
+        match &s.val {
+            StmtT::GhostStmt(code) if witness_hint(code) || at_call_hint(code) => return Ok(()),
+            StmtT::Decl(..) => return Ok(()),
+            _ => {}
+        }
+        let tds = self.tds;
+        let callees = &self.callees;
+        let direct = |n: &str| callees.contains_key(n) && !tds.pure_fns.contains(n);
+        let Some(callee) = at_call_shape(s, &direct) else {
+            return Err(
+                "a `pal_at_call` hint must stand right before a statement whose \
+                        outermost expression is a direct call (not a condition, a \
+                        `&&`/`||`/`?:` operand, a label or a `goto`)"
+                    .into(),
+            );
+        };
+        self.at_call_live = Some(callee);
+        Ok(())
+    }
+
+    fn at_call_unused(&mut self) -> Result<(), String> {
+        if self.at_call.is_some() {
+            return Err(if self.at_call_live.is_some() {
+                "the statement after a `pal_at_call` hint made no direct call that took it"
+            } else {
+                "a `pal_at_call` hint with no call after it in its block"
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     fn rest(&mut self, stmts: &[Rc<Stmt>]) -> Result<bool, String> {
         for (i, s) in stmts.iter().enumerate() {
             if self.diverged {
                 return Ok(false);
             }
+            self.at_call_step(s)?;
             if let StmtT::If {
                 cond,
                 then_branch,
@@ -30111,6 +30447,7 @@ impl<'a> Body<'a> {
         if self.diverged {
             return Ok(false);
         }
+        self.at_call_unused()?;
         self.release_from(0);
         if self.returns_early() {
             self.lines.push("return ();".to_string());
@@ -30216,6 +30553,7 @@ impl<'a> Body<'a> {
                 if self.diverged {
                     break;
                 }
+                self.at_call_step(s)?;
                 if self.returns_early() && matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     return Ok(true);
@@ -30257,6 +30595,9 @@ impl<'a> Body<'a> {
                 }
                 self.env.push_stmt(s);
                 self.stmt(s)?;
+            }
+            if !self.diverged {
+                self.at_call_unused()?;
             }
             Ok(false)
         })();
@@ -34458,6 +34799,11 @@ fn emit_body(
         pieces: &pieces,
         piece_types: &sig.piece_types,
         ghost_piece_types: ghost_stmt_pieces(&defn.body),
+        uninit_array_fields: uninit_array_offsets(&format!(
+            "{}\n{}",
+            sig.decl,
+            ghost_stmt_text(&defn.body)
+        )),
         asserted_pieces: HashMap::new(),
         asserted_uninit: HashSet::new(),
         guarded: &sig.guarded,
@@ -34501,6 +34847,9 @@ fn emit_body(
         frame_slots: Vec::new(),
         join_written: None,
         next_if_contract: None,
+        at_call: None,
+        at_call_live: None,
+        at_call_hint: false,
         checkpoint_overlay_writes: false,
         sign_view: false,
         divergent_fns,
@@ -34639,6 +34988,7 @@ fn emit_body(
     if b.next_if_contract.is_some() {
         return Err("unused next conditional proof annotation".into());
     }
+    b.at_call_unused()?;
     Ok(TranslatedBody {
         lines: b.lines,
         divergent: b.divergent,
@@ -35321,6 +35671,70 @@ fn uninit_open_arg(code: &InlinePulseCode) -> Option<&Expr> {
 /// only the author knows it -- so Palow reads it rather than emitting it. The
 /// marker renders as nothing, which leaves the rendered statement equal to the
 /// witness term.
+/// Whether this ghost statement is a `pal_at_call` hint.
+fn at_call_hint(code: &InlinePulseCode) -> bool {
+    matches!(
+        code.tokens.first(),
+        Some(InlinePulseToken::Verbatim(ct)) if &*ct.text.val == "pal_at_call"
+    )
+}
+
+fn has_arg_antiquot(code: &InlinePulseCode) -> bool {
+    code.tokens
+        .iter()
+        .any(|t| matches!(t, InlinePulseToken::Verbatim(ct) if ct.text.val.starts_with("$arg(")))
+}
+
+/// Replaces each `$arg(k)` of a `pal_at_call` hint with the term the call
+/// passes as its k-th argument. Each is a value already computed -- a name
+/// the argument's evaluation bound, or a pure term over such names -- so the
+/// replacement evaluates nothing a second time.
+fn subst_args(g: &str, args: &[String]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = g;
+    while let Some(at) = rest.find("$arg(") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 5..];
+        let close = after.find(')').ok_or("an unclosed `$arg(`")?;
+        let k: usize = after[..close].trim().parse().map_err(|_| {
+            format!(
+                "`$arg({})` takes an argument position, from 0",
+                &after[..close]
+            )
+        })?;
+        let a = args
+            .get(k)
+            .ok_or_else(|| format!("`$arg({})` of a call with {} argument(s)", k, args.len()))?;
+        out.push_str(&format!("({})", a));
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The statements a `pal_at_call` hint may stand before: one whose
+/// outermost expression is a direct call, evaluated unconditionally. A
+/// condition, a short-circuit or conditional operand, a label and a `goto`
+/// are not.
+fn at_call_shape(s: &Stmt, direct: &dyn Fn(&str) -> bool) -> Option<String> {
+    let call = |e: &Expr| match &strip_casts(e).val {
+        ExprT::FnCall(n, _) if direct(&n.val) => Some(n.val.to_string()),
+        _ => None,
+    };
+    match &s.val {
+        StmtT::Call(e) => call(e),
+        // A `switch` is lowered to a store of its scrutinee to this
+        // temporary; that call is the switch's condition.
+        StmtT::Let(n, _, _) if n.val.starts_with("__switch_") => None,
+        StmtT::Assign(l, _) if matches!(&strip_vattr(l).val, ExprT::Var(n) if n.val.starts_with("__switch_")) => {
+            None
+        }
+        StmtT::Let(_, _, e) | StmtT::Return(Some(e)) => call(e),
+        StmtT::Assign(l, e) if !has_call(l) => call(e),
+        _ => None,
+    }
+}
+
 fn witness_hint(code: &InlinePulseCode) -> bool {
     matches!(
         code.tokens.first(),
