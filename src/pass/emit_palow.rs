@@ -4974,6 +4974,13 @@ impl<'a> Spec<'a> {
     /// an `_old` or an `_ensures` is not what the body would read -- and `$&(e)`
     /// names storage directly. `$&(*p)` is `p` without reading its pointee.
     fn inline_pulse(&self, code: &InlinePulseCode, w: When) -> Result<String, String> {
+        if has_arg_antiquot(code) {
+            return Err(
+                "`$arg(k)` names an argument of the call a `pal_at_call` hint \
+                        is attached to, so it belongs only in that hint"
+                    .into(),
+            );
+        }
         let mut out = String::new();
         for tok in &code.tokens {
             match tok {
@@ -16803,6 +16810,15 @@ struct Body<'a> {
     /// conditional comes from a C initializer rather than a statement with
     /// an `_ensures` of its own. Both arms must establish the clause.
     next_if_contract: Option<String>,
+    /// A `pal_at_call` hint waiting for its call: the ghost statement, still
+    /// holding its `$arg(k)`s, that the next statement's outermost direct
+    /// call runs after its arguments are evaluated and before the call.
+    at_call: Option<String>,
+    /// Once the statement after the hint has started: the callee of its
+    /// outermost call, the one the hint is for.
+    at_call_live: Option<String>,
+    /// While translating a `pal_at_call` hint: `$arg(k)` is allowed.
+    at_call_hint: bool,
     // Only annotated arms opt into cut points for unrolled overlay writes.
     checkpoint_overlay_writes: bool,
     /// While reading through a walked pointer whose pointee is the element
@@ -22188,6 +22204,13 @@ impl<'a> Body<'a> {
     /// own representation of a struct. Palow's representation is different, so
     /// there is nothing honest to point them at, and they are refused.
     fn inline_pulse(&mut self, code: &InlinePulseCode) -> Result<String, String> {
+        if !self.at_call_hint && has_arg_antiquot(code) {
+            return Err(
+                "`$arg(k)` names an argument of the call a `pal_at_call` hint \
+                        is attached to, so it belongs only in that hint"
+                    .into(),
+            );
+        }
         let mut out = String::new();
         for tok in &code.tokens {
             match tok {
@@ -23950,6 +23973,14 @@ impl<'a> Body<'a> {
         let null_inputs = c.null_inputs.clone();
         let refined_pointees = c.refined_pointees.clone();
         let (implicits, ghost_args) = (c.implicits.clone(), c.ghost_args.clone());
+        // The hint belongs to the statement's outermost call, which is entered
+        // first; the calls in its arguments see none.
+        let at_call = if self.at_call_live.as_deref() == Some(&*name.val) {
+            self.at_call.take()
+        } else {
+            None
+        };
+        let mut arg_terms: Vec<String> = Vec::new();
         // A `$witness` before a direct call names the callee's `_ghost_arg`s,
         // which appear only inside `pure`s and so cannot be read off the
         // ownership being handed over. Everything else is still inferred.
@@ -24028,10 +24059,12 @@ impl<'a> Body<'a> {
         })?;
         for (i, a) in args.iter().enumerate() {
             if let Some(value) = values.get(&i) {
+                arg_terms.push(value.clone());
                 out += &format!(" {}", value);
                 continue;
             }
             if let Some(at) = opened.get(&i) {
+                arg_terms.push(at.clone());
                 out += &format!(" {}", at);
                 if nullables.get(i) == Some(&true) && refined_pointees.get(i) != Some(&true) {
                     self.take_back_nullable(
@@ -24162,6 +24195,7 @@ impl<'a> Body<'a> {
                 } else {
                     fo.close_read
                 });
+                arg_terms.push(fo.at.clone());
                 out += &format!(" {}", fo.at);
                 continue;
             }
@@ -24304,10 +24338,18 @@ impl<'a> Body<'a> {
                     implicit_args.push(format!("#(hide {})", value));
                 }
             }
+            arg_terms.push(v.clone());
             out += &format!(" {}", v);
         }
         if args.is_empty() {
             out += " ()";
+        }
+        if let Some(g) = at_call {
+            if arg_terms.len() != args.len() {
+                return Err("internal: a `pal_at_call` call with an argument not recorded".into());
+            }
+            let g = subst_args(&g, &arg_terms)?;
+            self.lines.push(format!("{};", g));
         }
         if nested_witness && self.fp_witness.is_some() {
             return Err("the nested call did not consume its `$witness`".into());
@@ -27292,6 +27334,7 @@ impl<'a> Body<'a> {
             // through to the closing brace.
             let mut tail_if = None;
             for (k, s) in folded.iter().enumerate() {
+                self.at_call_step(s)?;
                 if matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     break;
@@ -27311,6 +27354,7 @@ impl<'a> Body<'a> {
                 self.env.push_stmt(s);
                 self.stmt(s)?;
             }
+            self.at_call_unused()?;
             // Storage declared in the body belongs to the iteration, and the
             // invariant has to hold at the closing brace without it: Pulse
             // would otherwise be asked to carry a local across an edge where C
@@ -29058,7 +29102,10 @@ impl<'a> Body<'a> {
             }
             StmtT::GhostStmt(code) => {
                 let was = std::mem::replace(&mut self.keep_reads, true);
+                let hinted = at_call_hint(code);
+                self.at_call_hint = hinted;
                 let t = self.inline_pulse(code);
+                self.at_call_hint = false;
                 self.keep_reads = was;
                 // Pulse reads indentation, and only the first line of an
                 // emitted fragment gets the statement's indent, so a hint the
@@ -29076,6 +29123,17 @@ impl<'a> Body<'a> {
                         );
                     }
                     self.next_if_contract = Some(contract.to_string());
+                    return Ok(());
+                }
+                if hinted {
+                    let Some(g) = hint.strip_prefix("pal_at_call ") else {
+                        return Err("expected a ghost statement after `pal_at_call`".into());
+                    };
+                    if self.at_call.is_some() {
+                        return Err("a second `pal_at_call` hint before the first was used".into());
+                    }
+                    self.at_call = Some(g.trim().to_string());
+                    self.at_call_live = None;
                     return Ok(());
                 }
                 self.lines.push(format!("{};", hint));
@@ -29728,11 +29786,59 @@ impl<'a> Body<'a> {
     /// here rather than handed back; what comes back is only whether there is
     /// one. That is what lets a returning `if` be a value in its own right,
     /// which is what a chain of early returns needs.
+    /// Starts the statement after a pending `pal_at_call` hint, or reports
+    /// that the previous one did not take it.
+    fn at_call_step(&mut self, s: &Stmt) -> Result<(), String> {
+        if self.at_call.is_none() {
+            return Ok(());
+        }
+        if self.at_call_live.is_some() {
+            return Err(
+                "the statement after a `pal_at_call` hint made no direct call \
+                        that took it"
+                    .into(),
+            );
+        }
+        // A `$witness` belongs to the same call, and a declaration evaluates
+        // nothing: `T x = f(...)` is one followed by the assignment.
+        match &s.val {
+            StmtT::GhostStmt(code) if witness_hint(code) || at_call_hint(code) => return Ok(()),
+            StmtT::Decl(..) => return Ok(()),
+            _ => {}
+        }
+        let tds = self.tds;
+        let callees = &self.callees;
+        let direct = |n: &str| callees.contains_key(n) && !tds.pure_fns.contains(n);
+        let Some(callee) = at_call_shape(s, &direct) else {
+            return Err(
+                "a `pal_at_call` hint must stand right before a statement whose \
+                        outermost expression is a direct call (not a condition, a \
+                        `&&`/`||`/`?:` operand, a label or a `goto`)"
+                    .into(),
+            );
+        };
+        self.at_call_live = Some(callee);
+        Ok(())
+    }
+
+    fn at_call_unused(&mut self) -> Result<(), String> {
+        if self.at_call.is_some() {
+            return Err(if self.at_call_live.is_some() {
+                "the statement after a `pal_at_call` hint made no direct call that took it"
+            } else {
+                "a `pal_at_call` hint with no call after it in its block"
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     fn rest(&mut self, stmts: &[Rc<Stmt>]) -> Result<bool, String> {
         for (i, s) in stmts.iter().enumerate() {
             if self.diverged {
                 return Ok(false);
             }
+            self.at_call_step(s)?;
             if let StmtT::If {
                 cond,
                 then_branch,
@@ -30100,6 +30206,7 @@ impl<'a> Body<'a> {
         if self.diverged {
             return Ok(false);
         }
+        self.at_call_unused()?;
         self.release_from(0);
         if self.returns_early() {
             self.lines.push("return ();".to_string());
@@ -30205,6 +30312,7 @@ impl<'a> Body<'a> {
                 if self.diverged {
                     break;
                 }
+                self.at_call_step(s)?;
                 if self.returns_early() && matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     return Ok(true);
@@ -30246,6 +30354,9 @@ impl<'a> Body<'a> {
                 }
                 self.env.push_stmt(s);
                 self.stmt(s)?;
+            }
+            if !self.diverged {
+                self.at_call_unused()?;
             }
             Ok(false)
         })();
@@ -34398,6 +34509,9 @@ fn emit_body(
         frame_slots: Vec::new(),
         join_written: None,
         next_if_contract: None,
+        at_call: None,
+        at_call_live: None,
+        at_call_hint: false,
         checkpoint_overlay_writes: false,
         sign_view: false,
         divergent_fns,
@@ -34532,6 +34646,7 @@ fn emit_body(
     if b.next_if_contract.is_some() {
         return Err("unused next conditional proof annotation".into());
     }
+    b.at_call_unused()?;
     Ok(TranslatedBody {
         lines: b.lines,
         divergent: b.divergent,
@@ -35214,6 +35329,70 @@ fn uninit_open_arg(code: &InlinePulseCode) -> Option<&Expr> {
 /// only the author knows it -- so Palow reads it rather than emitting it. The
 /// marker renders as nothing, which leaves the rendered statement equal to the
 /// witness term.
+/// Whether this ghost statement is a `pal_at_call` hint.
+fn at_call_hint(code: &InlinePulseCode) -> bool {
+    matches!(
+        code.tokens.first(),
+        Some(InlinePulseToken::Verbatim(ct)) if &*ct.text.val == "pal_at_call"
+    )
+}
+
+fn has_arg_antiquot(code: &InlinePulseCode) -> bool {
+    code.tokens
+        .iter()
+        .any(|t| matches!(t, InlinePulseToken::Verbatim(ct) if ct.text.val.starts_with("$arg(")))
+}
+
+/// Replaces each `$arg(k)` of a `pal_at_call` hint with the term the call
+/// passes as its k-th argument. Each is a value already computed -- a name
+/// the argument's evaluation bound, or a pure term over such names -- so the
+/// replacement evaluates nothing a second time.
+fn subst_args(g: &str, args: &[String]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = g;
+    while let Some(at) = rest.find("$arg(") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 5..];
+        let close = after.find(')').ok_or("an unclosed `$arg(`")?;
+        let k: usize = after[..close].trim().parse().map_err(|_| {
+            format!(
+                "`$arg({})` takes an argument position, from 0",
+                &after[..close]
+            )
+        })?;
+        let a = args
+            .get(k)
+            .ok_or_else(|| format!("`$arg({})` of a call with {} argument(s)", k, args.len()))?;
+        out.push_str(&format!("({})", a));
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The statements a `pal_at_call` hint may stand before: one whose
+/// outermost expression is a direct call, evaluated unconditionally. A
+/// condition, a short-circuit or conditional operand, a label and a `goto`
+/// are not.
+fn at_call_shape(s: &Stmt, direct: &dyn Fn(&str) -> bool) -> Option<String> {
+    let call = |e: &Expr| match &strip_casts(e).val {
+        ExprT::FnCall(n, _) if direct(&n.val) => Some(n.val.to_string()),
+        _ => None,
+    };
+    match &s.val {
+        StmtT::Call(e) => call(e),
+        // A `switch` is lowered to a store of its scrutinee to this
+        // temporary; that call is the switch's condition.
+        StmtT::Let(n, _, _) if n.val.starts_with("__switch_") => None,
+        StmtT::Assign(l, _) if matches!(&strip_vattr(l).val, ExprT::Var(n) if n.val.starts_with("__switch_")) => {
+            None
+        }
+        StmtT::Let(_, _, e) | StmtT::Return(Some(e)) => call(e),
+        StmtT::Assign(l, e) if !has_call(l) => call(e),
+        _ => None,
+    }
+}
+
 fn witness_hint(code: &InlinePulseCode) -> bool {
     matches!(
         code.tokens.first(),

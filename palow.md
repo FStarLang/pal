@@ -8132,3 +8132,23 @@ Limitations:
     the exact bytes, and fills before a release; `test/memset_fill_overlay_bad`
     reads the old value back after the fill and is rejected at that read.
     A non-overlay union is still rejected (`a nonzero memset of union ...`).
+
+113. **A ghost step between a call's arguments and the call.** A
+    `_ghost_stmt` runs before its statement, so a ghost step that consumes
+    what an argument reads -- a lend taking away the points-to `f(p, *p)`
+    reads -- had nowhere to go but a C change hoisting the arguments into
+    locals. `_ghost_stmt(pal_at_call S)` emits `S` inside the translation of
+    the next statement's outermost direct call, after every argument has been
+    evaluated and immediately before the call, with each `$arg(k)` replaced
+    by the term passed as the `k`-th argument. Those terms are values -- a
+    name an argument's evaluation bound, or a pure term over such names -- so
+    nothing is evaluated twice, and a call among the arguments runs before
+    `S` (`at_call_nested_bad`). `S` is author Pulse that F* checks like any
+    other ghost statement; the hint only moves it. It is taken by the call
+    whose callee is the statement's outermost one, so a call nested in an
+    argument never sees it. A hint before anything but `f(...);`,
+    `x = f(...);`, `T x = f(...);` or `return f(...);` -- a condition, a
+    `switch`, a short-circuit or `?:` operand, a label, an indirect or
+    `_pure` call -- is an error, as are an unused hint, a second pending one,
+    and `$arg` out of range or outside a hint (`at_call_weaken`,
+    `at_call_plain_bad`, `at_call_hint_bad`).
