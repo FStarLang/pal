@@ -8,7 +8,9 @@
 #include "clang/Tooling/Tooling.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
-#ifndef _WIN32
+#ifdef _WIN32
+#include <cstdlib>
+#else
 #include <dlfcn.h>
 #endif
 #include <map>
@@ -85,6 +87,20 @@ static bool hasTopLevelBreak(const Stmt *s) {
     if (hasTopLevelBreak(child))
       return true;
   return false;
+}
+
+// Whether control never reaches the end of `s`: its last statement, looking
+// through nested blocks, is a `break`, `continue`, `return` or `goto`. Only
+// the plain last statement counts; an `if` whose arms both jump is not
+// recognized, which is the conservative answer.
+static bool endsInJump(const Stmt *s) {
+  while (auto *c = dyn_cast_or_null<CompoundStmt>(s)) {
+    if (c->body_empty())
+      return false;
+    s = c->body_back();
+  }
+  return s && (isa<BreakStmt>(s) || isa<ContinueStmt>(s) ||
+               isa<ReturnStmt>(s) || isa<GotoStmt>(s));
 }
 
 // The variable an lvalue such as `v`, `v.f` or `v[i].f` designates part of.
@@ -296,14 +312,15 @@ public:
       return;
     if (auto *ds = dyn_cast<DeclStmt>(s))
       for (auto *d : ds->decls())
-        if (auto *v = dyn_cast<VarDecl>(d); v && v->isStaticLocal() &&
-            v->getTLSKind() == VarDecl::TLS_None &&
+        if (auto *v = dyn_cast<VarDecl>(d);
+            v && v->isStaticLocal() && v->getTLSKind() == VarDecl::TLS_None &&
             !astCtx->getBaseElementType(v->getType()).isConstQualified() &&
             takesAddressOf(v, fn->getBody())) {
           // A per-body ordinal distinguishes same-line macro expansions and
           // stays stable when the caller selects only some function bodies.
-          blockObjects[v->getCanonicalDecl()] =
-              "__pal_block_" + std::to_string(n++) + "_" + fn->getNameAsString();
+          blockObjects[v->getCanonicalDecl()] = "__pal_block_" +
+                                                std::to_string(n++) + "_" +
+                                                fn->getNameAsString();
         }
     for (auto *child : s->children())
       indexBlockObjects(child, fn, n);
@@ -504,19 +521,17 @@ public:
         }
         if (anchor)
           continue;
-        ctx.add_c_symbol(toStr(fd->getName()), 0,
-                         toStr(linkageType(fd->getType())),
-                         !fd->hasExternalFormalLinkage(),
-                         fd->doesThisDeclarationHaveABody(), fd->isInlined(),
-                         ignored, isAdmitted(fd),
-                         getRange(fd->getSourceRange()));
+        ctx.add_c_symbol(
+            toStr(fd->getName()), 0, toStr(linkageType(fd->getType())),
+            !fd->hasExternalFormalLinkage(), fd->doesThisDeclarationHaveABody(),
+            fd->isInlined(), ignored, isAdmitted(fd),
+            getRange(fd->getSourceRange()));
       } else if (auto *vd = dyn_cast<VarDecl>(d); vd && vd->isFileVarDecl()) {
-        ctx.add_c_symbol(toStr(vd->getName()), 1,
-                         toStr(linkageType(vd->getType())),
-                         !vd->hasExternalFormalLinkage(),
-                         vd->isThisDeclarationADefinition() !=
-                             VarDecl::DeclarationOnly,
-                         false, ignored, false, getRange(vd->getSourceRange()));
+        ctx.add_c_symbol(
+            toStr(vd->getName()), 1, toStr(linkageType(vd->getType())),
+            !vd->hasExternalFormalLinkage(),
+            vd->isThisDeclarationADefinition() != VarDecl::DeclarationOnly,
+            false, ignored, false, getRange(vd->getSourceRange()));
       } else if (auto *rd = dyn_cast<RecordDecl>(d);
                  rd && rd->isCompleteDefinition()) {
         if (rd->getIdentifier()) {
@@ -539,11 +554,10 @@ public:
         if (!ignored)
           collectLinkage(rd);
       } else if (auto *td = dyn_cast<TypedefNameDecl>(d)) {
-        ctx.add_c_symbol(
-            toStr(td->getName()), 4,
-            toStr(linkageType(td->getUnderlyingType())),
-            false, false, false, ignored, false,
-            getRange(td->getSourceRange()));
+        ctx.add_c_symbol(toStr(td->getName()), 4,
+                         toStr(linkageType(td->getUnderlyingType())), false,
+                         false, false, ignored, false,
+                         getRange(td->getSourceRange()));
       } else if (auto *ed = dyn_cast<EnumDecl>(d)) {
         for (auto *constant : ed->enumerators()) {
           SmallString<32> value;
@@ -995,7 +1009,7 @@ public:
     // meaning for the contract, so the type is rebuilt from the pointee.
     for (auto attr : attrs) {
       auto ann = dyn_cast<AnnotateAttr>(attr);
-      if (!ann || ann->getAnnotation() != "pal-cursor" || ann->args_size() != 0)
+      if (!ann || ann->getAnnotation() != "pal-cursor" || ann->args_size() > 1)
         continue;
       auto outer = declQt.isNull()
                        ? nullptr
@@ -2455,10 +2469,11 @@ public:
                 return mk_memset_zero(std::move(loc), std::move(objTy),
                                       trRValue(ptrArg));
               }
-              // Filling a whole structure with a nonzero byte (a debug
-              // scribble) leaves it holding no value of its type.
+              // Filling a whole structure or union with a nonzero byte (a
+              // debug scribble). A structure is left holding no value of its
+              // type; an overlay union, whose value is its bytes, holds them.
               if (!valIsZero && !pointeeQt.isNull() &&
-                  pointeeQt->isStructureType() &&
+                  (pointeeQt->isStructureType() || pointeeQt->isUnionType()) &&
                   astCtx->hasSameUnqualifiedType(objQt, pointeeQt)) {
                 auto objTy = trQualType(pointeeQt, szof->getSourceRange());
                 return mk_memset_fill(std::move(loc), std::move(objTy),
@@ -3177,9 +3192,13 @@ public:
         body = attrBody->getSubStmt();
       }
       auto savedIncrement = forLoopIncrement;
+      // A `break` in a loop body exits the loop, even inside a switch.
+      auto savedSwitchBreakForLoop = switchBreakId;
+      switchBreakId = nullptr;
       forLoopIncrement = nullptr;
       auto bodyStmts = trStmts(body);
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
       return stmts.push(mk_while(loc.clone(), trRValue(w->getCond()),
                                  std::move(invs), std::move(reqs),
                                  std::move(enss), std::move(bodyStmts)));
@@ -3382,9 +3401,13 @@ public:
         // Build body: original_body; first = false; cont = cond;
         auto bodyStmts = Vec<Rc<ir::Stmt>>::new_();
         auto savedIncrement = forLoopIncrement;
+        // A `break` in a loop body exits the loop, even inside a switch.
+        auto savedSwitchBreakForLoop = switchBreakId;
+        switchBreakId = nullptr;
         forLoopIncrement = nullptr;
         trStmt(bodyStmts, body);
         forLoopIncrement = savedIncrement;
+        switchBreakId = savedSwitchBreakForLoop;
         bodyStmts.push(mk_assign(loc.clone(),
                                  mk_lvalue_var(loc.clone(), firstId.clone()),
                                  mk_bool_lit(loc.clone(), false)));
@@ -3438,9 +3461,13 @@ public:
                                mk_lvalue_var(loc.clone(), firstId.clone()),
                                mk_bool_lit(loc.clone(), false)));
       auto savedIncrement = forLoopIncrement;
+      // A `break` in a loop body exits the loop, even inside a switch.
+      auto savedSwitchBreakForLoop = switchBreakId;
+      switchBreakId = nullptr;
       forLoopIncrement = nullptr;
       trStmt(bodyStmts, body);
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
 
       return stmts.push(mk_while(std::move(loc), std::move(whileCond),
                                  std::move(invs), std::move(reqs),
@@ -3820,11 +3847,22 @@ public:
       }
 
       auto savedIncrement = forLoopIncrement;
+
+      // A `break` in a loop body exits the loop, even inside a switch.
+
+      auto savedSwitchBreakForLoop = switchBreakId;
+
+      switchBreakId = nullptr;
       forLoopIncrement = f->getInc();
       auto bodyStmts = trStmts(body);
-      if (f->getInc())
+      // The increment runs where an iteration reaches the end of the body. A
+      // body whose last statement is a jump never does (a `continue` already
+      // carries its own copy), and the increment after the jump would be
+      // dead code the verifier still has to check.
+      if (f->getInc() && !endsInJump(body))
         trStmt(bodyStmts, f->getInc());
       forLoopIncrement = savedIncrement;
+      switchBreakId = savedSwitchBreakForLoop;
 
       return stmts.push(mk_while(loc.clone(), std::move(cond), std::move(invs),
                                  std::move(reqs), std::move(enss),
@@ -3877,6 +3915,10 @@ public:
       return trStmt(stmts, subStmt);
     } else if (auto *ds = dyn_cast<DeclStmt>(stmt)) {
       for (auto d : ds->decls()) {
+        // Like file-scope assertions, these are checked by Clang and have no
+        // runtime effect.
+        if (isa<StaticAssertDecl>(d))
+          continue;
         if (hasAnnotation(d, "pal-ignore"))
           continue;
         auto dloc = getRange(d->getSourceRange());
@@ -3895,18 +3937,22 @@ public:
               continue;
             }
             if (shadowsBlockExtern(fn, vd)) {
-              ctx.report_diag(dloc.clone(), true,
-                              "shadowed block-scope extern is not supported"_rs);
+              ctx.report_diag(
+                  dloc.clone(), true,
+                  "shadowed block-scope extern is not supported"_rs);
               stmts.push(mk_stmt_err(dloc.clone()));
               continue;
             }
             if (vd->getTLSKind() != VarDecl::TLS_None) {
-              ctx.report_diag(dloc.clone(), true,
-                              "block-scope thread-local storage is not supported"_rs);
+              ctx.report_diag(
+                  dloc.clone(), true,
+                  "block-scope thread-local storage is not supported"_rs);
               stmts.push(mk_stmt_err(dloc.clone()));
               continue;
             }
-            if (!vd->getCanonicalDecl()->getLexicalDeclContext()->isFileContext()) {
+            if (!vd->getCanonicalDecl()
+                     ->getLexicalDeclContext()
+                     ->isFileContext()) {
               ctx.add_c_symbol(toStr(vd->getName()), 1,
                                toStr(linkageType(vd->getType())),
                                !vd->hasExternalFormalLinkage(), false, false,
@@ -4094,7 +4140,13 @@ public:
     } else if (dyn_cast<NullStmt>(stmt) || dyn_cast<IntegerLiteral>(stmt)) {
       return rust::Unit();
     } else if (auto *as = dyn_cast<GCCAsmStmt>(stmt);
+#if LLVM_VERSION_MAJOR >= 21
+               // Since LLVM 21, the template may be a constant expression
+               // (getAsmStringExpr), and getAsmString returns its value.
+               as && as->getAsmString().empty() &&
+#else
                as && as->getAsmString()->getString().empty() &&
+#endif
                as->getNumOutputs() == 0 && as->getNumLabels() == 0) {
       // An empty template executes no instructions, and without outputs or
       // labels it cannot change a C variable or jump: it is a compiler
@@ -4277,6 +4329,21 @@ public:
                     std::move(ty), std::move(mode));
       } else {
         builder.arg_anon(std::move(ty), std::move(mode));
+      }
+      // `_cursor_from(s)`: the parameter the cursor starts from when it is
+      // not null.
+      for (auto *attr : param->getAttrs()) {
+        auto *ann = dyn_cast<AnnotateAttr>(attr);
+        if (!ann || ann->getAnnotation() != "pal-cursor" ||
+            ann->args_size() != 1)
+          continue;
+        auto *lit =
+            dyn_cast<StringLiteral>(ann->args_begin()[0]->IgnoreParenCasts());
+        if (!lit)
+          continue;
+        builder.cursor_from(
+            ctx.mk_ident(toStr(lit->getString()), getRange(ann->getRange())));
+        break;
       }
     }
     builder.return_type(trTypeAttrs(
@@ -4486,7 +4553,8 @@ public:
         inSystemBody =
             sm.isInSystemHeader(sm.getExpansionLoc(FD->getLocation()));
         unsigned site = 0;
-        if (!astCtx->getLangOpts().CPlusPlus && hasAnnotation(FD, "pal-block-storage"))
+        if (!astCtx->getLangOpts().CPlusPlus &&
+            hasAnnotation(FD, "pal-block-storage"))
           indexBlockObjects(FD->getBody(), FD, site);
         auto body = trStmts(FD->getBody());
         inSystemBody = outer;
@@ -4713,9 +4781,32 @@ std::string getBinaryForResourcesPath() {
 }
 #endif
 
+#ifdef _WIN32
+// The clang resource directory, in order of preference:
+// $PAL_CLANG_RESOURCE_DIR, <dir of pal.exe>/../lib/clang/<major> (relocatable
+// binary package, see opt/package.sh), and the directory of the clang used to
+// build PAL.
+std::string getWindowsResourcesPath() {
+  if (const char *env = std::getenv("PAL_CLANG_RESOURCE_DIR"); env && *env)
+    return env;
+  std::string exe = llvm::sys::fs::getMainExecutable(nullptr, nullptr);
+  if (!exe.empty()) {
+    llvm::SmallString<256> dir(
+        llvm::sys::path::parent_path(llvm::sys::path::parent_path(exe)));
+    llvm::sys::path::append(dir, "lib", "clang",
+                            std::to_string(LLVM_VERSION_MAJOR));
+    llvm::SmallString<256> include(dir);
+    llvm::sys::path::append(include, "include");
+    if (llvm::sys::fs::is_directory(include))
+      return std::string(dir);
+  }
+  return PAL_CLANG_RESOURCE_DIR;
+}
+#endif
+
 std::string getResourcesPath() {
 #ifdef _WIN32
-  return PAL_CLANG_RESOURCE_DIR;
+  return getWindowsResourcesPath();
 #else
   return GetResourcesPath(getBinaryForResourcesPath());
 #endif
@@ -4885,6 +4976,12 @@ static void parse_file(RefMut<Ctx> ctx) {
       ArgumentInsertPosition::END));
   Tool.appendArgumentsAdjuster(getInsertArgumentAdjuster(
       {"-resource-dir", getResourcesPath()}, ArgumentInsertPosition::BEGIN));
+  // The C library headers to compile against, if not the toolchain's default.
+  // On Windows (MinGW target), clang otherwise only finds them through a MinGW
+  // gcc on PATH, e.g. PAL_SYSROOT=C:/msys64/ucrt64 for <dir>/include/stdlib.h.
+  if (const char *sysroot = std::getenv("PAL_SYSROOT"); sysroot && *sysroot)
+    Tool.appendArgumentsAdjuster(getInsertArgumentAdjuster(
+        {std::string("--sysroot=") + sysroot}, ArgumentInsertPosition::BEGIN));
 
   // Preserve platform preincludes from the compilation database before
   // applying the caller's annotation headers, in their requested order.
