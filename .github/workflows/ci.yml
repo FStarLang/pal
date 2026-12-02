@@ -9,7 +9,13 @@ env:
 
 jobs:
   main:
-    runs-on: ubuntu-26.04
+    # Temporary A/B: the same commit on both runner images, to measure the
+    # effect of the image on verification time.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.runner }}
     steps:
     - uses: actions/checkout@v3
 
@@ -27,6 +33,10 @@ jobs:
     - name: Build pal
       run: |
         make -j$(nproc)
+
+    - name: Runner info
+      run: |
+        nproc; lscpu | grep -E 'Model name|^CPU\(s\)'; free -g
 
     - name: Test pal
       run: |
