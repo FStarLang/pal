@@ -2469,10 +2469,11 @@ public:
                 return mk_memset_zero(std::move(loc), std::move(objTy),
                                       trRValue(ptrArg));
               }
-              // Filling a whole structure with a nonzero byte (a debug
-              // scribble) leaves it holding no value of its type.
+              // Filling a whole structure or union with a nonzero byte (a
+              // debug scribble). A structure is left holding no value of its
+              // type; an overlay union, whose value is its bytes, holds them.
               if (!valIsZero && !pointeeQt.isNull() &&
-                  pointeeQt->isStructureType() &&
+                  (pointeeQt->isStructureType() || pointeeQt->isUnionType()) &&
                   astCtx->hasSameUnqualifiedType(objQt, pointeeQt)) {
                 auto objTy = trQualType(pointeeQt, szof->getSourceRange());
                 return mk_memset_fill(std::move(loc), std::move(objTy),
@@ -3576,6 +3577,19 @@ public:
           // Statements before the first label are unreachable in C, but retain
           // the old behavior so malformed inputs still receive diagnostics.
           trStmt(stmts, child);
+        }
+      }
+
+      // A case written as a block, `case v: { ...; break; }`, ends in the
+      // block's last statement. A block opens no scope here (see the
+      // `CompoundStmt` case of `trStmt`), so the block's statements are the
+      // case's own.
+      for (auto &group : groups) {
+        while (!group.body.empty() && isa<CompoundStmt>(group.body.back())) {
+          auto *last = cast<CompoundStmt>(group.body.back());
+          group.body.pop_back();
+          for (auto *s : last->body())
+            group.body.push_back(s);
         }
       }
 

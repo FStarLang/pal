@@ -15193,8 +15193,10 @@ pub fn emit_palow(
     let mut decayed: HashSet<String> = HashSet::new();
     // Passing a global address to a plain parameter needs no permission
     // when the callee does not request anything through that parameter.
-    // A clause that only tests the parameter against NULL requests nothing
-    // through it: the caller discharges it from `addr_var_g_not_null`.
+    // A clause that only compares the parameter's value -- tests it against
+    // NULL, or for equality with another value -- requests nothing through
+    // it: the caller discharges a NULL test from `addr_var_g_not_null`, and
+    // an equality from whatever it knows of the address it passes.
     // Its separate, transitive global grants still propagate normally.
     let mut address_args: HashMap<String, HashSet<usize>> = HashMap::new();
     for decl in &tu.decls {
@@ -15227,8 +15229,7 @@ pub fn emit_palow(
                             .any(|w| w == formal),
                         _ => true,
                     }),
-                    _ if Body::null_tested(e).is_some_and(|(v, _)| v == **name) => false,
-                    _ => old_mentions(e, &names, true),
+                    _ => !compares_only(e, name),
                 });
                 (!used).then_some(i)
             })
@@ -26639,6 +26640,17 @@ impl<'a> Body<'a> {
                 locals.insert(s.name.clone(), tmp);
                 continue;
             }
+            // An object the author's `$scattered` holds in pieces, none of
+            // them written by the body: the pieces are the author's, and
+            // only the clause can say what they hold.
+            if !s.init
+                && s.scattered.is_empty()
+                && self.prescattered.contains(&s.addr)
+                && !self.nested_scatter.contains_key(&s.addr)
+                && !self.nested_scatter.values().any(|(at, _, _)| *at == s.addr)
+            {
+                continue;
+            }
             if !s.init {
                 return Err(format!("{} with `{}` not yet written", what, s.name));
             }
@@ -29201,6 +29213,29 @@ impl<'a> Body<'a> {
                 // only when the bytes encode exactly one value of its type,
                 // and the fill is then a write of that value.
                 ExprT::MemsetFill(ty, p, byte) => {
+                    // An overlay union's value is its bytes, so the fill is
+                    // exactly what it then holds, for any byte: the object
+                    // must be held whole, and holds the filled bytes after.
+                    // Which member is live is no longer known.
+                    if let TypeT::TypeRef(TypeRefKind::Union(un)) = &peel(self.tds, ty).val
+                        && let Some(ui) = self.tds.unions.get(&*un.val)
+                        && ui.overlay
+                    {
+                        let size = ui.size;
+                        let pn = palow_name(self.tds, ty)
+                            .ok_or_else(|| format!("a nonzero `memset` of {}", describe(ty)))?;
+                        let a = self.rvalue(p)?;
+                        let u = self.fresh("u");
+                        self.active.remove(&a);
+                        self.union_values.clear();
+                        self.lines.extend([
+                            format!("with {u}. assert ({pn}_pts_to ({a}) 1.0R {u});"),
+                            format!("unfold ({pn}_pts_to ({a}) 1.0R {u});"),
+                            format!("memset_fill ({a}) {size}sz {byte}uy;"),
+                            format!("fold ({pn}_pts_to ({a}) 1.0R (filled {size} {byte}uy));"),
+                        ]);
+                        return Ok(());
+                    }
                     if !matches!(
                         &peel(self.tds, ty).val,
                         TypeT::TypeRef(TypeRefKind::Struct(..))
@@ -29437,6 +29472,34 @@ impl<'a> Body<'a> {
                     }
                     self.blocks[i].freed = true;
                     self.blocks[i].checked = false;
+                }
+                // An object the author's `$scattered` put in pieces, with a
+                // field written on only one path: after the join the field is
+                // one the body has not written, read by address from the
+                // points-to that path left, like any field it never wrote.
+                // Only the emitter's record changes; a later write is still
+                // into storage, which the context must then supply.
+                if !then.diverged && !els.diverged && !then.returned && !els.returned {
+                    for (i, slot) in self.slots.iter().enumerate() {
+                        if then.scattered[i] != els.scattered[i]
+                            && then.inits[i] == els.inits[i]
+                            && !slot.init
+                            && then.prescattered.contains(&slot.addr)
+                            && els.prescattered.contains(&slot.addr)
+                            && !then
+                                .nested_scatter
+                                .values()
+                                .any(|(a, _, _)| *a == slot.addr)
+                            && !els.nested_scatter.values().any(|(a, _, _)| *a == slot.addr)
+                        {
+                            let common: BTreeSet<String> = then.scattered[i]
+                                .intersection(&els.scattered[i])
+                                .cloned()
+                                .collect();
+                            then.scattered[i] = common.clone();
+                            els.scattered[i] = common;
+                        }
+                    }
                 }
                 // A whole local written on only one path has a common storage
                 // view. Forget its value on that path, without changing the
@@ -31523,6 +31586,32 @@ fn mentions_return(e: &Expr, ret: &str) -> bool {
             _ => false,
         }),
         _ => true,
+    }
+}
+
+/// Whether the clause `e` names `v` only to compare its value: as a truth
+/// value, or as an operand of `==` (`!=` is its negation) whose other operand
+/// does not name it, under `!`, `&&`, `||` and `==>`. A clause that does not
+/// name `v` at all qualifies. Comparing a pointer reads nothing through it.
+fn compares_only(e: &Expr, v: &str) -> bool {
+    fn peel(e: &Expr) -> &Expr {
+        match &strip_vattr(e).val {
+            ExprT::Cast(inner, _) => peel(inner),
+            _ => strip_vattr(e),
+        }
+    }
+    let is_v = |e: &Expr| matches!(&peel(e).val, ExprT::Var(x) if &*x.val == v);
+    let names = HashSet::from([v.to_string()]);
+    match &peel(e).val {
+        _ if is_v(e) => true,
+        ExprT::UnOp(UnOp::Not, a) => compares_only(a, v),
+        ExprT::BinOp(BinOp::LogAnd | BinOp::LogOr | BinOp::Implies, a, b) => {
+            compares_only(a, v) && compares_only(b, v)
+        }
+        ExprT::BinOp(BinOp::Eq, a, b) => [a, b]
+            .iter()
+            .all(|x| is_v(x) || !old_mentions(x, &names, true)),
+        _ => !old_mentions(e, &names, true),
     }
 }
 
