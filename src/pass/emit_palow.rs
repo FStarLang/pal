@@ -19777,7 +19777,8 @@ impl<'a> Body<'a> {
             _ => None,
         };
         let si = self.slots.iter().rposition(|s| {
-            by_snapshot.as_ref().is_some_and(|n| s.name == *n) || (!addr.is_empty() && s.addr == addr)
+            by_snapshot.as_ref().is_some_and(|n| s.name == *n)
+                || (!addr.is_empty() && s.addr == addr)
         })?;
         let s = &self.slots[si];
         (s.init
