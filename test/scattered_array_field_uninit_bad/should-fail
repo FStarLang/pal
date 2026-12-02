@@ -1,2 +1,0 @@
-Error 19 at Func_fill_bad.fst
-Some? (FStar.Seq.Base.index (FStar.Seq.Base.upd _xs
