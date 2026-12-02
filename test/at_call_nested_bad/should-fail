@@ -1,0 +1,3 @@
+Error 228 at FuncImpl_nested.fst
+Cannot prove:
+AtCall.owes var_p 7l

@@ -1,0 +1,4 @@
+Error 228 at FuncImpl_stmt.fst
+Cannot prove:
+int32_t_pts_to var_p
+AtCall.owes var_p 7l

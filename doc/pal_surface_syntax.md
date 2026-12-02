@@ -399,6 +399,23 @@ a call's ghost arguments, supply a witness with a ghost statement,
 or indirect; the callee's precondition must still hold. Taking a function's address requires no witness.
 See `test/func_pointer/func_pointer.c` for examples.
 
+A `_ghost_stmt` runs before the statement after it, and so before that
+statement's call evaluates its arguments. A ghost step that consumes what an
+argument reads -- a lend that takes away the points-to of `*p`, before
+`f(p, *p)` -- has to come between the two. `_ghost_stmt(pal_at_call S)` runs
+the Pulse statement `S` there: after the arguments of the next statement's
+outermost call are evaluated, in their order, and immediately before the
+call. Inside `S`, `$arg(k)` is the call's `k`-th argument (from 0) as it was
+passed -- a value, so a pointer argument `&s` is the pointer, not what it
+points at -- and the arguments' own calls have all run by then, without `S`.
+The next statement must be `f(...);`, `x = f(...);`, `T x = f(...);` or
+`return f(...);` with `f` a function PAL calls directly, not a `_pure` one;
+a `$witness` for the same call may come between. PAL rejects a hint before
+anything else -- a condition, a `switch`, a `&&`/`||`/`?:` operand, a label, an
+indirect call -- a hint with no such call after it in its block, a second
+hint before the first is used, and `$arg` out of range or outside a hint
+(`test/at_call_weaken`, `test/at_call_hint_bad`, `test/at_call_nested_bad`).
+
 ## Pulse interop
 
 - `_inline_pulse(expr)` — embed a Pulse expression in a spec position. Cast it to `_slprop` (or `(bool)`) to say what it is when that is not clear from context.
@@ -421,9 +438,10 @@ Inside an `_inline_pulse(...)` body — and the spec macros built on it — text
 | `$unfold(T)` / `$fold(T)`                 | the ghost step that splits a struct into its fields / joins them again (`struct_T_scatter` / `struct_T_gather`) |
 | `$unfold-uninit(T)` / `$fold-uninit(T)`   | the same for uninitialised storage (`struct_T_scatter_uninit` / `struct_T_gather_uninit`) |
 | `$unfold(U::f)` / `$fold(U::f)`           | the unfold / fold step for union field `f` |
-| `$scattered(struct T) $(p)`               | nothing — says `*p` is already in pieces, as after `T_scatter_uninit`, possibly with fields the body does not write holding values; the body's field writes then fill the rest by address (`write_uninit`), its field reads go by address to the field's own points-to (which must hold a value), and `*p` is gathered only if every field gets written. `$(&p->f)` for a struct-typed field of a `$scattered` `*p` says `p->f` is in pieces inside it |
+| `$scattered(struct T) $(p)`               | nothing — says `*p` is already in pieces, as after `T_scatter_uninit`, possibly with fields the body does not write holding values; the body's field writes then fill the rest by address (`write_uninit`), its field reads go by address to the field's own points-to (which must hold a value), and `*p` is gathered only if every field gets written. An array field of a `$scattered` `*p` that the contract or a ghost step holds as storage (an `array_pts_to_uninit` or `maybe_repr` clause naming its `struct_T_offsetof_f`) is at its `maybe` view (`array_pts_to (maybe_repr R esize) ...`): an element write fills that element, and an element read needs it to have been written; one held as values is read as values (`test/scattered_array_field_value`). `$(&p->f)` for a struct-typed field of a `$scattered` `*p` says `p->f` is in pieces inside it |
 | `$gathered(struct T) $(p)`                | nothing — the closing form of `$scattered`: says a ghost step has made `*p` whole again, so later accesses focus its fields instead of filling them |
 | `$witness <term>`                         | nothing — in a `_ghost_stmt` immediately before a call, `<term>` is the tuple of ghost arguments that instantiates the callee's contract; only the author knows it, so the call site has to say it. Before a direct call it is the erased tuple of the callee's `_ghost_arg`s, in order (`hide 5ul`, `hide (1ul, 2ul)`); everything else is inferred |
+| `$arg(k)`                                 | in a `_ghost_stmt(pal_at_call ...)` only: the `k`-th argument (from 0) of the call the hint runs at, as passed -- for `&s` the pointer |
 
 Notes:
 
