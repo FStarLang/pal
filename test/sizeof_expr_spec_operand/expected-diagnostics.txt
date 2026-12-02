@@ -1,0 +1,2 @@
+# sizeof(p->a + p->b) and sizeof(!p->a)
+sizeof of an expression in an annotation needs a variable, member, subscript or dereference operand
