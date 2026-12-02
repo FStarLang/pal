@@ -8133,6 +8133,26 @@ Limitations:
     reads the old value back after the fill and is rejected at that read.
     A non-overlay union is still rejected (`a nonzero memset of union ...`).
 
+111. **Filling an array element whose storage came by ghost steps.** A
+    `_plain` pointer local assigned an element's address (`q = &b->slots[i];`)
+    got no storage snapshot, so `$unfold-uninit` on it made no slot: a
+    literal stored through it was a `write`, not a `write_uninit`, and one
+    split into per-field stores (a struct holding an overlay) focused each
+    field of a value the element did not have. When the next statement that
+    is not a ghost step is a `$unfold-uninit` naming the local -- ghost steps
+    of the author's, which bring the element's storage to `q`, may come
+    between -- the assignment is now the one the snapshot stands for, as a
+    call result's is, and the stores initialise the element. A whole literal
+    stored to such noted storage before any field of it is written is a
+    `write_uninit` too. Every use still asserts that the local holds the
+    snapshot. `$released(struct T) $(q)` also closes an object noted this
+    way once it has been written whole: an author's step has taken the
+    value, and the emitter stops carrying it into a later join's frame.
+    Nothing is emitted or assumed; storage for another element is rejected
+    by Pulse (`native_struct_elem_literal_bad`), and so is a value that
+    `$released` leaves in the context (`native_struct_elem_released_bad`).
+    An element of an array the body itself owns keeps its focus as before
+    (`arrayptr_ref`). `native_struct_elem_literal` covers both literal forms.
 113. **A ghost step between a call's arguments and the call.** A
     `_ghost_stmt` runs before its statement, so a ghost step that consumes
     what an argument reads -- a lend taking away the points-to `f(p, *p)`

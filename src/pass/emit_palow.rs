@@ -19995,6 +19995,34 @@ impl<'a> Body<'a> {
         self.tracked_place_key(place)
     }
 
+    /// The slot of pointed-to storage that a `$unfold-uninit` noted and the
+    /// body has since written whole, named by `e` -- a pointer local the
+    /// storage snapshot took -- or found at `addr`.
+    fn written_noted_slot(&self, e: &Expr, addr: &str) -> Option<usize> {
+        let by_snapshot = match &strip_vattr(e).val {
+            ExprT::Var(v) => self
+                .slots
+                .iter()
+                .rev()
+                .find(|s| s.name == *v.val)
+                .map(|local| format!("*snapshot:{}", local.addr)),
+            _ => None,
+        };
+        let si = self.slots.iter().rposition(|s| {
+            by_snapshot.as_ref().is_some_and(|n| s.name == *n)
+                || (!addr.is_empty() && s.addr == addr)
+        })?;
+        let s = &self.slots[si];
+        (s.init
+            && s.global
+            && s.name.starts_with('*')
+            && s.array.is_none()
+            && s.union_arm.is_none()
+            && !self.prescattered.contains(&s.addr)
+            && !self.nested_scatter.values().any(|(pa, _, _)| *pa == s.addr))
+        .then_some(si)
+    }
+
     fn snapshot_base(&self, local_addr: &str) -> Option<String> {
         self.slots.iter().rev().find_map(|s| {
             (!s.init && s.name.strip_prefix("*snapshot:") == Some(local_addr))
@@ -26719,7 +26747,16 @@ impl<'a> Body<'a> {
         // A store of a whole union value picks the live member from the value
         // itself, which the emitter does not read back.
         self.active.remove(&a);
-        let op = if initialising {
+        // A whole value stored to storage a `$unfold-uninit` noted, before
+        // any field of it was written, initialises it.
+        let noted = match self.scatter_target(&a) {
+            Some(Scattering::Slot(i)) if !self.scatter_started(Scattering::Slot(i), &a) => Some(i),
+            _ => None,
+        };
+        if let Some(i) = noted {
+            self.mark_slot_initialized(i);
+        }
+        let op = if initialising || noted.is_some() {
             "write_uninit"
         } else {
             "write"
@@ -29222,11 +29259,23 @@ impl<'a> Body<'a> {
                 let Some(e) = uninit_open_arg(code) else {
                     return Err("`$released` without an object".to_string());
                 };
+                // Pointed-to storage a `$unfold-uninit` noted and the body has
+                // since written whole: the author's step took the value, and
+                // the emitter stops carrying it, into a join's frame or
+                // anywhere else.
+                if let Some(si) = self.written_noted_slot(e, "") {
+                    self.slots.remove(si);
+                    return Ok(());
+                }
                 let Some(addr) = self.hint_object_addr(e) else {
                     return Err("`$released` of something that is not a struct this body \
                                 can name by address"
                         .to_string());
                 };
+                if let Some(si) = self.written_noted_slot(e, &addr) {
+                    self.slots.remove(si);
+                    return Ok(());
+                }
                 let Some(Scattering::Slot(_)) = self.scatter_target(&addr) else {
                     return Err(
                         "`$released` of something this body is not filling one field at a time"
@@ -33253,12 +33302,21 @@ fn call_bound_map(body: &Stmts, storage_snapshot: bool) -> HashSet<String> {
         // Only snapshot the extra NULL-then-call case when the annotation
         // names this very result immediately after the assignment. A later
         // annotation may instead describe storage already split by its owner.
-        let noted_result = storage_snapshot
-            && body.get(i + 1).is_some_and(|s| {
-                matches!(&s.val, StmtT::GhostStmt(code)
-                if matches!(aux_fn_kind(code), Some(AuxFnKind::UnfoldUninit))
-                    && uninit_open_arg(code).and_then(lvalue_name).as_ref() == Some(&q))
-            });
+        let names_storage = |s: &Rc<Stmt>| {
+            matches!(&s.val, StmtT::GhostStmt(code)
+            if matches!(aux_fn_kind(code), Some(AuxFnKind::UnfoldUninit))
+                && uninit_open_arg(code).and_then(lvalue_name).as_ref() == Some(&q))
+        };
+        let noted_result = storage_snapshot && body.get(i + 1).is_some_and(names_storage);
+        // `q = &a[i];`, an element's address, likewise, when the hint names
+        // `q` before any other statement runs: only ghost steps, which bring
+        // the element's storage to `q`, may come between.
+        let noted_address = storage_snapshot
+            && matches!(strip_vattr(strip_casts(rhs)).val, ExprT::Ref(..))
+            && body[i + 1..]
+                .iter()
+                .find(|s| !matches!(&s.val, StmtT::GhostStmt(_)) || names_storage(s))
+                .is_some_and(names_storage);
         // The same for a pointer declared NULL and then loaded from memory,
         // or returned by a call, once, when a `$scattered` hint further on
         // names it: the hint is where the author says what the pointer
@@ -33301,7 +33359,8 @@ fn call_bound_map(body: &Stmts, storage_snapshot: bool) -> HashSet<String> {
         // the storage snapshot takes it; a code pointer's validity still has
         // to come from a call.
         if !(matches!(rhs_val, ExprT::FnCall(..) | ExprT::FnPtrCall(..))
-            || (storage_snapshot && (loaded || renamed)))
+            || (storage_snapshot && (loaded || renamed))
+            || noted_address)
         {
             continue;
         }
