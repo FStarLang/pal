@@ -14523,6 +14523,11 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
 /// field offsets or holes they name, and whose points-to they do not (the
 /// test `pieces_named` applies to a contract).
 fn ghost_stmt_pieces(body: &Stmts) -> HashSet<String> {
+    pieces_named(&ghost_stmt_text(body))
+}
+
+/// The hand-written Pulse of a function's ghost statements, one per line.
+fn ghost_stmt_text(body: &Stmts) -> String {
     fn go(body: &Stmts, out: &mut String) {
         for s in body.iter() {
             match &s.val {
@@ -14560,7 +14565,31 @@ fn ghost_stmt_pieces(body: &Stmts) -> HashSet<String> {
     }
     let mut text = String::new();
     go(body, &mut text);
-    pieces_named(&text)
+    text
+}
+
+/// The field offsets (`struct_T_offsetof_f`) that `text` names in a clause
+/// holding an array as storage -- `array_pts_to_uninit`, or the `maybe_repr`
+/// view of one being filled -- rather than as values. A clause is the text
+/// since the previous `**`.
+fn uninit_array_offsets(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let b = text.as_bytes();
+    for (i, m) in text.match_indices("_offsetof_") {
+        let mut j = i;
+        while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') {
+            j -= 1;
+        }
+        let mut k = i + m.len();
+        while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+            k += 1;
+        }
+        let clause = &text[text[..j].rfind("**").map_or(0, |c| c + 2)..j];
+        if clause.contains("array_pts_to_uninit") || clause.contains("maybe_repr") {
+            out.insert(text[j..k].to_string());
+        }
+    }
+    out
 }
 
 /// The names a body's ghost statements speak about.
@@ -16612,6 +16641,9 @@ struct Body<'a> {
     /// (`ghost_stmt_pieces`): a local pointer to one that a ghost statement
     /// names is accessed field by field.
     ghost_piece_types: HashSet<String>,
+    /// The array fields the contract or a ghost statement holds as storage
+    /// (`uninit_array_offsets`), by offset name.
+    uninit_array_fields: HashSet<String>,
     /// Checked storage assertions at an exact place: true for a split
     /// aggregate, false for a member already available as a whole cell.
     asserted_pieces: HashMap<(String, String), bool>,
@@ -20904,6 +20936,20 @@ impl<'a> Body<'a> {
                             f.val
                         ));
                     }
+                    // An object the author `$scattered` is storage being
+                    // filled, as an allocated block still in pieces is: an
+                    // array field the contract or a ghost step holds as
+                    // storage is at the `maybe` view, each element
+                    // uninitialised until written, unless this body wrote the
+                    // whole field. Any other array field holds values, as the
+                    // contract or the ghost step that broke it up says.
+                    let maybe = self.prescattered.contains(&ff.a)
+                        && self
+                            .uninit_array_fields
+                            .contains(&format!("{}_offsetof_{}", ff.sn, ff.field))
+                        && self
+                            .scatter_target(&ff.a)
+                            .is_some_and(|t| !self.scattered_set(t).contains(&ff.field));
                     return Ok(ArrayPlace {
                         addr: ff.at,
                         pn,
@@ -20911,7 +20957,7 @@ impl<'a> Body<'a> {
                         base: 0,
                         close_read: ff.close_read,
                         close_write: ff.close_write,
-                        maybe: false,
+                        maybe,
                         walk: None,
                     });
                 }
@@ -34304,6 +34350,11 @@ fn emit_body(
         pieces: &pieces,
         piece_types: &sig.piece_types,
         ghost_piece_types: ghost_stmt_pieces(&defn.body),
+        uninit_array_fields: uninit_array_offsets(&format!(
+            "{}\n{}",
+            sig.decl,
+            ghost_stmt_text(&defn.body)
+        )),
         asserted_pieces: HashMap::new(),
         asserted_uninit: HashSet::new(),
         guarded: &sig.guarded,
