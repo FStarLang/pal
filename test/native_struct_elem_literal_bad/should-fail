@@ -1,2 +1,0 @@
-Cannot prove:
-      struct_slot_pts_to_uninit (var_b +! struct_bank_offsetof_slots +!

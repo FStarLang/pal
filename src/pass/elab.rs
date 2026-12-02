@@ -513,6 +513,28 @@ impl<'a> Elaborator<'a> {
                 // type; the operand is not evaluated, as in C. The type is
                 // taken before elaboration, which may decay an array operand.
                 let arg = Rc::make_mut(&mut args[0]);
+                // PAL's inference is not C's typing: it does not promote
+                // integers (`a + b` on `uint8_t`s is an `int`), types `==` and
+                // `!` as `bool` rather than `int`, and does not decay an array
+                // in arithmetic. Only an object designator -- a variable,
+                // a member, a subscript or a dereference -- has exactly the
+                // type it was declared with, so only those are accepted.
+                fn designator(e: &Expr) -> bool {
+                    match &e.val {
+                        ExprT::Var(_) | ExprT::Deref(_) | ExprT::Index(..) => true,
+                        ExprT::Member(b, _) => designator(b),
+                        _ => false,
+                    }
+                }
+                if !designator(arg) {
+                    self.report(
+                        "sizeof of an expression in an annotation needs a variable, member, \
+                         subscript or dereference operand"
+                            .to_string(),
+                        &rval.loc,
+                    );
+                    return;
+                }
                 // `*a` with `a` a fixed array is `a[0]` in C (the array
                 // decays), the second half of the `sizeof(a) / sizeof(*(a))`
                 // idiom; inference does not decay, so it is typed here.
@@ -965,9 +987,12 @@ impl<'a> Elaborator<'a> {
             ExprT::Live(val) => self.elab_rvalue(env, Rc::make_mut(val), None),
             ExprT::Unchanged(val) => self.elab_lvalue(env, Rc::make_mut(val)),
             ExprT::Old(val) => self.elab_rvalue(env, Rc::make_mut(val), None),
-            ExprT::Forall(var, ty, body) | ExprT::Exists(var, ty, body) => {
+            ExprT::Forall(var, ty, trigs, body) | ExprT::Exists(var, ty, trigs, body) => {
                 let mut env = env.clone();
                 env.push_var_decl(var, ty.clone(), LocalDeclKind::RValue);
+                for t in trigs.iter_mut().flatten() {
+                    self.elab_rvalue(&env, Rc::make_mut(t), None);
+                }
                 self.elab_rvalue(&env, Rc::make_mut(body), None);
             }
             ExprT::StructInit(name, fields) => {
