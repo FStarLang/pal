@@ -295,6 +295,12 @@ public:
       structNames; // map record decls to generated struct names
   Expr *forLoopIncrement = nullptr;
   std::unordered_map<const VarDecl *, std::string> blockObjects;
+  // Numbers for the names of generated locals, counted per function body so
+  // that a function's translation does not depend on what was translated
+  // before it.
+  int doCounter = 0;
+  int doContCounter = 0;
+  int switchCounter = 0;
 
   static bool shadowsBlockExtern(const FunctionDecl *fn, const VarDecl *vd) {
     for (auto *decl : fn->decls())
@@ -3374,7 +3380,6 @@ public:
       // invariant).
       bool firstIsAuto = flagName.empty();
       if (firstIsAuto) {
-        static int doCounter = 0;
         flagName = "__do_first_" + std::to_string(doCounter++);
       }
       auto firstId = ctx.mk_ident(toStr(flagName), loc.clone());
@@ -3385,7 +3390,6 @@ public:
       // `_live`) in the user's invariants.
       bool condIsAuto = condName.empty();
       if (condIsAuto) {
-        static int doContCounter = 0;
         condName = "__do_cont_" + std::to_string(doContCounter++);
       }
       auto contId = ctx.mk_ident(toStr(condName), loc.clone());
@@ -3538,7 +3542,6 @@ public:
           trQualType(sw->getCond()->getType(), sw->getCond()->getSourceRange());
 
       // Bind the scrutinee once as an immutable value.
-      static int switchCounter = 0;
       auto switchIndex = switchCounter++;
       auto scrutName = "__switch_scrut_" + std::to_string(switchIndex);
       auto scrutId = ctx.mk_ident(toStr(scrutName), loc.clone());
@@ -4580,6 +4583,7 @@ public:
         unsigned site = 0;
         if (!astCtx->getLangOpts().CPlusPlus && hasAnnotation(FD, "pal-block-storage"))
           indexBlockObjects(FD->getBody(), FD, site);
+        doCounter = doContCounter = switchCounter = 0;
         auto body = trStmts(FD->getBody());
         inSystemBody = outer;
         return ctx.add_fn_defn(std::move(builder), std::move(body));
