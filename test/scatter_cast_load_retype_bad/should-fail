@@ -1,0 +1,2 @@
+Cannot prove:
+int32_t_pts_to (mv.fld_ctx +! struct_other_offsetof_b)

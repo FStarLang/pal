@@ -8153,6 +8153,28 @@ Limitations:
     `$released` leaves in the context (`native_struct_elem_released_bad`).
     An element of an array the body itself owns keeps its focus as before
     (`arrayptr_ref`). `native_struct_elem_literal` covers both literal forms.
+
+112. **Reading in pieces through a cleared parameter or a cast load.** Two
+    pointers a `$scattered` hint names got no storage snapshot, so the hint
+    was dropped and every read focused the whole object, which an object
+    held in pieces with a field never written cannot give. A pointer
+    parameter the body assigns somewhere (`p = NULL;` once it is done with
+    it) is a local of its own; when exactly one `$scattered` hint at the top
+    level of the body names it, and nothing before the hint assigns it or
+    takes its address, the snapshot is of the value the caller passed. A
+    pointer local loaded once under a pointer cast from a pointer-typed field
+    or through a pointer (`p = (struct T *)m->ctx;`) is treated like the
+    load without a cast of item 106. As before, each use asserts that the
+    local still holds the snapshot, which F* checks, and nothing is assumed:
+    a read through the parameter after it is retargeted is rejected at that
+    assertion (`scatter_param_rebound_use_bad`). The snapshot is of the
+    pointer only. The hint's type picks the field offsets, so a cast to a
+    type the pieces were not laid out for fails in Pulse at the first field
+    the pieces do not hold (`scatter_cast_load_retype_bad`). A cast over a
+    load that is not of a pointer gets no snapshot. `scatter_param_rebound`
+    and `scatter_cast_load` read a field of a record whose other field was
+    never written, and both were refused at cfd54a4.
+
 113. **A ghost step between a call's arguments and the call.** A
     `_ghost_stmt` runs before its statement, so a ghost step that consumes
     what an argument reads -- a lend taking away the points-to `f(p, *p)`
