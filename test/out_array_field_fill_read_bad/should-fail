@@ -1,0 +1,2 @@
+Error 19 at out/Func_range_read_unwritten.fst
+Some? (FStar.Seq.Base.index (FStar.Seq.Base.upd _xs

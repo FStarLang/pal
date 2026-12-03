@@ -19351,27 +19351,8 @@ impl<'a> Body<'a> {
             self.lines
                 .push(format!("{}_scatter_uninit {};", ff.sn, ff.a));
         }
-        self.scattered_set_mut(target).insert(f.val.to_string());
         let mut close_write = Vec::new();
-        if names.iter().all(|n| self.scattered_set(target).contains(n)) {
-            close_write.push(format!("{}_gather {};", ff.sn, ff.a));
-            // An arm that is complete is a value of the arm's type, and what
-            // holds it is the union: putting it back is what turns the last
-            // field write into a whole-member write after the fact.
-            if let Scattering::Slot(i) = target
-                && let Some((un, arm)) = self.slots[i].union_arm.clone()
-            {
-                close_write.push(format!("{}_unfocus_{} {};", un, arm, ff.a));
-            }
-            self.scattered_set_mut(target).clear();
-            self.prescattered.remove(&ff.a);
-            self.listed.remove(&ff.a);
-            match target {
-                Scattering::Slot(i) => self.mark_slot_initialized(i),
-                Scattering::Block(i) => self.blocks[i].init = true,
-            }
-            self.gather_enclosing(&ff.a, &mut close_write);
-        }
+        self.field_written(target, &names, &ff.sn, &ff.a, &f.val, &mut close_write);
         // Whatever had to be opened to reach the storage is still open:
         // scattering happens *inside* that, not instead of it.
         close_write.extend(ff.close_write.iter().cloned());
@@ -19386,6 +19367,148 @@ impl<'a> Body<'a> {
             close_read: Vec::new(),
             close_write,
         })
+    }
+
+    /// Field `field` of the object at `a`, being filled one field at a time,
+    /// now holds a value. If it was the last one the object is gathered back
+    /// into a value, and the steps that do it go on `close`.
+    fn field_written(
+        &mut self,
+        target: Scattering,
+        names: &[String],
+        sn: &str,
+        a: &str,
+        field: &str,
+        close: &mut Vec<String>,
+    ) {
+        self.scattered_set_mut(target).insert(field.to_string());
+        if !names.iter().all(|n| self.scattered_set(target).contains(n)) {
+            return;
+        }
+        close.push(format!("{}_gather {};", sn, a));
+        // An arm that is complete is a value of the arm's type, and what
+        // holds it is the union: putting it back is what turns the last
+        // field write into a whole-member write after the fact.
+        if let Scattering::Slot(i) = target
+            && let Some((un, arm)) = self.slots[i].union_arm.clone()
+        {
+            close.push(format!("{}_unfocus_{} {};", un, arm, a));
+        }
+        self.scattered_set_mut(target).clear();
+        self.prescattered.remove(a);
+        self.listed.remove(a);
+        match target {
+            Scattering::Slot(i) => self.mark_slot_initialized(i),
+            Scattering::Block(i) => self.blocks[i].init = true,
+        }
+        self.gather_enclosing(a, close);
+    }
+
+    /// `o->f[i]` where `f` is an array field and `o` is storage being filled
+    /// one field at a time -- a local or `_out` object some field of which has
+    /// been written, an allocated block, or an object the author
+    /// `$scattered`. Focusing `f` would need `o` to be a value, which it is
+    /// not, so the field is reached at its own address, as a scalar field of
+    /// such storage is (`scattered_field`).
+    ///
+    /// Storage this body is filling holds the field as `array_pts_to_uninit`
+    /// once `o` is scattered. The first element write unfolds that to the
+    /// array's `maybe` view, which the record notes as `f[]`; each write at a
+    /// constant index is noted as `f[k]`, and the write that fills the last
+    /// index turns the field into values (`array_somes`), after which it counts
+    /// as written and may complete `o`. A write at a variable index leaves the
+    /// count where it was: the field then stays storage, as a field nobody
+    /// wrote does. A field of a `$scattered` object is the author's: at its
+    /// `maybe` view if the contract or a ghost step holds it as storage,
+    /// otherwise at values, and never counted. Every step emitted is a checked
+    /// ghost function, so a wrong count costs a failed proof, not a forged one.
+    ///
+    /// Returns the place and, when the body counts the field's element
+    /// writes, what it counts them against; `None` when `o` is not such
+    /// storage.
+    fn filling_array_place(
+        &mut self,
+        base: &Expr,
+        f: &Ident,
+        writing: bool,
+    ) -> Result<Option<(ArrayPlace, Option<ElemCount>)>, String> {
+        if self.in_pieces(base) {
+            return Ok(None);
+        }
+        let Ok(fty) = self.field_ty(base, f) else {
+            return Ok(None);
+        };
+        let Some(FieldShape::Array { pn, esize, len }) = field_shape(self.tds, &fty) else {
+            return Ok(None);
+        };
+        // Naming the object must cost nothing to find out whether it is
+        // storage being filled; everything is undone unless it is.
+        let mut probe = self.clone();
+        let Ok(ff) = probe.open_field(base, f, writing) else {
+            return Ok(None);
+        };
+        let Some(target) = probe.scatter_target(&ff.a) else {
+            return Ok(None);
+        };
+        let Some(names) = probe.scatter_fields(&ff.sn) else {
+            return Ok(None);
+        };
+        if !names.iter().any(|n| *n == ff.field) || probe.unaligned_field(&ff.sn, &ff.field) {
+            return Ok(None);
+        }
+        let author = probe.prescattered.contains(&ff.a);
+        if !author && !probe.scatter_started(target, &ff.a) && !writing {
+            return Ok(None);
+        }
+        let place = |maybe: bool, ff: &FieldFocus| ArrayPlace {
+            addr: ff.at.clone(),
+            pn: pn.clone(),
+            esize: format!("{}sz", esize),
+            base: 0,
+            close_read: ff.close_read.clone(),
+            close_write: ff.close_write.clone(),
+            maybe,
+            walk: None,
+        };
+        // Written whole already: the field holds values at its own address.
+        if probe.scattered_set(target).contains(&ff.field) {
+            *self = probe;
+            return Ok(Some((place(false, &ff), None)));
+        }
+        if author {
+            let maybe = probe
+                .uninit_array_fields
+                .contains(&format!("{}_offsetof_{}", ff.sn, ff.field));
+            *self = probe;
+            return Ok(Some((place(maybe, &ff), None)));
+        }
+        let open = format!("{}[]", ff.field);
+        if !probe.scattered_set(target).contains(&open) {
+            if !writing {
+                return Err(format!(
+                    "a read of an element of `{}`, which has not been written",
+                    f.val
+                ));
+            }
+            if !probe.scatter_started(target, &ff.a) {
+                probe
+                    .lines
+                    .push(format!("{}_scatter_uninit {};", ff.sn, ff.a));
+            }
+            probe.lines.push(format!(
+                "unfold (array_pts_to_uninit {}_repr {} (SizeT.v {}_alignof) {} {});",
+                pn, esize, pn, len, ff.at
+            ));
+            probe.scattered_set_mut(target).insert(open);
+        }
+        *self = probe;
+        let count = ElemCount {
+            a: ff.a.clone(),
+            sn: ff.sn.clone(),
+            field: ff.field.clone(),
+            len,
+        };
+        Ok(Some((place(true, &ff), Some(count))))
     }
 
     /// The storage at `a` that is waiting to be filled, if any: a local or
@@ -20903,6 +21026,14 @@ impl<'a> Body<'a> {
             }
             return self.focus_word(base, &owner, &wpn, w);
         }
+        let filling = match &strip_vattr(base).val {
+            ExprT::Member(b, f) => self.filling_array_place(b, f, writing)?,
+            _ => None,
+        };
+        let (place, fill) = match filling {
+            Some((p, count)) => (p, count),
+            None => (self.array_place(base)?, None),
+        };
         let ArrayPlace {
             addr: arr,
             pn,
@@ -20912,7 +21043,7 @@ impl<'a> Body<'a> {
             maybe,
             walk,
             base: elem_base,
-        } = self.array_place(base)?;
+        } = place;
         let i = match idx {
             Some(e) => self.index(e)?,
             None => "0sz".to_string(),
@@ -21042,6 +21173,30 @@ impl<'a> Body<'a> {
                 ));
                 close_write.push(format!("{}_unfocus_{} {};", un, arm, arr));
                 self.slots.remove(si);
+            }
+        }
+        // An array field of storage being filled: the write that fills its
+        // last element makes it values, and the field written.
+        if writing
+            && let Some(c) = fill
+            && let Some(k) = i.strip_suffix("sz").and_then(|d| d.parse::<u64>().ok())
+            && let Some(t) = self.scatter_target(&c.a)
+            && let Some(names) = self.scatter_fields(&c.sn)
+        {
+            self.scattered_set_mut(t)
+                .insert(format!("{}[{}]", c.field, k));
+            if (0..c.len).all(|j| {
+                self.scattered_set(t)
+                    .contains(&format!("{}[{}]", c.field, j))
+            }) {
+                let prefix = format!("{}[", c.field);
+                self.scattered_set_mut(t)
+                    .retain(|n| !n.starts_with(&prefix));
+                close_write.push(format!(
+                    "array_somes {}_repr {} {} {}_alignof;",
+                    pn, arr, esize, pn
+                ));
+                self.field_written(t, &names, &c.sn, &c.a, &c.field, &mut close_write);
             }
         }
         close_read.extend(cl_read);
@@ -31144,6 +31299,16 @@ fn binop(tds: &Typedefs, op: BinOp, ty: &Type, signed_ok: bool) -> Result<String
 /// that put it back after a read or after a write.
 /// Where an array subscript's storage lives, and what it takes to put it
 /// back. The two closes differ for an array *field*: see `array_place`.
+/// What the element writes of an array field of storage being filled are
+/// counted against (`filling_array_place`): the object at `a`, a `sn`, and
+/// its field `field` of `len` elements.
+struct ElemCount {
+    a: String,
+    sn: String,
+    field: String,
+    len: u64,
+}
+
 struct ArrayPlace {
     addr: String,
     pn: String,
