@@ -1,1 +1,3 @@
-x
+Error 228 at out/Func_use.fst(
+Cannot prove:
+uint32_t_pts_to loc_y
