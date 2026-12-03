@@ -30139,10 +30139,9 @@ impl<'a> Body<'a> {
     }
 
     /// The `drop_is_valid` for a validity seeded at `addr` with `pre`/`post`.
-    /// A laundered one is no longer stated at `addr`, so the address is left
-    /// to inference -- but only the address: with two validities in context,
-    /// `_ _ _` matches neither, while the pre and post it was seeded at are
-    /// still the target's own and pick it out.
+    /// A laundered one is no longer stated at `addr`, and a callee may have
+    /// restated it at its own parameter's spec rather than the target's
+    /// `pre_of`/`post_of`, so all three are left to inference.
     fn drop_line(
         laundered: &HashSet<String>,
         g: &str,
@@ -30151,7 +30150,7 @@ impl<'a> Body<'a> {
         post: &str,
     ) -> String {
         if laundered.contains(g) {
-            format!("drop_is_valid _ {} {};", pre, post)
+            "drop_is_valid _ _ _;".to_string()
         } else {
             format!("drop_is_valid {} {} {};", addr, pre, post)
         }
