@@ -5913,25 +5913,35 @@ fn is_pure_only_clause(tds: &Typedefs, e: &Rc<Expr>) -> bool {
         return false;
     };
     let mut first = true;
+    let mut after_star = false;
     for tok in &code.tokens {
         if let InlinePulseToken::Verbatim(ct) = tok {
             // `pure` itself, not a predicate whose name merely starts with
-            // it: `pure_cell p` may well own `p`.
+            // it: `pure_cell p` may well own `p`. The lexer gives `pure` a
+            // token of its own, so the rest is usually empty.
             if first
                 && !ct
                     .text
                     .val
                     .trim_start()
                     .strip_prefix("pure")
-                    .is_some_and(|r| r.starts_with(|c: char| c.is_whitespace() || c == '('))
+                    .is_some_and(|r| {
+                        r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c == '(')
+                    })
             {
                 return false;
             }
-            if ct.text.val.contains("**") {
+            // C has no `**` token: the separating conjunction arrives as
+            // two `*` tokens in a row.
+            let star = &*ct.text.val == "*";
+            if ct.text.val.contains("**") || (star && after_star) {
                 return false;
             }
+            after_star = star;
         } else if first {
             return false;
+        } else {
+            after_star = false;
         }
         first = false;
     }
