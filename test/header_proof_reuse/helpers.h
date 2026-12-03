@@ -30,6 +30,34 @@ static inline int32_t shared_ghost(_plain int32_t *p)
     return *p;
 }
 
+/* Statements that need generated locals: their names must not depend on
+   what was translated before, or the copies would differ between files. */
+static inline int32_t shared_switch(int32_t x)
+    _ensures(x == 0 ==> return == 10)
+    _ensures(x != 0 ==> return == 20)
+{
+    int32_t r = 0;
+    switch (x) {
+    case 0:
+        r = 10;
+        break;
+    default:
+        r = 20;
+        break;
+    }
+    return r;
+}
+
+static inline int32_t shared_do(int32_t x) {
+    int32_t r = 0;
+    do
+        _invariant(_live(r))
+    {
+        r = x;
+    } while (0);
+    return r;
+}
+
 static inline int32_t variant_body(void) _ensures(return == UNIT_VALUE) {
     return UNIT_VALUE;
 }
