@@ -49,12 +49,20 @@ def check_proof_reuse(out):
         if not config.exists():
             continue
         for name in config.read_text().split():
-            copies = sorted(out.glob(f"Func___pal_tu_*_{name}.fst"))
+            # A divergent function's body lives in `FuncImpl_f.fst`, behind
+            # the `Func_f.fsti` signature.
+            copies = sorted(out.glob(f"Func___pal_tu_*_{name}.fst")) or sorted(
+                out.glob(f"FuncImpl___pal_tu_*_{name}.fst"))
             assert len(copies) == 2, (name, copies)
+
+            def symbol(path):
+                stem = path.stem.removeprefix("FuncImpl_").removeprefix("Func_")
+                return f"Func_{stem}.func_{stem}"
+
             references = [
                 (source, target)
                 for source in copies for target in copies if source != target
-                if f"{target.stem}.func_{target.stem.removeprefix('Func_')}" in source.read_text()
+                if symbol(target) in source.read_text()
             ]
             assert len(references) == expected, (name, references)
 
