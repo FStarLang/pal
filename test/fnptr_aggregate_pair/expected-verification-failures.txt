@@ -1,0 +1,8 @@
+# Expected to fail on this pin. Upstream 2fd276be put a laundered code-pointer
+# validity down at the target's own pre_of/post_of, which tells two pointers in
+# one aggregate apart. The pin reverts it (SP-2): a callee may restate the
+# validity at its parameter's spec (Storage-BOSS Snap_RequestQueue_Initialize),
+# and then the named drop does not match. With `drop_is_valid _ _ _` this case
+# is ambiguous again. Drop this entry once the two are reconciled upstream; do
+# not re-apply 2fd276be as it stands.
+Func_build_and_take
