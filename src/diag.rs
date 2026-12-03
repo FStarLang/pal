@@ -94,12 +94,14 @@ impl Diagnostics {
 
     pub fn print_to_stderr<'a>(&'a self, vfs: &mut dyn VFS) {
         use codespan_reporting::diagnostic::*;
-        use codespan_reporting::term::termcolor::StandardStream;
+        use codespan_reporting::files::SimpleFiles;
         use codespan_reporting::{files::Files, term};
-        use codespan_reporting::{files::SimpleFiles, term::termcolor::ColorChoice};
+        use std::io::Write;
         let mut files = SimpleFiles::new();
         let mut file_ids: HashMap<&'a str, usize> = HashMap::new();
-        let writer = StandardStream::stderr(ColorChoice::Always);
+        // Buffered: unbuffered, rendering each of a few hundred thousand
+        // diagnostics took a write system call per piece of its snippet.
+        let mut writer = std::io::BufWriter::new(std::io::stderr().lock());
         let config = codespan_reporting::term::Config::default();
         for diag in &self.diags {
             let mut d = if diag.level == DiagnosticLevel::Error {
@@ -153,7 +155,8 @@ impl Diagnostics {
                     }
                 }
             }
-            term::emit_to_io_write(&mut writer.lock(), &config, &files, &d).expect("printing diag");
+            term::emit_to_io_write(&mut writer, &config, &files, &d).expect("printing diag");
         }
+        writer.flush().expect("printing diag");
     }
 }
