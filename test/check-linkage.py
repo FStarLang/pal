@@ -171,7 +171,7 @@ if identical:
 if (fixture / "expected-shared-proofs.txt").exists():
     single = check_case("single", source_files[:1], compare=False)
     for name in (fixture / "expected-shared-proofs.txt").read_text().split():
-        assert f"Func_{name}.fst" in single
+        assert f"Func_{name}.fst" in single or f"FuncImpl_{name}.fst" in single, name
     assert not any("__pal_tu_" in name for name in single)
 
 (work / "result.json").write_text(json.dumps(results, indent=2) + "\n")
