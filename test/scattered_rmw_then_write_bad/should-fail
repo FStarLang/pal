@@ -1,0 +1,2 @@
+Cannot prove:
+uint64_t_pts_to_uninit (var_c +! struct_counter_offsetof_total)
