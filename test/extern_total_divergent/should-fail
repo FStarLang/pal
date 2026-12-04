@@ -1,3 +1,4 @@
 Func_reject_divergent_model.fst
 Error 54
-is not a subtype of the expected type fn
+divergent fn
+is not a subtype of the expected type
