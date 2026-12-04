@@ -15360,9 +15360,12 @@ pub fn emit_palow(
             aliases: {
                 let mut e = base.clone();
                 e.push_fn_decl_args_for_body(&d.decl);
-                alias_map(&d.body, &|x| ptr_base(&tds, &e, x), &|x| {
-                    returned_place_k(&e, x)
-                })
+                alias_map(
+                    &d.body,
+                    &|x| ptr_base(&tds, &e, x),
+                    &|x| returned_place_k(&e, x),
+                    &|v| is_record_ptr_param(&tds, &e, v),
+                )
                 .0
             },
             ..Touched::default()
@@ -25075,6 +25078,15 @@ impl<'a> Body<'a> {
         if is_zero(strip_casts(a)) {
             return Ok("null".to_string());
         }
+        // An alias for what a pointer points at is that pointer under another
+        // name: it hands over the pointee, not a place inside one.
+        if let Some(v) = lvalue_name(strip_vattr(a))
+            && let Some(place) = self.aliases.get(&v)
+            && let ExprT::Deref(p) = &strip_vattr(place).val
+        {
+            let p = p.clone();
+            return self.out_arg(&p);
+        }
         // A cast on the address is looked through only when the storage it
         // claims is the slot's own: `(void const **)&typed_ptr` hands over a
         // pointer slot as a pointer slot, which under Palow is one type.
@@ -32919,10 +32931,29 @@ fn ptr_base(tds: &Typedefs, env: &Env, e: &Expr) -> bool {
     }
 }
 
+/// Whether `v` is one of the function's own parameters, a pointer to a single
+/// struct or union. `env` holds the parameters and none of the body's locals
+/// when an alias map is built.
+fn is_record_ptr_param(tds: &Typedefs, env: &Env, v: &str) -> bool {
+    env.local_type(v).is_some_and(|t| match &peel(tds, &t).val {
+        TypeT::Pointer(pt, kind) => {
+            !matches!(
+                kind,
+                PointerKind::Array | PointerKind::ArrayPtr | PointerKind::Core
+            ) && matches!(
+                &peel(tds, pt).val,
+                TypeT::TypeRef(TypeRefKind::Struct(_) | TypeRefKind::Union(_))
+            )
+        }
+        _ => false,
+    })
+}
+
 fn alias_map(
     body: &Stmts,
     ptr_base: &dyn Fn(&Expr) -> bool,
     call_place: &dyn Fn(&Expr) -> Option<(Rc<Expr>, bool)>,
+    is_param: &dyn Fn(&str) -> bool,
 ) -> (HashMap<String, Rc<Expr>>, HashSet<String>) {
     let mut t = Touched::default();
     touch_stmts(body, &mut t);
@@ -33109,7 +33140,15 @@ fn alias_map(
             out.insert(q, place);
             continue;
         }
-        if !derived_ptr(rhs) {
+        // `q = p` for a parameter `p` the body never rebinds is a second name
+        // for `*p`, exactly as `q = _container_of(p, ...)` is one for the
+        // enclosing object: the copy is an address, not ownership, and every
+        // access through `q` still asks for whatever `*p`'s contract grants --
+        // whole, or field by field. A global is not a parameter: a callee may
+        // rebind it.
+        let copied_param = matches!(&strip_vattr(rhs).val,
+            ExprT::Var(v) if is_param(&v.val) && !t.declared.contains(&*v.val));
+        if !derived_ptr(rhs) && !copied_param {
             continue;
         }
         if !stable_names(rhs, &out, &locals, &t) {
@@ -34566,9 +34605,12 @@ fn emit_body(
         }
         None => defn,
     };
-    let (aliases, nullable_aliases) = alias_map(&defn.body, &|x| ptr_base(tds, &env, x), &|x| {
-        returned_place_k(&env, x)
-    });
+    let (aliases, nullable_aliases) = alias_map(
+        &defn.body,
+        &|x| ptr_base(tds, &env, x),
+        &|x| returned_place_k(&env, x),
+        &|v| is_record_ptr_param(tds, &env, v),
+    );
     let (snapped, alias_snaps) = snapshot_alias_loads(&env, &defn.body, &aliases);
     let snapshotted;
     let defn = match snapped {
