@@ -865,7 +865,37 @@ fn mk_type_overread(loc: Rc<SourceInfo>, ty: Rc<Type>) -> Rc<Type> {
     }
     TypeT::Overread(ty).with_loc(loc)
 }
+/// `_array`, `_arrayptr` and `_core_ref` classify the pointer itself, and the
+/// order in which the annotations are written must not matter: `_arrayptr
+/// _plain T *p` reaches the pointer under the `_plain` (or `_nullable`, or a
+/// refinement) that the other order would have put outside it.
+fn under_wrappers(ty: &Rc<Type>, f: &dyn Fn(&Rc<Type>) -> Option<Rc<Type>>) -> Option<Rc<Type>> {
+    let rewrap = |t: TypeT| Some(t.with_loc(ty.loc.clone()));
+    match &ty.val {
+        TypeT::Plain(t) => rewrap(TypeT::Plain(under_wrappers(t, f)?)),
+        TypeT::Nullable(t) => rewrap(TypeT::Nullable(under_wrappers(t, f)?)),
+        TypeT::Overread(t) => rewrap(TypeT::Overread(under_wrappers(t, f)?)),
+        TypeT::Refine(t, e) => rewrap(TypeT::Refine(under_wrappers(t, f)?, e.clone())),
+        TypeT::RefineAlways(t, e) => rewrap(TypeT::RefineAlways(under_wrappers(t, f)?, e.clone())),
+        TypeT::RefineUninit(t, e) => rewrap(TypeT::RefineUninit(under_wrappers(t, f)?, e.clone())),
+        TypeT::RefineValue(t, n, bt, e) => rewrap(TypeT::RefineValue(
+            under_wrappers(t, f)?,
+            n.clone(),
+            bt.clone(),
+            e.clone(),
+        )),
+        _ => f(ty),
+    }
+}
 fn mk_type_array(loc: Rc<SourceInfo>, ty: Rc<Type>) -> Rc<Type> {
+    if !matches!(ty.val, TypeT::Pointer(..))
+        && let Some(t) = under_wrappers(&ty, &|t| match &t.val {
+            TypeT::Pointer(_, PointerKind::Unknown) => Some(mk_type_array(loc.clone(), t.clone())),
+            _ => None,
+        })
+    {
+        return t;
+    }
     match &ty.val {
         TypeT::Pointer(elem, PointerKind::Unknown) => {
             TypeT::Pointer(array_elem(elem), PointerKind::Array).with_loc(loc)
@@ -877,6 +907,16 @@ fn mk_type_array(loc: Rc<SourceInfo>, ty: Rc<Type>) -> Rc<Type> {
     }
 }
 fn mk_type_arrayptr(loc: Rc<SourceInfo>, ty: Rc<Type>) -> Rc<Type> {
+    if !matches!(ty.val, TypeT::Pointer(..))
+        && let Some(t) = under_wrappers(&ty, &|t| match &t.val {
+            TypeT::Pointer(_, PointerKind::Unknown) => {
+                Some(mk_type_arrayptr(loc.clone(), t.clone()))
+            }
+            _ => None,
+        })
+    {
+        return t;
+    }
     match &ty.val {
         TypeT::Pointer(elem, PointerKind::Unknown) => {
             TypeT::Pointer(array_elem(elem), PointerKind::ArrayPtr).with_loc(loc)
@@ -888,6 +928,16 @@ fn mk_type_arrayptr(loc: Rc<SourceInfo>, ty: Rc<Type>) -> Rc<Type> {
     }
 }
 fn mk_type_core_ref(loc: Rc<SourceInfo>, ty: Rc<Type>) -> Rc<Type> {
+    if !matches!(ty.val, TypeT::Pointer(..))
+        && let Some(t) = under_wrappers(&ty, &|t| match &t.val {
+            TypeT::Pointer(_, PointerKind::Unknown) => {
+                Some(mk_type_core_ref(loc.clone(), t.clone()))
+            }
+            _ => None,
+        })
+    {
+        return t;
+    }
     match &ty.val {
         TypeT::Pointer(elem, PointerKind::Unknown) => {
             TypeT::Pointer(elem.clone(), PointerKind::Core).with_loc(loc)

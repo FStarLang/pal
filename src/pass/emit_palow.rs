@@ -3091,6 +3091,11 @@ struct FnSurface {
     pieces: HashSet<String>,
     /// The structs themselves, by Palow name.
     piece_types: HashSet<String>,
+    /// For a parameter whose pieces the contract spells as raw byte offsets
+    /// from it (`uint16_t_pts_to ($(q) +! 2sz)`), the address each piece is
+    /// held at, by byte offset and as the contract wrote it. See
+    /// `raw_pieces_named`.
+    raw_pieces: HashMap<String, HashMap<u64, String>>,
     /// The ownership the contract grants over what the parameters point to.
     /// A function body never has to restate this -- Pulse carries it -- except
     /// at a loop, whose invariant Pulse cannot invent.
@@ -8491,6 +8496,22 @@ fn emit_fn(
             .filter(|sn| !out.contains(&format!("{}_pts_to", sn)))
             .cloned(),
     );
+    let mut raw_pieces: HashMap<String, HashMap<u64, String>> = HashMap::new();
+    if contract_ok {
+        for a in decl.args.iter() {
+            let (Some(name), Some(sn)) = (
+                a.name.as_ref(),
+                pointee(tds, &peel(tds, &a.ty)).and_then(|t| palow_name(tds, t.as_ref())),
+            ) else {
+                continue;
+            };
+            let at = raw_pieces_named(tds, &out, &format!("var_{}", name.val), &sn);
+            if !at.is_empty() {
+                piece_types.insert(sn);
+                raw_pieces.insert(name.val.to_string(), at);
+            }
+        }
+    }
     let pieces: HashSet<String> = decl
         .args
         .iter()
@@ -8741,6 +8762,7 @@ fn emit_fn(
         noreturn,
         pieces,
         piece_types,
+        raw_pieces,
         owned,
         outs,
         guarded,
@@ -14530,6 +14552,172 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
 /// speaks *about* C objects through its antiquotations, and which ones it
 /// speaks about is exactly what decides whether the author or the generated
 /// frame states them.
+/// The globals a contract's hand-written Pulse owns by name: a points-to whose
+/// address is `addr_var_g` (or `Global_g.addr_var_g`, or `$(&g)`).
+fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
+    fn go(e: &Expr, out: &mut HashSet<String>) {
+        match &e.val {
+            ExprT::InlinePulse(code, _) => {
+                let mut text = String::new();
+                for tok in &code.tokens {
+                    match tok {
+                        InlinePulseToken::Verbatim(ct) => {
+                            text.push_str(ct.before);
+                            text.push_str(&ct.text.val);
+                        }
+                        InlinePulseToken::RValueAntiquot { before, expr }
+                        | InlinePulseToken::LValueAntiquot { before, expr } => {
+                            text.push_str(before);
+                            match &strip_vattr(expr).val {
+                                ExprT::Ref(x) if let ExprT::Var(v) = &strip_vattr(x).val => {
+                                    text.push_str(&format!("addr_var_{}", v.val))
+                                }
+                                _ => text.push_str("_"),
+                            }
+                        }
+                        _ => text.push_str(" _ "),
+                    }
+                }
+                let b = text.as_bytes();
+                for (i, m) in text.match_indices("_pts_to") {
+                    let mut rest = text[i + m.len()..].trim_start();
+                    if b.get(i + m.len())
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    {
+                        continue;
+                    }
+                    rest = rest.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+                    if let Some(r) = rest.strip_prefix("Global_")
+                        && let Some(dot) = r.find('.')
+                    {
+                        rest = &r[dot + 1..];
+                    }
+                    if let Some(r) = rest.strip_prefix("addr_var_") {
+                        let n: String = r
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !n.is_empty() {
+                            out.insert(n);
+                        }
+                    }
+                }
+            }
+            ExprT::BinOp(_, l, r) => {
+                go(l, out);
+                go(r, out);
+            }
+            ExprT::UnOp(_, x) | ExprT::VAttr(_, x) => go(x, out),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for e in contract {
+        go(e, &mut out);
+    }
+    out
+}
+
+/// The parameters at which an inline-Pulse contract states an `array_pts_to`
+/// itself: `array_pts_to repr esize ealign $(p) ...`, whose fourth argument is
+/// the address.
+fn arrays_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
+    // The next argument of an application: a parenthesised group or a word.
+    fn atom(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        if s.starts_with('(') {
+            let mut depth = 0;
+            for (i, c) in s.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((&s[..=i], &s[i + 1..]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        } else {
+            let end = s
+                .find(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                .unwrap_or(s.len());
+            (end > 0).then(|| (&s[..end], &s[end..]))
+        }
+    }
+    fn go(e: &Expr, out: &mut HashSet<String>) {
+        match &e.val {
+            ExprT::InlinePulse(code, _) => {
+                let mut text = String::new();
+                for tok in &code.tokens {
+                    match tok {
+                        InlinePulseToken::Verbatim(ct) => {
+                            text.push_str(ct.before);
+                            text.push_str(&ct.text.val);
+                        }
+                        InlinePulseToken::RValueAntiquot { before, expr }
+                        | InlinePulseToken::LValueAntiquot { before, expr } => {
+                            text.push_str(before);
+                            match &strip_vattr(expr).val {
+                                ExprT::Var(v) => text.push_str(&format!(" var_{} ", v.val)),
+                                _ => text.push_str(" _ "),
+                            }
+                        }
+                        _ => text.push_str(" _ "),
+                    }
+                }
+                let b = text.as_bytes();
+                for (i, m) in text.match_indices("array_pts_to") {
+                    if i > 0
+                        && (b[i - 1].is_ascii_alphanumeric()
+                            || b[i - 1] == b'_'
+                            || b[i - 1] == b'.')
+                        || b.get(i + m.len())
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    {
+                        continue;
+                    }
+                    let mut rest = &text[i + m.len()..];
+                    let mut arg = None;
+                    for _ in 0..4 {
+                        match atom(rest) {
+                            Some((a, r)) => {
+                                arg = Some(a);
+                                rest = r;
+                            }
+                            None => {
+                                arg = None;
+                                break;
+                            }
+                        }
+                    }
+                    let Some(a) = arg else { continue };
+                    let a = a.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace());
+                    if let Some(n) = a.strip_prefix("var_")
+                        && !n.is_empty()
+                        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        out.insert(n.to_string());
+                    }
+                }
+            }
+            ExprT::BinOp(_, l, r) => {
+                go(l, out);
+                go(r, out);
+            }
+            ExprT::UnOp(_, x) | ExprT::VAttr(_, x) => go(x, out),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for e in contract {
+        go(e, &mut out);
+    }
+    out
+}
+
 /// The structs a function's own ghost statements handle in pieces: those whose
 /// field offsets or holes they name, and whose points-to they do not (the
 /// test `pieces_named` applies to a contract).
@@ -15360,9 +15548,12 @@ pub fn emit_palow(
             aliases: {
                 let mut e = base.clone();
                 e.push_fn_decl_args_for_body(&d.decl);
-                alias_map(&d.body, &|x| ptr_base(&tds, &e, x), &|x| {
-                    returned_place_k(&e, x)
-                })
+                alias_map(
+                    &d.body,
+                    &|x| ptr_base(&tds, &e, x),
+                    &|x| returned_place_k(&e, x),
+                    &|v| is_record_ptr_param(&tds, &e, v),
+                )
                 .0
             },
             ..Touched::default()
@@ -15446,12 +15637,34 @@ pub fn emit_palow(
         })
         .collect();
     globals.retain(|n, _| (written.contains(n) && !immutable.contains(n)) || lived.contains(n));
+    // A contract that hands a global in itself -- a points-to at its address,
+    // at whatever fraction it chose -- has said how much of it the function
+    // holds. Granting the whole of it on top would ask for more than exists,
+    // so such a global is not one the function is implicitly granted; its
+    // accesses go through its fixed address and the ownership the contract
+    // states, which Pulse checks like any other.
+    let mut explicit: HashMap<String, HashSet<String>> = HashMap::new();
+    for decl in &tu.decls {
+        let d = match &decl.val {
+            DeclT::FnDefn(d) => &d.decl,
+            DeclT::FnDecl(d) => d,
+            _ => continue,
+        };
+        let named = globals_owned_explicitly(&d.requires);
+        if !named.is_empty() {
+            explicit
+                .entry(d.name.val.to_string())
+                .or_default()
+                .extend(named);
+        }
+    }
     for (name, t) in touched {
+        let own = explicit.get(&name);
         grants.insert(
             name.clone(),
             t.vars
                 .iter()
-                .filter(|v| globals.contains_key(*v))
+                .filter(|v| globals.contains_key(*v) && !own.is_some_and(|o| o.contains(*v)))
                 .cloned()
                 .collect(),
         );
@@ -16828,6 +17041,8 @@ struct Body<'a> {
     pieces: &'a HashSet<String>,
     /// See `FnSurface::piece_types`.
     piece_types: &'a HashSet<String>,
+    /// See `FnSurface::raw_pieces`.
+    raw_pieces: &'a HashMap<String, HashMap<u64, String>>,
     /// Structs this function's ghost statements handle in pieces
     /// (`ghost_stmt_pieces`): a local pointer to one that a ghost statement
     /// names is accessed field by field.
@@ -18605,6 +18820,33 @@ impl<'a> Body<'a> {
         })
     }
 
+    /// The address a field of a parameter's pointee is held at when the
+    /// contract spelled it as a raw byte offset from the parameter. The access
+    /// has to name it the same way: the frame matcher compares addresses as
+    /// terms, and `p +! 0sz` is not syntactically `p`.
+    fn raw_piece_at(&self, base: &Expr, ff: &FieldFocus) -> Option<String> {
+        if let Some(place) = self.unalias(base) {
+            return self.raw_piece_at(&place, ff);
+        }
+        let ExprT::Deref(p) = &strip_vattr(base).val else {
+            return None;
+        };
+        let v = lvalue_name(strip_casts(p))?;
+        if !self.params.contains(&v) {
+            return None;
+        }
+        let at = self.raw_pieces.get(&v)?;
+        let off = self
+            .tds
+            .structs
+            .get(ff.sn.strip_prefix("struct_")?)?
+            .fields
+            .iter()
+            .find(|f| f.name == ff.field)?
+            .offset;
+        at.get(&off).cloned()
+    }
+
     /// A struct the contract, the file's helpers or this function's ghost
     /// statements own in pieces.
     fn is_piece_type(&self, sn: &str) -> bool {
@@ -18871,12 +19113,13 @@ impl<'a> Body<'a> {
                             f.val
                         ));
                     }
+                    let at = self.raw_piece_at(base, &ff).unwrap_or(ff.at);
                     return Ok(Focus {
                         write_fn: format!("{}_write", pn),
                         unaligned: false,
                         pn,
                         bits: ff.bits,
-                        at: ff.at,
+                        at,
                         open_read: Vec::new(),
                         open_write: Vec::new(),
                         close_read: ff.close_read,
@@ -21608,7 +21851,14 @@ impl<'a> Body<'a> {
                     .strip_prefix("func_")
                     .and_then(|f| self.callees.get(f))
                     .is_some_and(|c| c.spec_call);
-            bound.push((n.to_string(), format!("({})", d), inlinable));
+            // Pulse lifts a read out of an argument position, not out of the
+            // head of an `if` -- which is what a `_Bool` widened to an
+            // integer becomes. A guard keeps such a read a statement and
+            // takes the block form.
+            let scrutinee = format!("(if {} then", n);
+            let in_if = self.in_guard
+                && (v0.contains(&scrutinee) || added.iter().any(|l| l.contains(&scrutinee)));
+            bound.push((n.to_string(), format!("({})", d), inlinable && !in_if));
         }
         for i in (0..bound.len()).rev() {
             if !bound[i].2 {
@@ -25074,6 +25324,15 @@ impl<'a> Body<'a> {
         // A nullable output owns only an empty guard at this address.
         if is_zero(strip_casts(a)) {
             return Ok("null".to_string());
+        }
+        // An alias for what a pointer points at is that pointer under another
+        // name: it hands over the pointee, not a place inside one.
+        if let Some(v) = lvalue_name(strip_vattr(a))
+            && let Some(place) = self.aliases.get(&v)
+            && let ExprT::Deref(p) = &strip_vattr(place).val
+        {
+            let p = p.clone();
+            return self.out_arg(&p);
         }
         // A cast on the address is looked through only when the storage it
         // claims is the slot's own: `(void const **)&typed_ptr` hands over a
@@ -31781,6 +32040,86 @@ fn pieces_named(contract: &str) -> HashSet<String> {
     out
 }
 
+/// The fields of a struct parameter's pointee a contract owns at raw byte
+/// offsets from the parameter, as the address it wrote for each.
+///
+/// `uint16_t_pts_to $(q) ** uint8_t_pts_to ($(q) +! 5sz)` owns the struct
+/// at `q` in pieces just as much as a contract that names the field offsets
+/// does -- it is how a contract has to name the storage unit of a bit-field,
+/// which has no address in C -- so it is recognised the same way: a scalar
+/// points-to, at a byte offset that is a field's, of exactly that field's
+/// Palow type, in a contract that never names the struct's own points-to.
+/// Anything else, including a run of bytes that straddles fields, is not a
+/// piece and is left alone.
+fn raw_pieces_named(tds: &Typedefs, contract: &str, var: &str, sn: &str) -> HashMap<u64, String> {
+    let mut out = HashMap::new();
+    let Some(si) = sn.strip_prefix("struct_").and_then(|n| tds.structs.get(n)) else {
+        return out;
+    };
+    if contract.contains(&format!("{}_pts_to", sn)) {
+        return out;
+    }
+    let b = contract.as_bytes();
+    for (i, m) in contract.match_indices("_pts_to ") {
+        let mut j = i;
+        while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') {
+            j -= 1;
+        }
+        let pred = &contract[j..i];
+        let rest = &contract[i + m.len()..];
+        // The address: one parenthesised term, or a bare name.
+        let term = if rest.starts_with('(') {
+            let mut d = 0i32;
+            let mut end = None;
+            for (k, c) in rest.char_indices() {
+                match c {
+                    '(' => d += 1,
+                    ')' => {
+                        d -= 1;
+                        if d == 0 {
+                            end = Some(k + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match end {
+                Some(e) => &rest[..e],
+                None => continue,
+            }
+        } else {
+            let e = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            &rest[..e]
+        };
+        let flat: String = term
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+            .collect();
+        let off = match flat.strip_prefix(var) {
+            Some("") => 0,
+            Some(r) => match r.strip_prefix("+!").and_then(|n| n.strip_suffix("sz")) {
+                Some(n) => match n.parse::<u64>() {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                },
+                None => continue,
+            },
+            None => continue,
+        };
+        if si
+            .fields
+            .iter()
+            .any(|f| f.offset == off && palow_name(tds, &f.ty).as_deref() == Some(pred))
+        {
+            out.insert(off, term.to_string());
+        }
+    }
+    out
+}
+
 /// Whether a parameter is `_plain`: a pointer the callee may dereference but
 /// holds nothing through. That is the one argument position a literal's
 /// address can be passed in, since a literal comes with no ownership at all.
@@ -32919,10 +33258,29 @@ fn ptr_base(tds: &Typedefs, env: &Env, e: &Expr) -> bool {
     }
 }
 
+/// Whether `v` is one of the function's own parameters, a pointer to a single
+/// struct or union. `env` holds the parameters and none of the body's locals
+/// when an alias map is built.
+fn is_record_ptr_param(tds: &Typedefs, env: &Env, v: &str) -> bool {
+    env.local_type(v).is_some_and(|t| match &peel(tds, &t).val {
+        TypeT::Pointer(pt, kind) => {
+            !matches!(
+                kind,
+                PointerKind::Array | PointerKind::ArrayPtr | PointerKind::Core
+            ) && matches!(
+                &peel(tds, pt).val,
+                TypeT::TypeRef(TypeRefKind::Struct(_) | TypeRefKind::Union(_))
+            )
+        }
+        _ => false,
+    })
+}
+
 fn alias_map(
     body: &Stmts,
     ptr_base: &dyn Fn(&Expr) -> bool,
     call_place: &dyn Fn(&Expr) -> Option<(Rc<Expr>, bool)>,
+    is_param: &dyn Fn(&str) -> bool,
 ) -> (HashMap<String, Rc<Expr>>, HashSet<String>) {
     let mut t = Touched::default();
     touch_stmts(body, &mut t);
@@ -33109,7 +33467,15 @@ fn alias_map(
             out.insert(q, place);
             continue;
         }
-        if !derived_ptr(rhs) {
+        // `q = p` for a parameter `p` the body never rebinds is a second name
+        // for `*p`, exactly as `q = _container_of(p, ...)` is one for the
+        // enclosing object: the copy is an address, not ownership, and every
+        // access through `q` still asks for whatever `*p`'s contract grants --
+        // whole, or field by field. A global is not a parameter: a callee may
+        // rebind it.
+        let copied_param = matches!(&strip_vattr(rhs).val,
+            ExprT::Var(v) if is_param(&v.val) && !t.declared.contains(&*v.val));
+        if !derived_ptr(rhs) && !copied_param {
             continue;
         }
         if !stable_names(rhs, &out, &locals, &t) {
@@ -34566,9 +34932,12 @@ fn emit_body(
         }
         None => defn,
     };
-    let (aliases, nullable_aliases) = alias_map(&defn.body, &|x| ptr_base(tds, &env, x), &|x| {
-        returned_place_k(&env, x)
-    });
+    let (aliases, nullable_aliases) = alias_map(
+        &defn.body,
+        &|x| ptr_base(tds, &env, x),
+        &|x| returned_place_k(&env, x),
+        &|v| is_record_ptr_param(tds, &env, v),
+    );
     let (snapped, alias_snaps) = snapshot_alias_loads(&env, &defn.body, &aliases);
     let snapshotted;
     let defn = match snapped {
@@ -34607,11 +34976,24 @@ fn emit_body(
             .filter_map(|o| o.ok())
             .collect()
     };
+    let mut touched = Touched::default();
+    touch_stmts(&defn.body, &mut touched);
+    let contract_arrays = arrays_owned_explicitly(&defn.decl.requires);
     for a in &defn.decl.args {
         // An `_arrayptr` is not an array here: Palow grants it nothing, so
         // there is no sequence to focus an element out of, and the parameter
-        // is an ordinary pointer-valued object like any other.
-        if extent(tds, &a.ty) != Some(Extent::Array) || is_arrayptr(tds, &a.ty) {
+        // is an ordinary pointer-valued object like any other. A `_plain` one
+        // the body never moves, at which the contract itself hands in an
+        // array, is the exception: like a `_plain _array`, its elements are
+        // that array's.
+        if extent(tds, &a.ty) != Some(Extent::Array)
+            || is_arrayptr(tds, &a.ty)
+                && !(is_plain(tds, &a.ty)
+                    && a.name.as_ref().is_some_and(|n| {
+                        let n = n.val.to_string();
+                        !touched.rebound.contains_key(&n) && contract_arrays.contains(&n)
+                    }))
+        {
             continue;
         }
         // Layout is needed even for `_plain` arrays. It grants no ownership:
@@ -34798,6 +35180,7 @@ fn emit_body(
         spliced_own: sig.spliced_own,
         pieces: &pieces,
         piece_types: &sig.piece_types,
+        raw_pieces: &sig.raw_pieces,
         ghost_piece_types: ghost_stmt_pieces(&defn.body),
         uninit_array_fields: uninit_array_offsets(&format!(
             "{}\n{}",
