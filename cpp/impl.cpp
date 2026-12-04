@@ -729,6 +729,37 @@ public:
     }
   }
 
+  // The file-scope names given to block-scope records, so that two functions
+  // may each declare their own `struct item`, or their own anonymous one.
+  std::set<std::string> localRecordNames;
+
+  // A block-scope struct or union declares a type, and nothing in a C record
+  // type can depend on the block it is declared in: a member cannot have a
+  // variably modified type. So the record is the same type at file scope,
+  // under a name of its own -- the function's name, then its tag, or `anon`
+  // -- and every use of it, which finds the record by declaration rather than
+  // by tag, is translated with that name.
+  void hoistLocalRecord(RecordDecl *rd) {
+    auto loc = getRange(rd->getSourceRange());
+    if (auto it = structNames.find(recordKey(rd)); it != structNames.end()) {
+      // `struct s;` and then `struct s { ... };` in the same block.
+      auto anon = AnonNameGen(it->second);
+      trRecordDecl(ctx.mk_ident(toStr(it->second), loc.clone()), rd, &anon);
+      return;
+    }
+    std::string fn = "local";
+    if (auto *f =
+            dyn_cast_or_null<FunctionDecl>(rd->getParentFunctionOrMethod()))
+      fn = f->getName().str();
+    std::string tag = rd->getIdentifier() ? rd->getName().str() : "anon";
+    std::string name = fn + "__" + tag;
+    for (unsigned k = 2; !localRecordNames.insert(name).second; ++k)
+      name = fn + "__" + tag + "_" + std::to_string(k);
+    structNames.emplace(recordKey(rd), name);
+    auto anon = AnonNameGen(*localRecordNames.find(name));
+    trRecordDecl(ctx.mk_ident(toStr(name), loc.clone()), rd, &anon);
+  }
+
   void trRecordDecl(Rc<ir::Ident> ident, RecordDecl *decl,
                     AnonNameGen *liftStructs) {
     if (hasAnnotation(decl, "pal-ignore"))
@@ -4037,6 +4068,8 @@ public:
           // nested function, which can capture enclosing locals and hence
           // cannot be hoisted; that falls through to the error below.
           HandleDecl(fd);
+        } else if (auto rd = dyn_cast<RecordDecl>(d)) {
+          hoistLocalRecord(rd);
         } else if (auto td = dyn_cast<TypedefNameDecl>(d)) {
           // A block-scope typedef has no runtime effect; uses of it are
           // translated as its underlying type. Only one that is exactly a
