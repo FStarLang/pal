@@ -14618,6 +14618,106 @@ fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
     out
 }
 
+/// The parameters at which an inline-Pulse contract states an `array_pts_to`
+/// itself: `array_pts_to repr esize ealign $(p) ...`, whose fourth argument is
+/// the address.
+fn arrays_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
+    // The next argument of an application: a parenthesised group or a word.
+    fn atom(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        if s.starts_with('(') {
+            let mut depth = 0;
+            for (i, c) in s.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((&s[..=i], &s[i + 1..]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        } else {
+            let end = s
+                .find(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                .unwrap_or(s.len());
+            (end > 0).then(|| (&s[..end], &s[end..]))
+        }
+    }
+    fn go(e: &Expr, out: &mut HashSet<String>) {
+        match &e.val {
+            ExprT::InlinePulse(code, _) => {
+                let mut text = String::new();
+                for tok in &code.tokens {
+                    match tok {
+                        InlinePulseToken::Verbatim(ct) => {
+                            text.push_str(ct.before);
+                            text.push_str(&ct.text.val);
+                        }
+                        InlinePulseToken::RValueAntiquot { before, expr }
+                        | InlinePulseToken::LValueAntiquot { before, expr } => {
+                            text.push_str(before);
+                            match &strip_vattr(expr).val {
+                                ExprT::Var(v) => text.push_str(&format!(" var_{} ", v.val)),
+                                _ => text.push_str(" _ "),
+                            }
+                        }
+                        _ => text.push_str(" _ "),
+                    }
+                }
+                let b = text.as_bytes();
+                for (i, m) in text.match_indices("array_pts_to") {
+                    if i > 0
+                        && (b[i - 1].is_ascii_alphanumeric()
+                            || b[i - 1] == b'_'
+                            || b[i - 1] == b'.')
+                        || b.get(i + m.len())
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    {
+                        continue;
+                    }
+                    let mut rest = &text[i + m.len()..];
+                    let mut arg = None;
+                    for _ in 0..4 {
+                        match atom(rest) {
+                            Some((a, r)) => {
+                                arg = Some(a);
+                                rest = r;
+                            }
+                            None => {
+                                arg = None;
+                                break;
+                            }
+                        }
+                    }
+                    let Some(a) = arg else { continue };
+                    let a = a.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace());
+                    if let Some(n) = a.strip_prefix("var_")
+                        && !n.is_empty()
+                        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        out.insert(n.to_string());
+                    }
+                }
+            }
+            ExprT::BinOp(_, l, r) => {
+                go(l, out);
+                go(r, out);
+            }
+            ExprT::UnOp(_, x) | ExprT::VAttr(_, x) => go(x, out),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for e in contract {
+        go(e, &mut out);
+    }
+    out
+}
+
 /// The structs a function's own ghost statements handle in pieces: those whose
 /// field offsets or holes they name, and whose points-to they do not (the
 /// test `pieces_named` applies to a contract).
@@ -34876,11 +34976,24 @@ fn emit_body(
             .filter_map(|o| o.ok())
             .collect()
     };
+    let mut touched = Touched::default();
+    touch_stmts(&defn.body, &mut touched);
+    let contract_arrays = arrays_owned_explicitly(&defn.decl.requires);
     for a in &defn.decl.args {
         // An `_arrayptr` is not an array here: Palow grants it nothing, so
         // there is no sequence to focus an element out of, and the parameter
-        // is an ordinary pointer-valued object like any other.
-        if extent(tds, &a.ty) != Some(Extent::Array) || is_arrayptr(tds, &a.ty) {
+        // is an ordinary pointer-valued object like any other. A `_plain` one
+        // the body never moves, at which the contract itself hands in an
+        // array, is the exception: like a `_plain _array`, its elements are
+        // that array's.
+        if extent(tds, &a.ty) != Some(Extent::Array)
+            || is_arrayptr(tds, &a.ty)
+                && !(is_plain(tds, &a.ty)
+                    && a.name.as_ref().is_some_and(|n| {
+                        let n = n.val.to_string();
+                        !touched.rebound.contains_key(&n) && contract_arrays.contains(&n)
+                    }))
+        {
             continue;
         }
         // Layout is needed even for `_plain` arrays. It grants no ownership:
