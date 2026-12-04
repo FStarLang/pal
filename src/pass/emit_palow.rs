@@ -3091,6 +3091,11 @@ struct FnSurface {
     pieces: HashSet<String>,
     /// The structs themselves, by Palow name.
     piece_types: HashSet<String>,
+    /// For a parameter whose pieces the contract spells as raw byte offsets
+    /// from it (`uint16_t_pts_to ($(q) +! 2sz)`), the address each piece is
+    /// held at, by byte offset and as the contract wrote it. See
+    /// `raw_pieces_named`.
+    raw_pieces: HashMap<String, HashMap<u64, String>>,
     /// The ownership the contract grants over what the parameters point to.
     /// A function body never has to restate this -- Pulse carries it -- except
     /// at a loop, whose invariant Pulse cannot invent.
@@ -8491,6 +8496,22 @@ fn emit_fn(
             .filter(|sn| !out.contains(&format!("{}_pts_to", sn)))
             .cloned(),
     );
+    let mut raw_pieces: HashMap<String, HashMap<u64, String>> = HashMap::new();
+    if contract_ok {
+        for a in decl.args.iter() {
+            let (Some(name), Some(sn)) = (
+                a.name.as_ref(),
+                pointee(tds, &peel(tds, &a.ty)).and_then(|t| palow_name(tds, t.as_ref())),
+            ) else {
+                continue;
+            };
+            let at = raw_pieces_named(tds, &out, &format!("var_{}", name.val), &sn);
+            if !at.is_empty() {
+                piece_types.insert(sn);
+                raw_pieces.insert(name.val.to_string(), at);
+            }
+        }
+    }
     let pieces: HashSet<String> = decl
         .args
         .iter()
@@ -8741,6 +8762,7 @@ fn emit_fn(
         noreturn,
         pieces,
         piece_types,
+        raw_pieces,
         owned,
         outs,
         guarded,
@@ -16831,6 +16853,8 @@ struct Body<'a> {
     pieces: &'a HashSet<String>,
     /// See `FnSurface::piece_types`.
     piece_types: &'a HashSet<String>,
+    /// See `FnSurface::raw_pieces`.
+    raw_pieces: &'a HashMap<String, HashMap<u64, String>>,
     /// Structs this function's ghost statements handle in pieces
     /// (`ghost_stmt_pieces`): a local pointer to one that a ghost statement
     /// names is accessed field by field.
@@ -18608,6 +18632,33 @@ impl<'a> Body<'a> {
         })
     }
 
+    /// The address a field of a parameter's pointee is held at when the
+    /// contract spelled it as a raw byte offset from the parameter. The access
+    /// has to name it the same way: the frame matcher compares addresses as
+    /// terms, and `p +! 0sz` is not syntactically `p`.
+    fn raw_piece_at(&self, base: &Expr, ff: &FieldFocus) -> Option<String> {
+        if let Some(place) = self.unalias(base) {
+            return self.raw_piece_at(&place, ff);
+        }
+        let ExprT::Deref(p) = &strip_vattr(base).val else {
+            return None;
+        };
+        let v = lvalue_name(strip_casts(p))?;
+        if !self.params.contains(&v) {
+            return None;
+        }
+        let at = self.raw_pieces.get(&v)?;
+        let off = self
+            .tds
+            .structs
+            .get(ff.sn.strip_prefix("struct_")?)?
+            .fields
+            .iter()
+            .find(|f| f.name == ff.field)?
+            .offset;
+        at.get(&off).cloned()
+    }
+
     /// A struct the contract, the file's helpers or this function's ghost
     /// statements own in pieces.
     fn is_piece_type(&self, sn: &str) -> bool {
@@ -18874,12 +18925,13 @@ impl<'a> Body<'a> {
                             f.val
                         ));
                     }
+                    let at = self.raw_piece_at(base, &ff).unwrap_or(ff.at);
                     return Ok(Focus {
                         write_fn: format!("{}_write", pn),
                         unaligned: false,
                         pn,
                         bits: ff.bits,
-                        at: ff.at,
+                        at,
                         open_read: Vec::new(),
                         open_write: Vec::new(),
                         close_read: ff.close_read,
@@ -31793,6 +31845,86 @@ fn pieces_named(contract: &str) -> HashSet<String> {
     out
 }
 
+/// The fields of a struct parameter's pointee a contract owns at raw byte
+/// offsets from the parameter, as the address it wrote for each.
+///
+/// `uint16_t_pts_to $(q) ** uint8_t_pts_to ($(q) +! 5sz)` owns the struct
+/// at `q` in pieces just as much as a contract that names the field offsets
+/// does -- it is how a contract has to name the storage unit of a bit-field,
+/// which has no address in C -- so it is recognised the same way: a scalar
+/// points-to, at a byte offset that is a field's, of exactly that field's
+/// Palow type, in a contract that never names the struct's own points-to.
+/// Anything else, including a run of bytes that straddles fields, is not a
+/// piece and is left alone.
+fn raw_pieces_named(tds: &Typedefs, contract: &str, var: &str, sn: &str) -> HashMap<u64, String> {
+    let mut out = HashMap::new();
+    let Some(si) = sn.strip_prefix("struct_").and_then(|n| tds.structs.get(n)) else {
+        return out;
+    };
+    if contract.contains(&format!("{}_pts_to", sn)) {
+        return out;
+    }
+    let b = contract.as_bytes();
+    for (i, m) in contract.match_indices("_pts_to ") {
+        let mut j = i;
+        while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') {
+            j -= 1;
+        }
+        let pred = &contract[j..i];
+        let rest = &contract[i + m.len()..];
+        // The address: one parenthesised term, or a bare name.
+        let term = if rest.starts_with('(') {
+            let mut d = 0i32;
+            let mut end = None;
+            for (k, c) in rest.char_indices() {
+                match c {
+                    '(' => d += 1,
+                    ')' => {
+                        d -= 1;
+                        if d == 0 {
+                            end = Some(k + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match end {
+                Some(e) => &rest[..e],
+                None => continue,
+            }
+        } else {
+            let e = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            &rest[..e]
+        };
+        let flat: String = term
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+            .collect();
+        let off = match flat.strip_prefix(var) {
+            Some("") => 0,
+            Some(r) => match r.strip_prefix("+!").and_then(|n| n.strip_suffix("sz")) {
+                Some(n) => match n.parse::<u64>() {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                },
+                None => continue,
+            },
+            None => continue,
+        };
+        if si
+            .fields
+            .iter()
+            .any(|f| f.offset == off && palow_name(tds, &f.ty).as_deref() == Some(pred))
+        {
+            out.insert(off, term.to_string());
+        }
+    }
+    out
+}
+
 /// Whether a parameter is `_plain`: a pointer the callee may dereference but
 /// holds nothing through. That is the one argument position a literal's
 /// address can be passed in, since a literal comes with no ownership at all.
@@ -34840,6 +34972,7 @@ fn emit_body(
         spliced_own: sig.spliced_own,
         pieces: &pieces,
         piece_types: &sig.piece_types,
+        raw_pieces: &sig.raw_pieces,
         ghost_piece_types: ghost_stmt_pieces(&defn.body),
         uninit_array_fields: uninit_array_offsets(&format!(
             "{}\n{}",
