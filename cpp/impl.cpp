@@ -1227,6 +1227,11 @@ public:
       case UO_Deref:
         return mk_deref(std::move(loc), trRValue(uo->getSubExpr()));
 
+      // GNU `__extension__` only silences pedantic warnings; it has no
+      // semantics, and the operand keeps its value category.
+      case UO_Extension:
+        return trLValue(uo->getSubExpr());
+
       default:;
         // continue to error case
       }
@@ -2135,6 +2140,9 @@ public:
                               trRValue(uo->getSubExpr()));
 
       case UO_Plus:
+        return trRValue(uo->getSubExpr());
+
+      case UO_Extension:
         return trRValue(uo->getSubExpr());
 
       case UO_Minus:
