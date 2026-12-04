@@ -21751,7 +21751,14 @@ impl<'a> Body<'a> {
                     .strip_prefix("func_")
                     .and_then(|f| self.callees.get(f))
                     .is_some_and(|c| c.spec_call);
-            bound.push((n.to_string(), format!("({})", d), inlinable));
+            // Pulse lifts a read out of an argument position, not out of the
+            // head of an `if` -- which is what a `_Bool` widened to an
+            // integer becomes. A guard keeps such a read a statement and
+            // takes the block form.
+            let scrutinee = format!("(if {} then", n);
+            let in_if = self.in_guard
+                && (v0.contains(&scrutinee) || added.iter().any(|l| l.contains(&scrutinee)));
+            bound.push((n.to_string(), format!("({})", d), inlinable && !in_if));
         }
         for i in (0..bound.len()).rev() {
             if !bound[i].2 {
