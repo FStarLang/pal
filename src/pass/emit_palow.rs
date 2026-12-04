@@ -14552,6 +14552,72 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
 /// speaks *about* C objects through its antiquotations, and which ones it
 /// speaks about is exactly what decides whether the author or the generated
 /// frame states them.
+/// The globals a contract's hand-written Pulse owns by name: a points-to whose
+/// address is `addr_var_g` (or `Global_g.addr_var_g`, or `$(&g)`).
+fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
+    fn go(e: &Expr, out: &mut HashSet<String>) {
+        match &e.val {
+            ExprT::InlinePulse(code, _) => {
+                let mut text = String::new();
+                for tok in &code.tokens {
+                    match tok {
+                        InlinePulseToken::Verbatim(ct) => {
+                            text.push_str(ct.before);
+                            text.push_str(&ct.text.val);
+                        }
+                        InlinePulseToken::RValueAntiquot { before, expr }
+                        | InlinePulseToken::LValueAntiquot { before, expr } => {
+                            text.push_str(before);
+                            match &strip_vattr(expr).val {
+                                ExprT::Ref(x) if let ExprT::Var(v) = &strip_vattr(x).val => {
+                                    text.push_str(&format!("addr_var_{}", v.val))
+                                }
+                                _ => text.push_str("_"),
+                            }
+                        }
+                        _ => text.push_str(" _ "),
+                    }
+                }
+                let b = text.as_bytes();
+                for (i, m) in text.match_indices("_pts_to") {
+                    let mut rest = text[i + m.len()..].trim_start();
+                    if b.get(i + m.len())
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    {
+                        continue;
+                    }
+                    rest = rest.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+                    if let Some(r) = rest.strip_prefix("Global_")
+                        && let Some(dot) = r.find('.')
+                    {
+                        rest = &r[dot + 1..];
+                    }
+                    if let Some(r) = rest.strip_prefix("addr_var_") {
+                        let n: String = r
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !n.is_empty() {
+                            out.insert(n);
+                        }
+                    }
+                }
+            }
+            ExprT::BinOp(_, l, r) => {
+                go(l, out);
+                go(r, out);
+            }
+            ExprT::UnOp(_, x) | ExprT::VAttr(_, x) => go(x, out),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for e in contract {
+        go(e, &mut out);
+    }
+    out
+}
+
 /// The structs a function's own ghost statements handle in pieces: those whose
 /// field offsets or holes they name, and whose points-to they do not (the
 /// test `pieces_named` applies to a contract).
@@ -15471,12 +15537,34 @@ pub fn emit_palow(
         })
         .collect();
     globals.retain(|n, _| (written.contains(n) && !immutable.contains(n)) || lived.contains(n));
+    // A contract that hands a global in itself -- a points-to at its address,
+    // at whatever fraction it chose -- has said how much of it the function
+    // holds. Granting the whole of it on top would ask for more than exists,
+    // so such a global is not one the function is implicitly granted; its
+    // accesses go through its fixed address and the ownership the contract
+    // states, which Pulse checks like any other.
+    let mut explicit: HashMap<String, HashSet<String>> = HashMap::new();
+    for decl in &tu.decls {
+        let d = match &decl.val {
+            DeclT::FnDefn(d) => &d.decl,
+            DeclT::FnDecl(d) => d,
+            _ => continue,
+        };
+        let named = globals_owned_explicitly(&d.requires);
+        if !named.is_empty() {
+            explicit
+                .entry(d.name.val.to_string())
+                .or_default()
+                .extend(named);
+        }
+    }
     for (name, t) in touched {
+        let own = explicit.get(&name);
         grants.insert(
             name.clone(),
             t.vars
                 .iter()
-                .filter(|v| globals.contains_key(*v))
+                .filter(|v| globals.contains_key(*v) && !own.is_some_and(|o| o.contains(*v)))
                 .cloned()
                 .collect(),
         );

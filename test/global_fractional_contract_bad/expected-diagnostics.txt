@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+`counter` is a global
