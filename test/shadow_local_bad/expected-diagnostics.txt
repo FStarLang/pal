@@ -1,0 +1,3 @@
+# Expected translation diagnostic substrings
+block-scope variable 'x' shadows another variable
+block-scope variable 'q' shadows another variable

@@ -6993,13 +6993,13 @@ Limitations:
     outright. The common use there is `p == _old(p)`: the parameters still
     hold what the call passed. In a body `var_p` is that value throughout,
     because a parameter the body assigns to is given a slot of its own,
-    so `_old(p)` is `var_p` -- unless a local declared under the same name
-    shadows `p` somewhere in the body, where it is still refused. `_old` of
+    so `_old(p)` is `var_p`. A local declared under the same name, which
+    would break that, is now refused wherever it appears. `_old` of
     anything else, such as a pointee's entry value, remains refused.
     `test/label_old_param` uses it at a label and in `_assert`, including
     after the parameter is walked down by a loop;
     `test/label_old_param_bad` claims the walked parameter is unchanged;
-    `test/label_old_param_shadowed` is the refusal.
+    `test/label_old_param_shadowed` is the shadowing refusal.
 
 48. **Taking back what was handed to an optional parameter.** A callee
     states a `_nullable` parameter's ownership as `unless_null p (..)` on

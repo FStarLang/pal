@@ -4,6 +4,18 @@
 #include <stdint.h>
 #include "pal.h"
 
+// A file-scope struct already spelled like a hoisted name keeps it; the
+// hoisted one takes another.
+struct first_word__item { uint8_t tag; uint64_t big; };
+
+uint8_t
+file_scope_tag(struct first_word__item *p)
+    _requires(_live(*p))
+    _ensures(_live(*p) && return == p->tag)
+{
+    return p->tag;
+}
+
 uint64_t
 sum_pair(uint64_t a, uint64_t b)
     _requires(a <= 1000 && b <= 1000)

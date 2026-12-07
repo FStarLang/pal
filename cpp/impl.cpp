@@ -332,6 +332,78 @@ public:
       indexBlockObjects(child, fn, n);
   }
 
+  // The IR has no block scopes: a block's statements are spliced into the
+  // enclosing ones, and every analysis after the frontend knows a variable by
+  // its name. A block-scope variable that shadows a parameter, or -- in a
+  // block the IR splices into the one around it -- a local of an enclosing
+  // block would therefore stand for the outer object too, after its block
+  // ends.
+  // That changes what the program does, so it is refused. Reusing a name in
+  // blocks that do not nest (two `for (int i = ...)` loops) is not shadowing:
+  // the earlier object is gone by the time the later one is declared.
+  std::set<const VarDecl *> shadowingDecls;
+  void rejectShadowing(const FunctionDecl *fn) {
+    shadowingDecls.clear();
+    std::vector<std::set<std::string>> scopes{{}};
+    for (auto *p : fn->parameters())
+      if (p->getIdentifier())
+        scopes.back().insert(p->getName().str());
+    // Whether each open scope is one the IR keeps: the function body and the
+    // body of an `if` arm or a loop are statement lists of their own, where
+    // the translation's own scoping ends the local with the C block. Any
+    // other block is spliced into the one around it.
+    std::vector<bool> kept{true};
+    std::function<void(const Stmt *, const Stmt *)> visit =
+        [&](const Stmt *s, const Stmt *parent) {
+          if (!s)
+            return;
+          bool opens = isa<CompoundStmt, ForStmt, IfStmt, WhileStmt, DoStmt,
+                           SwitchStmt, StmtExpr>(s);
+          if (opens) {
+            scopes.emplace_back();
+            kept.push_back(
+                isa<CompoundStmt>(s) &&
+                (s == fn->getBody() ||
+                 isa_and_nonnull<IfStmt, WhileStmt, DoStmt, ForStmt>(parent)));
+          }
+          if (auto *ds = dyn_cast<DeclStmt>(s)) {
+            for (auto *d : ds->decls()) {
+              auto *v = dyn_cast<VarDecl>(d);
+              if (!v || !v->getIdentifier() ||
+                  v->getStorageClass() == SC_Extern)
+                continue;
+              std::string n = v->getName().str();
+              // In a kept scope the inner local ends with its C block, so
+              // it may hide an enclosing local; a parameter stays refused,
+              // since the emitter's parameter analyses go by name.
+              bool shadows = scopes[0].count(n) > 0;
+              if (!kept.back()) {
+                for (size_t k = 1; k + 1 < scopes.size(); ++k)
+                  shadows |= scopes[k].count(n) > 0;
+              }
+              if (shadows)
+                shadowingDecls.insert(v);
+              scopes.back().insert(n);
+            }
+          }
+          // An annotated `if` arm or loop body is an AttributedStmt around
+          // the block; the block is still that statement's own list.
+          const Stmt *childParent =
+              isa<AttributedStmt>(s) &&
+                      isa_and_nonnull<IfStmt, WhileStmt, DoStmt, ForStmt>(
+                          parent)
+                  ? parent
+                  : s;
+          for (auto *child : s->children())
+            visit(child, childParent);
+          if (opens) {
+            scopes.pop_back();
+            kept.pop_back();
+          }
+        };
+    visit(fn->getBody(), nullptr);
+  }
+
   // Where a statement expression used as an rvalue may put the statements
   // ahead of its value, or null if there is nowhere to put them.
   //
@@ -753,8 +825,18 @@ public:
       fn = f->getName().str();
     std::string tag = rd->getIdentifier() ? rd->getName().str() : "anon";
     std::string name = fn + "__" + tag;
-    for (unsigned k = 2; !localRecordNames.insert(name).second; ++k)
+    auto taken = [&](const std::string &n) {
+      if (localRecordNames.count(n))
+        return true;
+      for (auto *d : astCtx->getTranslationUnitDecl()->lookup(
+               DeclarationName(&astCtx->Idents.get(n))))
+        if (isa<RecordDecl>(d))
+          return true;
+      return false;
+    };
+    for (unsigned k = 2; taken(name); ++k)
       name = fn + "__" + tag + "_" + std::to_string(k);
+    localRecordNames.insert(name);
     structNames.emplace(recordKey(rd), name);
     auto anon = AnonNameGen(*localRecordNames.find(name));
     trRecordDecl(ctx.mk_ident(toStr(name), loc.clone()), rd, &anon);
@@ -3969,6 +4051,15 @@ public:
             HandleDecl(vd);
             continue;
           }
+          if (shadowingDecls.count(vd)) {
+            ctx.report_diag(dloc.clone(), true,
+                            toStr("block-scope variable '" +
+                                  vd->getName().str() +
+                                  "' shadows another variable of the same "
+                                  "name; rename it"));
+            stmts.push(mk_stmt_err(dloc.clone()));
+            continue;
+          }
           if (vd->getStorageClass() == SC_Extern) {
             auto *fn = dyn_cast<FunctionDecl>(vd->getLexicalDeclContext());
             if (!fn || !hasAnnotation(fn, "pal-block-storage") ||
@@ -4601,6 +4692,7 @@ public:
             hasAnnotation(FD, "pal-block-storage"))
           indexBlockObjects(FD->getBody(), FD, site);
         doCounter = doContCounter = switchCounter = 0;
+        rejectShadowing(FD);
         auto body = trStmts(FD->getBody());
         inSystemBody = outer;
         return ctx.add_fn_defn(std::move(builder), std::move(body));

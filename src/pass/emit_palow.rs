@@ -18832,7 +18832,15 @@ impl<'a> Body<'a> {
             return None;
         };
         let v = lvalue_name(strip_casts(p))?;
-        if !self.params.contains(&v) {
+        // The contract's address is the value the caller passed. A body that
+        // rebinds the parameter reads it from its slot, and then the object
+        // reached is whatever was stored there, not the one the pieces are of.
+        if !self.params.contains(&v)
+            || ff
+                .a
+                .trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace())
+                != format!("var_{}", v)
+        {
             return None;
         }
         let at = self.raw_pieces.get(&v)?;

@@ -2,7 +2,8 @@
 #include <stdint.h>
 
 /* A local shadows the parameter `x`, so `var_x` is not the value the call
-   passed everywhere in the body, and `_old(x)` is refused. */
+   passed everywhere in the body. A local that shadows a parameter is refused
+   outright, before `_old(x)` is looked at. */
 int32_t shadow(int32_t x)
     _requires(0 <= x && x <= 100)
 {
