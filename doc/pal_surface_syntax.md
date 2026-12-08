@@ -332,6 +332,8 @@ A label may carry `_ensures` clauses, which hold whenever control reaches it, by
 
 The code after a label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local of the same name as a variable that code names: the name there means the outer variable, which PAL reports rather than confuse with the local; rename the local (`test/goto_shadow_reject`, `test/goto_shadow`).
 
+More generally, a block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
+
 ### Refinements for data types
 
 PAL generates predicates for compound types (`palow.md`). These can be further enriched with user-supplied predicates carried by the type itself:
