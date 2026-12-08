@@ -17187,6 +17187,10 @@ struct Body<'a> {
     /// Storage `$scattered` said is already in pieces, by address, until it
     /// is gathered: the first write into it must not scatter it again.
     prescattered: HashSet<String>,
+    /// The fields of scattered objects the current statement has read, by
+    /// address. A write into one of them in the same statement -- `x.f += e`
+    /// or `x.f++` -- replaces a value rather than filling storage.
+    scattered_reads: HashSet<String>,
     /// Objects a `$scattered` hint named as `m.f`, where `m` is a parameter
     /// passed by value and never stored: `m.f` is a value that cannot change,
     /// so `m.f->g` names the object at the address the hint tracked.
@@ -20052,6 +20056,7 @@ impl<'a> Body<'a> {
             if !self.scattered_set(target).contains(&*f.val) && !self.prescattered.contains(&ff.a) {
                 return None;
             }
+            self.scattered_reads.insert(ff.at.clone());
             return Some(Focus {
                 bits: None,
                 write_fn: format!("{}_write{}", pn, if unaligned { "_u" } else { "" }),
@@ -20096,9 +20101,18 @@ impl<'a> Body<'a> {
         // Whatever had to be opened to reach the storage is still open:
         // scattering happens *inside* that, not instead of it.
         close_write.extend(ff.close_write.iter().cloned());
+        // A field this statement read held a value, which the write replaces.
+        // Any other write fills storage, as the author's ghost step or an
+        // earlier statement left it.
+        let replace = self.scattered_reads.contains(&ff.at);
         Some(Focus {
             bits: None,
-            write_fn: format!("{}_write_uninit{}", pn, if unaligned { "_u" } else { "" }),
+            write_fn: format!(
+                "{}_write{}{}",
+                pn,
+                if replace { "" } else { "_uninit" },
+                if unaligned { "_u" } else { "" }
+            ),
             unaligned,
             pn: pn.to_string(),
             at: ff.at.clone(),
@@ -28271,6 +28285,7 @@ impl<'a> Body<'a> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        self.scattered_reads.clear();
         if let Some(s2) = self.split_byte_field(s)? {
             return self.stmt(&s2);
         }
@@ -35257,6 +35272,7 @@ fn emit_body(
         open_elems: Vec::new(),
         nested_scatter: BTreeMap::new(),
         prescattered: HashSet::new(),
+        scattered_reads: HashSet::new(),
         value_field_objects: HashMap::new(),
         decls: Vec::new(),
         own_open: Vec::new(),
