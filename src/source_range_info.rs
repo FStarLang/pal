@@ -66,7 +66,11 @@ pub fn serialize(modules: &[crate::pass::emit_palow::PalowModule]) -> String {
                     .map(|m| {
                         let o = m.origin.as_ref().unwrap();
                         ModuleInfo {
-                            fst_file: format!("{}.fst", m.module_name),
+                            fst_file: format!(
+                                "{}.{}",
+                                m.module_name,
+                                if m.code.is_some() { "fst" } else { "fsti" }
+                            ),
                             decl_name: o.name.clone(),
                             source_range: o.range.to_lsp(),
                             mappings: Vec::new(),

@@ -7,6 +7,8 @@
 int32_t use_a(void) _ensures(return == 3) {
     shared_zero();
     shared_not(false);
+    shared_switch(1);
+    shared_do(1);
     variant_body();
     variant_contract(1);
     private_read();

@@ -1,6 +1,10 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -68,6 +72,13 @@ struct Cli {
 
     #[arg(long = "quiet", short = 'q', help = "Suppress diagnostic output")]
     quiet: bool,
+
+    #[arg(
+        long = "jobs",
+        short = 'j',
+        help = "Parse this many input files at once (default: the available parallelism)"
+    )]
+    jobs: Option<usize>,
 
     #[arg(short = 'I', help = "Additional include search paths")]
     include_paths: Vec<String>,
@@ -164,18 +175,7 @@ fn serialize_diags(diags: &Diagnostics) -> String {
     serde_json::to_string_pretty(&result).unwrap()
 }
 
-fn main() {
-    #[cfg(target_os = "macos")]
-    set_default_sdkroot();
-
-    let cli = Cli::parse();
-
-    if cli.files.is_empty() {
-        eprintln!("error: no input files");
-        std::process::exit(1);
-    }
-
-    let mut vfs: Box<dyn VFS>;
+fn make_vfs(cli: &Cli) -> Box<dyn VFS> {
     match &cli.tmpdir {
         Some(tmpdir) => {
             let mut overlayfs = OverlayFS::new(RealFS::new());
@@ -188,12 +188,40 @@ fn main() {
                 .unwrap();
                 overlayfs.add_overlay(file_name, contents);
             }
-            vfs = Box::new(overlayfs);
+            Box::new(overlayfs)
         }
-        None => {
-            vfs = Box::new(RealFS::new());
-        }
+        None => Box::new(RealFS::new()),
     }
+}
+
+/// One input file, parsed on a worker thread.
+///
+/// The `Rc`s inside are created by that worker and are reachable from nothing
+/// else: the worker's other values (the parse context, its cache of file
+/// contents) are dropped by the worker itself, and the value is taken out only
+/// after every worker has been joined. So no reference count is touched by two
+/// threads at once.
+struct ParsedUnit(ir::TranslationUnit, Diagnostics, pass::linkage::UnitSymbols);
+
+// SAFETY: see `ParsedUnit`.
+unsafe impl Send for ParsedUnit {}
+
+/// Clang and the translation recurse on the nesting of the source; give a
+/// worker as much stack as the main thread has.
+const PARSE_STACK_SIZE: usize = 8 << 20;
+
+fn main() {
+    #[cfg(target_os = "macos")]
+    set_default_sdkroot();
+
+    let cli = Cli::parse();
+
+    if cli.files.is_empty() {
+        eprintln!("error: no input files");
+        std::process::exit(1);
+    }
+
+    let mut vfs = make_vfs(&cli);
 
     // Parse all input files and combine into a single TranslationUnit
     let mut combined_tu = ir::TranslationUnit {
@@ -251,7 +279,8 @@ fn main() {
     });
 
     let parse_start = Instant::now();
-    for (file, identity) in cli.files.iter().zip(&identities) {
+    let mut inputs: Vec<(String, &[String])> = Vec::new();
+    for file in &cli.files {
         let file_name = vfs::absolute_file_name(file).unwrap();
         let only_functions: &[String] =
             if selected_files.is_empty() || selected_files.contains(&file_name) {
@@ -264,16 +293,48 @@ fn main() {
             eprintln!("Cannot open {}: {}", file_name, error);
             std::process::exit(1);
         }
+        inputs.push((file_name, only_functions));
+    }
 
-        let (tu, file_diags, symbols) = clang::parse_file(
-            &file_name,
-            &cli.include_paths,
-            &cli.include_files,
-            &defines,
-            only_functions,
-            identity,
-            &mut *vfs,
-        );
+    // Each input file is parsed on its own, so the files are spread over
+    // worker threads. The units are combined in input order afterwards, which
+    // keeps the result and the diagnostics the same as a serial parse.
+    let jobs = cli
+        .jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .clamp(1, inputs.len());
+    let next = AtomicUsize::new(0);
+    let parsed: Vec<Mutex<Option<ParsedUnit>>> = inputs.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            std::thread::Builder::new()
+                .stack_size(PARSE_STACK_SIZE)
+                .spawn_scoped(scope, || {
+                    // A worker's own cache of file contents: `Rc`s are not
+                    // shared between threads.
+                    let mut vfs = make_vfs(&cli);
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((file_name, only_functions)) = inputs.get(i) else {
+                            break;
+                        };
+                        let (tu, file_diags, symbols) = clang::parse_file(
+                            file_name,
+                            &cli.include_paths,
+                            &cli.include_files,
+                            &defines,
+                            only_functions,
+                            &identities[i],
+                            &mut *vfs,
+                        );
+                        *parsed[i].lock().unwrap() = Some(ParsedUnit(tu, file_diags, symbols));
+                    }
+                })
+                .unwrap();
+        }
+    });
+    for unit in parsed {
+        let ParsedUnit(tu, file_diags, symbols) = unit.into_inner().unwrap().unwrap();
         units.push((tu, symbols));
         diags.merge(file_diags);
     }
@@ -289,12 +350,16 @@ fn main() {
         combined_tu.little_endian = tu.little_endian;
         combined_tu.max_align = tu.max_align;
     }
+    let defined: HashSet<&str> = combined_tu
+        .decls
+        .iter()
+        .filter_map(|d| match &d.val {
+            ir::DeclT::FnDefn(f) => Some(pass::linkage::source_name(&f.decl.name.val)),
+            _ => None,
+        })
+        .collect();
     for name in &cli.only_functions {
-        if !combined_tu
-            .decls
-            .iter()
-            .any(|d| matches!(&d.val, ir::DeclT::FnDefn(f) if pass::linkage::source_name(&f.decl.name.val) == name))
-        {
+        if !defined.contains(name.as_str()) {
             let pos = ir::Position {
                 line: 1,
                 character: 1,
@@ -474,9 +539,11 @@ fn main() {
         std::fs::create_dir_all(&outdir).unwrap();
         let mut generated_files: HashSet<PathBuf> = HashSet::new();
         for module in &modules {
-            let path = outdir.join(format!("{}.fst", module.module_name));
-            write_if_changed(&path, module.code.as_bytes());
-            generated_files.insert(path);
+            if let Some(code) = &module.code {
+                let path = outdir.join(format!("{}.fst", module.module_name));
+                write_if_changed(&path, code.as_bytes());
+                generated_files.insert(path);
+            }
             if let Some(iface) = &module.iface {
                 let path = outdir.join(format!("{}.fsti", module.module_name));
                 write_if_changed(&path, iface.as_bytes());
@@ -520,7 +587,10 @@ fn main() {
         }
     } else {
         for module in &modules {
-            println!("{}", module.code);
+            println!(
+                "{}",
+                module.code.as_ref().or(module.iface.as_ref()).unwrap()
+            );
         }
     }
     if !cli.quiet {
