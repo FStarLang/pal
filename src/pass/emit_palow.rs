@@ -13011,6 +13011,24 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
         alloc = carve(false)
     );
     let elem = fstar_type(tds, flex_elem(tds, &flex.ty).unwrap()).unwrap();
+    // The element's representation is only passed through, as `t_repr`, to
+    // lemmas that never look inside it. Its assumption about the zero
+    // element, unfolded, drags a whole aggregate into every query here, so
+    // the proof does not see what it says -- as with reveal and conceal.
+    let (push, pop) = if fpn.starts_with("struct_") || fpn.starts_with("union_") {
+        let mut m = fpn.clone();
+        m[..1].make_ascii_uppercase();
+        (
+            format!(
+                "#push-options \"--using_facts_from '* -{}.{}_repr'\"\n",
+                m, fpn
+            ),
+            "#pop-options\n\n".to_string(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    c += &push;
     c += &format!(
         "ghost fn {sn}_claim_zeroed_flex (a: ptr) (n: SizeT.t) (#z: {el}) (#b: bytes)\n  requires mem_pts_to a 1.0R b\n  requires pure (b == zeroed (SizeT.v {sn}_sizeof + SizeT.v n * {es}))\n  requires pure ({pn}_repr z (zeroed {es}))\n  requires pure (aligned a {sn}_alignof)\n{ef}  ensures  array_pts_to {pn}_repr {es} (SizeT.v {pn}_alignof) (a +! {sn}_offsetof_{f}) 1.0R (Seq.create (SizeT.v n) z)\n  ensures  {sn}_padding a 1.0R\n{{\n  {sn}_field_aligned a;\n{alloc}  fold {sn}_padding a 1.0R;\n}}\n\n",
         sn = sn,
@@ -13021,6 +13039,7 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
         ef = ensures_fixed,
         alloc = carve(true)
     );
+    c += &pop;
     c
 }
 
