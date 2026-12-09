@@ -855,8 +855,11 @@ impl_display_using_prettyir!(Env);
 impl PrettyIR for Env {
     fn to_doc(&self) -> ::pretty::RcDoc<'_, ()> {
         use ::pretty::*;
+        // `locals` is a randomly seeded HashMap; sort so diagnostics are stable.
+        let mut locals: Vec<_> = self.locals.iter().collect();
+        locals.sort_by(|(a, _), (b, _)| a.cmp(b));
         RcDoc::intersperse(
-            self.locals.iter().map(|(local, LocalDecl { ty, kind })| {
+            locals.into_iter().map(|(local, LocalDecl { ty, kind })| {
                 local
                     .to_doc()
                     .append(RcDoc::space())
