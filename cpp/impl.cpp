@@ -1360,8 +1360,19 @@ public:
       else
         nameStr = md->getName().str();
       auto id = ctx.mk_ident(toStr(nameStr), loc.clone());
-      auto base = m->isArrow() ? mk_deref(loc.clone(), trRValue(m->getBase()))
-                               : trLValue(m->getBase());
+      auto base = [&]() {
+        if (!m->isArrow())
+          return trLValue(m->getBase());
+        auto *decay = dyn_cast<ImplicitCastExpr>(m->getBase()->IgnoreParens());
+        if (decay && decay->getCastKind() == CK_ArrayToPointerDecay) {
+          // The IR preserves array extents; C's decayed arrow selects index 0.
+          return mk_index(
+              loc.clone(), trRValue(m->getBase()),
+              mk_int_lit(loc.clone(), mk_bigint("0"_rs),
+                         trQualType(astCtx->IntTy, m->getSourceRange())));
+        }
+        return mk_deref(loc.clone(), trRValue(m->getBase()));
+      }();
       return mk_lvalue_member(std::move(loc), std::move(base), std::move(id));
     } else if (auto sub = dyn_cast<ArraySubscriptExpr>(e)) {
       return mk_index(std::move(loc), trRValue(sub->getBase()),
