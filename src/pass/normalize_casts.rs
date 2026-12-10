@@ -220,6 +220,15 @@ fn normalize_expr(env: &Env, expr: &mut Expr) {
             };
             Some(ExprT::IntLit(Rc::new(target_value), target_ty.clone()))
         }
+        // `*&e` is the lvalue `e` (C11 6.5.3.2p3). Folding it lets a field
+        // reached as `*&p->f` -- as a macro taking the address of its operand
+        // produces -- be read and written as the field access it is.
+        ExprT::Deref(value) => {
+            let ExprT::Ref(place) = &value.val else {
+                return;
+            };
+            Some(place.val.clone())
+        }
         _ => None,
     };
     if let Some(replacement) = replacement {
