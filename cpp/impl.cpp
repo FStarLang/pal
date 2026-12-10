@@ -1322,6 +1322,19 @@ public:
     return e;
   }
 
+  // `*ptr`, as written directly or as the base of `ptr->f`. The IR keeps
+  // array extents, so when `ptr` is an array decayed to a pointer, `*ptr`
+  // designates its element 0 rather than dereferencing an array.
+  Rc<ir::Expr> trDeref(Rc<ir::SourceInfo> loc, Expr *ptr) {
+    auto *decay = dyn_cast<ImplicitCastExpr>(ptr->IgnoreParens());
+    if (decay && decay->getCastKind() == CK_ArrayToPointerDecay)
+      return mk_index(
+          loc.clone(), trRValue(ptr),
+          mk_int_lit(loc.clone(), mk_bigint("0"_rs),
+                     trQualType(astCtx->IntTy, ptr->getSourceRange())));
+    return mk_deref(std::move(loc), trRValue(ptr));
+  }
+
   Rc<ir::Expr> trLValue(Expr *e) {
     auto loc = getRange(e->getSourceRange());
 
@@ -1338,7 +1351,7 @@ public:
     } else if (auto uo = dyn_cast<UnaryOperator>(e)) {
       switch (uo->getOpcode()) {
       case UO_Deref:
-        return mk_deref(std::move(loc), trRValue(uo->getSubExpr()));
+        return trDeref(std::move(loc), uo->getSubExpr());
 
       // GNU `__extension__` only silences pedantic warnings; it has no
       // semantics, and the operand keeps its value category.
@@ -1360,7 +1373,7 @@ public:
       else
         nameStr = md->getName().str();
       auto id = ctx.mk_ident(toStr(nameStr), loc.clone());
-      auto base = m->isArrow() ? mk_deref(loc.clone(), trRValue(m->getBase()))
+      auto base = m->isArrow() ? trDeref(loc.clone(), m->getBase())
                                : trLValue(m->getBase());
       return mk_lvalue_member(std::move(loc), std::move(base), std::move(id));
     } else if (auto sub = dyn_cast<ArraySubscriptExpr>(e)) {
