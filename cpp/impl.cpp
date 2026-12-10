@@ -1265,6 +1265,26 @@ public:
     return false;
   }
 
+  // Whether the top-level `const` of a pointer parameter's type was applied
+  // to a typedef name (`const key k` with `typedef uint8_t *key`) rather than
+  // written on a `*` (`uint8_t *const k`). Walks the sugar from the outside in.
+  static bool isConstPointerTypedef(QualType qt) {
+    bool sawConst = false;
+    while (!qt.isNull()) {
+      sawConst |= qt.isLocalConstQualified();
+      const Type *t = qt.getTypePtr();
+      if (isa<PointerType>(t))
+        return false;
+      if (isa<TypedefType>(t))
+        return sawConst;
+      QualType next = t->getLocallyUnqualifiedSingleStepDesugaredType();
+      if (next.getAsOpaquePtr() == QualType(t, 0).getAsOpaquePtr())
+        return false;
+      qt = next;
+    }
+    return false;
+  }
+
   bool hasCoreRefAttr(AttrVec const &attrs) {
     for (auto attr : attrs) {
       if (auto ann = dyn_cast<AnnotateAttr>(attr)) {
@@ -4455,9 +4475,16 @@ public:
                           // implicit, and for a scalar -- whose ownership
                           // predicate is `emp` -- nothing at the call site
                           // can ever solve it, so the call does not
-                          // elaborate. Only an indirection can be borrowed.
+                          // elaborate. The same holds for a pointer spelled
+                          // out: in `T *const p` the pointer is fixed but `*p`
+                          // may be written. A `const` applied to a pointer
+                          // typedef (`typedef uint8_t *key; f(const key k)`)
+                          // can only have meant the target, since the
+                          // typedef leaves no other place to write it, so
+                          // that one is a borrow.
                           if (qt.getCanonicalType()->isPointerType() &&
-                              qt.getCanonicalType().isConstQualified())
+                              qt.getCanonicalType().isConstQualified() &&
+                              isConstPointerTypedef(qt))
                             return ir::ParamMode::Const();
                           // `getAs` desugars through typedefs, so a
                           // parameter declared with a pointer-to-const
