@@ -28159,12 +28159,13 @@ impl<'a> Body<'a> {
             let lv = ExprT::Deref(q.clone()).with_loc(q.loc.clone());
             let mut cands = Vec::new();
             self.fields_of_type(&sn, &lv, 0, &pn, &mut cands);
+            // No field of `*q` has type `T`, so the pointer is not into `*q`
+            // (an allocator stepping to the next block in an array of them,
+            // say). It is then ordinary pointer arithmetic: the result keeps
+            // `q`'s provenance and grants nothing, and any access through it
+            // needs ownership of its own.
             if cands.is_empty() {
-                return Err(format!(
-                    "a byte-offset pointer to {} into `struct {}`, which has no field of that type",
-                    describe(t),
-                    sn
-                ));
+                return Ok(None);
             }
             return Ok(Some((e.clone(), off.clone(), cands)));
         }
