@@ -995,6 +995,19 @@ public:
     } else if (auto tydef = dyn_cast<TypedefType>(t)) {
       if (reportIgnoredUse(tydef->getDecl(), range))
         return mk_type_err(std::move(loc));
+      if (tydef->getDecl()->getName() == "__builtin_va_list" &&
+          tydef->getDecl() == astCtx->getBuiltinVaListDecl()) {
+        // Clang synthesizes this typedef and its target-specific record;
+        // neither is visited as a source declaration.
+        auto *record = dyn_cast_or_null<RecordDecl>(astCtx->getVaListTagDecl());
+        if (record && !structNames.count(recordKey(record))) {
+          auto name = ctx.mk_ident(toStr(record->getName()), loc.clone());
+          structNames.emplace(recordKey(record), record->getName().str());
+          trRecordDecl(std::move(name), record, liftStructs);
+        }
+        return trQualType(tydef->getDecl()->getUnderlyingType(), range,
+                          liftStructs);
+      }
       // A block-scope typedef is only a local spelling of its underlying
       // type (see `localTypedefObstacle`), so it is translated as that
       // type: the IR's typedefs are file-scope names, and two functions may
@@ -1024,6 +1037,12 @@ public:
       // function-to-pointer decay result the same as a function pointer.
       return trFnPtrType(proto, range, std::move(loc), liftStructs, protoLoc);
     } else if (auto adj = dyn_cast<AdjustedType>(t)) {
+      auto original = adj->getOriginalType();
+      // An array-backed va_list parameter uses the target ABI's pointer,
+      // rather than the array classification of explicit C array parameters.
+      if (original->isArrayType() &&
+          astCtx->hasSameType(original, astCtx->getBuiltinVaListType()))
+        return trQualType(adj->getAdjustedType(), range, liftStructs, protoLoc);
       return trQualType(adj->getOriginalType(), range, liftStructs, protoLoc);
     } else if (auto cat = dyn_cast<ConstantArrayType>(t)) {
       return mk_fixed_array_type(
