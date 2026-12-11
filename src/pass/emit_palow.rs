@@ -14646,7 +14646,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
 /// speaks about is exactly what decides whether the author or the generated
 /// frame states them.
 /// The globals a contract's hand-written Pulse owns by name: a points-to whose
-/// address is `addr_var_g` (or `Global_g.addr_var_g`, or `$(&g)`).
+/// address is `addr_var_g` (or `Global_g.addr_var_g`, or `$(&g.f)`).
 fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
     fn go(e: &Expr, out: &mut HashSet<String>) {
         match &e.val {
@@ -14662,8 +14662,16 @@ fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
                         | InlinePulseToken::LValueAntiquot { before, expr } => {
                             text.push_str(before);
                             match &strip_vattr(expr).val {
-                                ExprT::Ref(x) if let ExprT::Var(v) = &strip_vattr(x).val => {
-                                    text.push_str(&format!("addr_var_{}", v.val))
+                                ExprT::Ref(x) => {
+                                    let mut base = strip_vattr(x);
+                                    while let ExprT::Member(parent, _) = &base.val {
+                                        base = strip_vattr(parent);
+                                    }
+                                    if let ExprT::Var(v) = &base.val {
+                                        text.push_str(&format!("addr_var_{}", v.val));
+                                    } else {
+                                        text.push_str("_");
+                                    }
                                 }
                                 _ => text.push_str("_"),
                             }
@@ -19153,7 +19161,11 @@ impl<'a> Body<'a> {
                 .place_path(e)
                 .is_some_and(|k| self.asserted_pieces.get(&k) == Some(&false))
                 || (self.spliced_own
-                    && self.inside_layout_field(base)
+                    && (self.inside_layout_field(base)
+                        || matches!(&strip_vattr(base).val, ExprT::Var(v)
+                            if self.env.lookup_var(v).is_none()
+                                && self.env.addressable_global(v).is_some()
+                                && !self.slots.iter().any(|s| s.name == *v.val)))
                     && self
                         .field_ty(base, f)
                         .is_ok_and(|t| scalar_shape(self.tds, &t).is_some())))
