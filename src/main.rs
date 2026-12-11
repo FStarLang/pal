@@ -80,6 +80,14 @@ struct Cli {
     )]
     jobs: Option<usize>,
 
+    #[arg(
+        short = 'p',
+        long = "compile-commands",
+        value_name = "PATH",
+        help = "Compilation database to read: a build directory holding compile_commands.json or compile_flags.txt, or such a file itself. No database beside the source is then looked for"
+    )]
+    compilation_database: Option<String>,
+
     #[arg(short = 'I', help = "Additional include search paths")]
     include_paths: Vec<String>,
 
@@ -323,6 +331,7 @@ fn main() {
                             &cli.include_paths,
                             &cli.include_files,
                             &defines,
+                            cli.compilation_database.as_deref(),
                             only_functions,
                             &identities[i],
                             &mut *vfs,

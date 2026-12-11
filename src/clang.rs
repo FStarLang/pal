@@ -42,6 +42,9 @@ pub struct Ctx<'a> {
     include_paths: Vec<String>,
     include_files: Vec<String>,
     defines: Vec<String>,
+    /// The compilation database `-p` names; empty to look for one beside the
+    /// source.
+    compilation_database: String,
     only_functions: HashSet<String>,
     /// The bodies `--only-function` leaves out of the translation.
     excluded_bodies: Vec<Location>,
@@ -58,6 +61,7 @@ impl<'a> Ctx<'a> {
         include_paths: Vec<String>,
         include_files: Vec<String>,
         defines: Vec<String>,
+        compilation_database: String,
         only_functions: HashSet<String>,
         vfs: &'a mut dyn VFS,
     ) -> Ctx<'a> {
@@ -69,6 +73,7 @@ impl<'a> Ctx<'a> {
             include_paths,
             include_files,
             defines,
+            compilation_database,
             only_functions,
             excluded_bodies: Vec::new(),
             interned_strs: HashSet::new(),
@@ -88,6 +93,10 @@ impl<'a> Ctx<'a> {
 
     fn get_input_file_name(&self) -> &str {
         &self.input_file_name
+    }
+
+    fn get_compilation_database(&self) -> &str {
+        &self.compilation_database
     }
 
     fn get_include_path_count(&self) -> usize {
@@ -1245,6 +1254,7 @@ pub fn parse_file(
     include_paths: &[String],
     include_files: &[String],
     defines: &[String],
+    compilation_database: Option<&str>,
     only_functions: &[String],
     identity: &crate::pass::linkage::UnitIdentity,
     vfs: &mut dyn VFS,
@@ -1258,6 +1268,7 @@ pub fn parse_file(
         include_paths.to_vec(),
         include_files.to_vec(),
         defines.to_vec(),
+        compilation_database.unwrap_or_default().to_string(),
         only_functions.iter().cloned().collect(),
         vfs,
     );

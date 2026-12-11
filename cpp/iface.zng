@@ -184,6 +184,7 @@ mod crate::clang {
         #only_by_ref;
 
         fn get_input_file_name(&self) -> &str;
+        fn get_compilation_database(&self) -> &str;
 
         fn get_include_path_count(&self) -> usize;
         fn get_include_path(&self, usize) -> &str;

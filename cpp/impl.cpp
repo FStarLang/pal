@@ -5,6 +5,7 @@
 #include "clang/Frontend/FrontendActions.h"
 #include "clang/Lex/MacroArgs.h"
 #include "clang/Tooling/CompilationDatabase.h"
+#include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -5102,11 +5103,31 @@ static void parse_file(RefMut<Ctx> ctx) {
   std::vector<std::string> sourcePathList{fileName};
 
   std::string compDBErrMsg;
-  auto compDB =
-      CompilationDatabase::autoDetectFromSource(fileName, compDBErrMsg);
-  std::vector<std::string> argsForCompDB;
-  if (!compDB) {
-    compDB = std::make_unique<FixedCompilationDatabase>(".", argsForCompDB);
+  std::unique_ptr<CompilationDatabase> compDB;
+  std::string compDBPath = toString(ctx.get_compilation_database());
+  if (!compDBPath.empty()) {
+    // `-p` names the database; nothing beside the source is consulted.
+    if (llvm::sys::fs::is_directory(compDBPath))
+      compDB = CompilationDatabase::loadFromDirectory(compDBPath, compDBErrMsg);
+    else if (llvm::sys::path::filename(compDBPath) == "compile_flags.txt")
+      compDB = FixedCompilationDatabase::loadFromFile(compDBPath, compDBErrMsg);
+    else
+      compDB = JSONCompilationDatabase::loadFromFile(
+          compDBPath, compDBErrMsg, JSONCommandLineSyntax::AutoDetect);
+    if (!compDB) {
+      std::string msg = "cannot load compilation database " + compDBPath +
+                        ": " + compDBErrMsg;
+      ctx.report_diag(
+          mk_original_location(ctx.intern_str(toStr(fileName)), 1, 1, 1, 1),
+          true, toStr(msg));
+      return;
+    }
+  } else {
+    compDB = CompilationDatabase::autoDetectFromSource(fileName, compDBErrMsg);
+    std::vector<std::string> argsForCompDB;
+    if (!compDB) {
+      compDB = std::make_unique<FixedCompilationDatabase>(".", argsForCompDB);
+    }
   }
 
   const auto commands = compDB->getCompileCommands(fileName);
