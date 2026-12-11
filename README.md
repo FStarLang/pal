@@ -243,6 +243,7 @@ cargo run -- --time-passes -o out/ myfile.c  # per-pass timing
 pal [OPTIONS] <FILES>...
 
   -o, --outdir <DIR>     where to write .fst output
+  -p, --compile-commands <PATH>  compilation database to use (build dir or file)
   -I <PATH>              extra include search paths
       --include <FILE>   preinclude a header (repeatable, in order)
       --only-function <NAME>  select a function body (repeatable)
@@ -262,6 +263,12 @@ annotation header supplied by `--include`, without copying its C body.
 Preincluded headers follow any platform headers in the compilation database.
 A selected definition in an included header remains a proof root even when
 none of the input sources call it.
+
+By default, PAL reads the nearest `compile_commands.json` or
+`compile_flags.txt` in the source's directory or above it. `-p PATH` names the
+database instead, as clang tooling does: a build directory containing either
+file, or the file itself. PAL then reads only that database; one that cannot be
+loaded is an error.
 
 `--only-function-in` scopes the selection to some input files. In those files'
 translation units only the named bodies are translated, as above; every body
