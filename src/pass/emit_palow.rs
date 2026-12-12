@@ -14585,12 +14585,13 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
 /// speaks about is exactly what decides whether the author or the generated
 /// frame states them.
 /// The globals a contract's hand-written Pulse owns by name: a points-to whose
-/// address is `addr_var_g` (or `Global_g.addr_var_g`, or `$(&g)`).
-fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
-    fn go(e: &Expr, out: &mut HashSet<String>) {
+/// address is `addr_var_g` (or `Global_g.addr_var_g`, or `$(&g.f)`).
+fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<(String, String)> {
+    fn go(e: &Expr, out: &mut HashSet<(String, String)>) {
         match &e.val {
             ExprT::InlinePulse(code, _) => {
                 let mut text = String::new();
+                let mut addresses = HashMap::new();
                 for tok in &code.tokens {
                     match tok {
                         InlinePulseToken::Verbatim(ct) => {
@@ -14601,8 +14602,24 @@ fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
                         | InlinePulseToken::LValueAntiquot { before, expr } => {
                             text.push_str(before);
                             match &strip_vattr(expr).val {
-                                ExprT::Ref(x) if let ExprT::Var(v) = &strip_vattr(x).val => {
-                                    text.push_str(&format!("addr_var_{}", v.val))
+                                ExprT::Ref(x) => {
+                                    let mut base = strip_vattr(x);
+                                    let mut fields = Vec::new();
+                                    while let ExprT::Member(parent, field) = &base.val {
+                                        fields.push(field.val.to_string());
+                                        base = strip_vattr(parent);
+                                    }
+                                    if let ExprT::Var(v) = &base.val {
+                                        fields.reverse();
+                                        let marker = addresses.len().to_string();
+                                        addresses.insert(
+                                            marker.clone(),
+                                            (v.val.to_string(), fields.join(".")),
+                                        );
+                                        text.push_str(&format!("addr_var_{marker}"));
+                                    } else {
+                                        text.push_str("_");
+                                    }
                                 }
                                 _ => text.push_str("_"),
                             }
@@ -14630,7 +14647,12 @@ fn globals_owned_explicitly(contract: &[Rc<Expr>]) -> HashSet<String> {
                             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .collect();
                         if !n.is_empty() {
-                            out.insert(n);
+                            out.insert(
+                                addresses
+                                    .get(&n)
+                                    .cloned()
+                                    .unwrap_or_else(|| (n, String::new())),
+                            );
                         }
                     }
                 }
@@ -15687,7 +15709,7 @@ pub fn emit_palow(
             explicit
                 .entry(d.name.val.to_string())
                 .or_default()
-                .extend(named);
+                .extend(named.into_iter().map(|(global, _)| global));
         }
     }
     for (name, t) in touched {
@@ -15713,7 +15735,9 @@ pub fn emit_palow(
             }
             let own = grants.get_mut(f).unwrap();
             for g in add {
-                changed |= own.insert(g);
+                if !explicit.get(f).is_some_and(|names| names.contains(&g)) {
+                    changed |= own.insert(g);
+                }
             }
         }
         if !changed {
@@ -17068,6 +17092,7 @@ struct Body<'a> {
     bytes_only: &'a HashSet<String>,
     /// See `FnSurface::spliced_own`.
     spliced_own: bool,
+    explicit_global_fields: HashSet<(String, String)>,
     /// Parameters whose struct pointee the contract owns field by field. See
     /// `FnSurface::pieces`.
     pieces: &'a HashSet<String>,
@@ -19092,7 +19117,14 @@ impl<'a> Body<'a> {
                 .place_path(e)
                 .is_some_and(|k| self.asserted_pieces.get(&k) == Some(&false))
                 || (self.spliced_own
-                    && self.inside_layout_field(base)
+                    && (self.inside_layout_field(base)
+                        || (self
+                            .place_path(e)
+                            .is_some_and(|path| self.explicit_global_fields.contains(&path))
+                            && matches!(&strip_vattr(base).val, ExprT::Var(v)
+                            if self.env.lookup_var(v).is_none()
+                                && self.env.addressable_global(v).is_some()
+                                && !self.slots.iter().any(|s| s.name == *v.val))))
                     && self
                         .field_ty(base, f)
                         .is_ok_and(|t| scalar_shape(self.tds, &t).is_some())))
@@ -35234,6 +35266,10 @@ fn emit_body(
         granted: &sig.granted,
         bytes_only: &sig.bytes_only,
         spliced_own: sig.spliced_own,
+        explicit_global_fields: globals_owned_explicitly(&defn.decl.requires)
+            .into_iter()
+            .filter(|(_, field)| !field.is_empty())
+            .collect(),
         pieces: &pieces,
         piece_types: &sig.piece_types,
         raw_pieces: &sig.raw_pieces,
