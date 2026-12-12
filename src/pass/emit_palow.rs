@@ -12063,7 +12063,11 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
         }
         cursor = cursor.max(f.offset + f.size);
     }
-    if si.size > cursor {
+    let flex_padding = si
+        .fields
+        .last()
+        .filter(|f| matches!(f.shape, FieldShape::Flex { .. }) && si.size > f.offset);
+    if si.size > cursor && flex_padding.is_none() {
         gaps.push((cursor, si.size - cursor));
     }
     // A struct with no members has no bytes, but it still occupies a range --
@@ -12078,29 +12082,56 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
     // Field alignment need not imply the enclosing alignment, especially for
     // explicitly aligned structs. Keep that fact with the padding so every
     // field focus and scatter retains it.
+    let mut padding_parts = gaps
+        .iter()
+        .map(|(off, len)| {
+            format!(
+                "(exists* g. mem_pts_to {} p g ** pure (len g == {}))",
+                if *off == 0 {
+                    "a".to_string()
+                } else {
+                    format!("(a +! {}sz)", off)
+                },
+                len
+            )
+        })
+        .collect::<Vec<_>>();
+    if let Some(f) = flex_padding {
+        let FieldShape::Flex { esize, .. } = f.shape else {
+            unreachable!()
+        };
+        // The payload reuses C's fixed-size tail padding; retain the excess
+        // allocation bytes after the payload rather than overlapping it.
+        // A held mem_pts_to_fits excludes the overflow fallback.
+        c += &format!(
+            "let {sn}_padding_offset (n: nat) : SizeT.t =\n  let off = {off} + {es} * n in\n  if off < Pulse.Lib.C.Palow.Target.addr_limit then SizeT.uint_to_t off else 0sz\n\n",
+            off = f.offset,
+            es = esize
+        );
+        padding_parts.push(format!(
+            "(exists* g. mem_pts_to (a +! {sn}_padding_offset n) p g ** pure (len g == {}))",
+            si.size - f.offset
+        ));
+    }
     c += &format!(
-        "let {}_padding (a: ptr) (p: perm) : slprop =\n  pure (aligned a {}_alignof) **\n  {}\n\n",
+        "let {}_padding (a: ptr) (p: perm){} : slprop =\n  pure (aligned a {}_alignof) **\n  {}\n\n",
         sn,
+        if flex_padding.is_some() {
+            " (n: nat)"
+        } else {
+            ""
+        },
         sn,
-        if gaps.is_empty() {
+        if padding_parts.is_empty() {
             "emp".to_string()
         } else {
-            gaps.iter()
-                .map(|(off, len)| {
-                    format!(
-                        "(exists* g. mem_pts_to {} p g ** pure (len g == {}))",
-                        if *off == 0 {
-                            "a".to_string()
-                        } else {
-                            format!("(a +! {}sz)", off)
-                        },
-                        len
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" **\n  ")
+            padding_parts.join(" **\n  ")
         }
     );
+    let padding_at = |v: &str| match flex_padding {
+        Some(f) => format!("{sn}_padding a p (Seq.length ({v}).fld_{})", f.name),
+        None => format!("{sn}_padding a p"),
+    };
 
     // A relation between two fields is a property of the object, and the
     // object is what a points-to is about. Putting it here rather than on the
@@ -12129,11 +12160,11 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
     }
     let inv_at = |v: &str| struct_inv_req(si, &sn, v);
     c += &format!(
-        "let {}_pts_to ([@@@mkey] a: ptr) (p: perm) (x: {}) : slprop =\n  {} **\n  {}_padding a p{}\n\n",
+        "let {}_pts_to ([@@@mkey] a: ptr) (p: perm) (x: {}) : slprop =\n  {} **\n  {}{}\n\n",
         sn,
         sn,
         conj("x", None),
-        sn,
+        padding_at("x"),
         invariant
     );
 
@@ -12160,12 +12191,12 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
         // formed, and a read-only unfocus has to be able to put the
         // points-to back without being told again.
         c += &format!(
-            "let {}_hole_{} (a: ptr) (p: perm) (x: {}) : slprop =\n  {} **\n  {}_padding a p{}\n\n",
+            "let {}_hole_{} (a: ptr) (p: perm) (x: {}) : slprop =\n  {} **\n  {}{}\n\n",
             sn,
             f.name,
             sn,
             conj("x", Some(&f.name)),
-            sn,
+            padding_at("x"),
             invariant
         );
         c += &format!(
@@ -12181,10 +12212,27 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
         c += &format!(
             "ghost fn {sn}_unfocus_{f} (a: ptr) (#p: perm) (#x: {sn}) (#y: {rfty})\n\
              \x20 requires {sn}_hole_{f} a p x\n\
-             \x20 requires {owned}\n{iv}\
+             \x20 requires {owned}\n{iv}{length_req}\
              \x20 ensures  {sn}_pts_to a p {upd}\n\
-             {{\n  unfold {sn}_hole_{f} a p x;\n  fold {sn}_pts_to a p {upd};\n}}\n\n",
+             {{\n  unfold {sn}_hole_{f} a p x;\n{padding_rewrite}  fold {sn}_pts_to a p {upd};\n}}\n\n",
             iv = inv_at(&upd),
+            length_req = if flex_padding.is_some_and(|tail| tail.name == f.name) {
+                format!(
+                    "  requires pure (Seq.length y == Seq.length x.fld_{})\n",
+                    f.name
+                )
+            } else {
+                String::new()
+            },
+            padding_rewrite = if flex_padding.is_some_and(|tail| tail.name == f.name) {
+                format!(
+                    "  rewrite ({})\n    as ({});\n",
+                    padding_at("x"),
+                    padding_at(&upd)
+                )
+            } else {
+                String::new()
+            },
             sn = sn,
             f = f.name,
             rfty = rfty,
@@ -12814,6 +12862,8 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
         .filter(|f| !std::ptr::eq(*f, flex))
         .collect();
     let flex_at = format!("(a +! {}_offsetof_{})", sn, flex.name);
+    let padded = si.size > flex.offset;
+    let padding_arg = if padded { " (SizeT.v n)" } else { "" };
     // Storage the source is going to fill one element at a time, which is
     // the `option` view: `array_pts_to_uninit` hides the sequence, and a
     // loop's invariant has to name it.
@@ -12896,11 +12946,26 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
             })
             .collect();
         c += &format!(
-            "ghost fn {sn}_gather (a: ptr) (#p: perm) {b}\n  requires {r}\n  requires {sn}_padding a p\n{iv}  ensures  {sn}_pts_to a p {v}\n{{\n  fold {sn}_pts_to a p {v};\n}}\n\n",
+            "ghost fn {sn}_gather (a: ptr) (#p: perm){n} {b}\n  requires {r}\n  requires {sn}_padding a p{pad}\n{length_req}{iv}  ensures  {sn}_pts_to a p {v}\n{{\n{padding_rewrite}  fold {sn}_pts_to a p {v};\n}}\n\n",
             iv = struct_inv_req(si, &sn, &value),
             sn = sn,
             b = binders.join(" "),
             r = reqs.join("\n  requires "),
+            n = if padded { " (#n: nat)" } else { "" },
+            pad = if padded { " n" } else { "" },
+            length_req = if padded {
+                format!("  requires pure (Seq.length val_{} == n)\n", flex.name)
+            } else {
+                String::new()
+            },
+            padding_rewrite = if padded {
+                format!(
+                    "  rewrite ({sn}_padding a p n) as ({sn}_padding a p (Seq.length val_{}));\n",
+                    flex.name
+                )
+            } else {
+                String::new()
+            },
             v = value
         );
     }
@@ -12966,6 +13031,11 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
     // a field the object cannot be gathered from.
     let carve = |zeroed: bool| {
         let mut alloc = String::new();
+        if padded {
+            alloc += &format!(
+                "  mem_pts_to_fits a;\n  mem_split a ({sn}_padding_offset (SizeT.v n));\n"
+            );
+        }
         for off in bounds.iter().rev() {
             alloc += &format!("  mem_split a {}sz;\n", off);
             match field_at(*off) {
@@ -13025,12 +13095,13 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
         ensures_fixed += &format!("  ensures  {}\n", u);
     }
     c += &format!(
-        "ghost fn {sn}_claim_uninit_flex (a: ptr) (n: SizeT.t) (#b: bytes)\n  requires mem_pts_to a 1.0R b\n  requires pure (len b == SizeT.v {sn}_sizeof + SizeT.v n * {es})\n  requires pure (aligned a {sn}_alignof)\n{ef}  ensures  {fu}\n  ensures  {sn}_padding a 1.0R\n{{\n  {sn}_field_aligned a;\n{alloc}  fold {sn}_padding a 1.0R;\n}}\n\n",
+        "ghost fn {sn}_claim_uninit_flex (a: ptr) (n: SizeT.t) (#b: bytes)\n  requires mem_pts_to a 1.0R b\n  requires pure (len b == SizeT.v {sn}_sizeof + SizeT.v n * {es})\n  requires pure (aligned a {sn}_alignof)\n{ef}  ensures  {fu}\n  ensures  {sn}_padding a 1.0R{pad}\n{{\n  {sn}_field_aligned a;\n{alloc}  fold {sn}_padding a 1.0R{pad};\n}}\n\n",
         sn = sn,
         es = fes,
         ef = ensures_fixed,
         fu = flex_uninit,
-        alloc = carve(false)
+        alloc = carve(false),
+        pad = padding_arg
     );
     let elem = fstar_type(tds, flex_elem(tds, &flex.ty).unwrap()).unwrap();
     // The element's representation is only passed through, as `t_repr`, to
@@ -13052,14 +13123,15 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
     };
     c += &push;
     c += &format!(
-        "ghost fn {sn}_claim_zeroed_flex (a: ptr) (n: SizeT.t) (#z: {el}) (#b: bytes)\n  requires mem_pts_to a 1.0R b\n  requires pure (b == zeroed (SizeT.v {sn}_sizeof + SizeT.v n * {es}))\n  requires pure ({pn}_repr z (zeroed {es}))\n  requires pure (aligned a {sn}_alignof)\n{ef}  ensures  array_pts_to {pn}_repr {es} (SizeT.v {pn}_alignof) (a +! {sn}_offsetof_{f}) 1.0R (Seq.create (SizeT.v n) z)\n  ensures  {sn}_padding a 1.0R\n{{\n  {sn}_field_aligned a;\n{alloc}  fold {sn}_padding a 1.0R;\n}}\n\n",
+        "ghost fn {sn}_claim_zeroed_flex (a: ptr) (n: SizeT.t) (#z: {el}) (#b: bytes)\n  requires mem_pts_to a 1.0R b\n  requires pure (b == zeroed (SizeT.v {sn}_sizeof + SizeT.v n * {es}))\n  requires pure ({pn}_repr z (zeroed {es}))\n  requires pure (aligned a {sn}_alignof)\n{ef}  ensures  array_pts_to {pn}_repr {es} (SizeT.v {pn}_alignof) (a +! {sn}_offsetof_{f}) 1.0R (Seq.create (SizeT.v n) z)\n  ensures  {sn}_padding a 1.0R{pad}\n{{\n  {sn}_field_aligned a;\n{alloc}  fold {sn}_padding a 1.0R{pad};\n}}\n\n",
         sn = sn,
         el = elem,
         es = fes,
         pn = fpn,
         f = flex.name,
         ef = ensures_fixed,
-        alloc = carve(true)
+        alloc = carve(true),
+        pad = padding_arg
     );
     c += &pop;
     c
