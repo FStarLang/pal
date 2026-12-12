@@ -23873,6 +23873,31 @@ impl<'a> Body<'a> {
                 Ok(r)
             }
             ExprT::BinOp(op, l, r) => {
+                // `p != NULL && *p != 0 && x != *p` parses as `(A && B) && C`,
+                // so `C` would see no null test on its left. Re-associating
+                // to `A && (B && C)` keeps C's meaning and puts every later
+                // operand under the guard `A` opens.
+                // Specification/loop-head inlining leaves loads in the
+                // expression and does not open statement-level null guards.
+                if matches!(op, BinOp::LogAnd | BinOp::LogOr)
+                    && self.inlining == 0
+                    && let ExprT::BinOp(op2, ll, lr) = &l.val
+                    && op2 == op
+                {
+                    let left = lr.loc.location();
+                    let right = r.loc.location();
+                    let loc = if left.file_name == right.file_name {
+                        Rc::new(SourceInfo::Original(Location {
+                            file_name: left.file_name.clone(),
+                            range: left.range.union(&right.range),
+                        }))
+                    } else {
+                        e.loc.clone()
+                    };
+                    let inner = ExprT::BinOp(*op, lr.clone(), r.clone()).with_loc(loc);
+                    let outer = ExprT::BinOp(*op, ll.clone(), inner).with_loc(e.loc.clone());
+                    return self.rvalue(&outer);
+                }
                 if let Some(x) = self.ptr_binop(*op, l, r)? {
                     return Ok(x);
                 }
