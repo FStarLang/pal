@@ -18257,6 +18257,31 @@ impl<'a> Body<'a> {
         let ExprT::Member(base, f) = &strip_vattr(lhs).val else {
             return None;
         };
+        // `o->i.n`, with `i` an embedded struct whose ownership `o`'s holds:
+        // the follow above moves only `o`'s own record, which reads all of
+        // `i`. Unfolding the ownership down to `i` for the statement instead
+        // lets `close_own` fold it back at the value then in memory, which
+        // holds as long as `n` is not a field `i`'s ownership reads.
+        let place = self.unalias_place(lhs);
+        if let ExprT::Member(base, f) = &strip_vattr(&place).val
+            && let Some(path) = self.own_path(base)
+            && !path.fields.is_empty()
+            && path.union.is_none()
+        {
+            let read = format!("(x).fld_{})", f.val);
+            if !self
+                .own_items_of(path.struct_name())
+                .iter()
+                .any(|i| i.at.contains(&read))
+            {
+                let mark = (self.lines.len(), self.own_open.len());
+                if self.open_own_path(&path).is_err() {
+                    self.lines.truncate(mark.0);
+                    self.own_open.truncate(mark.1);
+                }
+            }
+            return None;
+        }
         let ExprT::Deref(root) = &strip_vattr(base).val else {
             return None;
         };
