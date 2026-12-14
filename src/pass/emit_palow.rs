@@ -18779,9 +18779,10 @@ impl<'a> Body<'a> {
                         format!("({} +! ({}sz `SizeT.mul` {}))", a, esize, i)
                     });
                 }
+                let mark = self.pending_close.len();
                 let f = self.focus_elem(base, Some(idx), false)?;
                 self.lines.extend(f.open_read.iter().cloned());
-                self.pending_close.extend(f.close_write);
+                self.close_before(mark, f.close_write);
                 Ok(f.at)
             }
             ExprT::VAttr(_, inner) => self.addr(inner),
@@ -19083,6 +19084,14 @@ impl<'a> Body<'a> {
     /// they compose: `s->f[i]` focuses the field, then the element inside it.
     /// The caller emits the closing lines immediately after the read or write,
     /// with nothing in between: the object is in pieces until then.
+    /// Queue `closes` ahead of whatever was queued since `mark`. Opening a
+    /// place can queue the closes of what encloses it -- an array element,
+    /// the struct holding the array -- and those have to be put back after
+    /// the place itself is.
+    fn close_before(&mut self, mark: usize, closes: impl IntoIterator<Item = String>) {
+        self.pending_close.splice(mark..mark, closes);
+    }
+
     fn place(&mut self, e: &Expr, writing: bool) -> Result<Focus, String> {
         if let Some(p) = self.unalias(e) {
             return self.place(&p, writing);
@@ -24680,15 +24689,17 @@ impl<'a> Body<'a> {
                 // The struct itself may have to be opened first -- an entry
                 // of a constant table is acquired -- and that is given back
                 // after the field is.
+                let mark = self.pending_close.len();
                 let (at, _, close) = if self.global_root(base) {
                     self.base_addr(base, true)?
                 } else {
                     (self.addr_only(base)?, Vec::new(), Vec::new())
                 };
                 self.lines.push(format!("{}_focus_{} {};", sn, f.val, at));
-                self.pending_close
-                    .push(format!("{}_unfocus_{} {};", sn, f.val, at));
-                self.pending_close.extend(close);
+                self.close_before(
+                    mark,
+                    std::iter::once(format!("{}_unfocus_{} {};", sn, f.val, at)).chain(close),
+                );
             }
             // An array field decayed into a parameter that is not `_array`
             // is the address of its first element, and a one-object pointer
@@ -24708,17 +24719,21 @@ impl<'a> Body<'a> {
                 && matches!(peel(self.tds, &aty).val, TypeT::FixedArray(..))
             {
                 let writing = consts.get(i) != Some(&true);
+                let mark = self.pending_close.len();
                 let fo = self.focus_elem(strip_casts(a), None, writing)?;
                 self.lines.extend(if writing {
                     fo.open_write.iter().cloned()
                 } else {
                     fo.open_read.iter().cloned()
                 });
-                self.pending_close.extend(if writing {
-                    fo.close_write
-                } else {
-                    fo.close_read
-                });
+                self.close_before(
+                    mark,
+                    if writing {
+                        fo.close_write
+                    } else {
+                        fo.close_read
+                    },
+                );
                 arg_terms.push(fo.at.clone());
                 out += &format!(" {}", fo.at);
                 continue;
@@ -25127,6 +25142,7 @@ impl<'a> Body<'a> {
             {
                 self.const_lend = !out && consts.get(i) == Some(&true);
                 self.mut_lend = !out && !self.const_lend;
+                let mark = self.pending_close.len();
                 let fo = self.union_member(base, f, out);
                 self.const_lend = false;
                 self.mut_lend = false;
@@ -25137,15 +25153,16 @@ impl<'a> Body<'a> {
                 });
                 // A flexible struct member is held at its sized copy, and
                 // the callee takes the struct itself.
+                let mut close = Vec::new();
                 if !out && let Some(fs) = flex_fill_view(self.tds, &fo.pn) {
                     self.lines.push(format!("{}_to_flex {};", fs, fo.at));
-                    self.pending_close
-                        .push(format!("{}_of_flex {};", fs, fo.at));
+                    close.push(format!("{}_of_flex {};", fs, fo.at));
                 }
-                self.pending_close.extend(match out {
+                close.extend(match out {
                     true => fo.close_write,
                     false => fo.close_read,
                 });
+                self.close_before(mark, close);
                 opened.insert(i, fo.at);
                 continue;
             }
@@ -25197,9 +25214,6 @@ impl<'a> Body<'a> {
                     continue;
                 }
                 let read_only = consts.get(i) == Some(&true);
-                // `place` leaves the closes of what encloses the field --
-                // an array element, the struct holding the array -- pending
-                // itself, and the field has to be put back before those.
                 let enclosing = self.pending_close.len();
                 let fo = self.place(inner, !read_only)?;
                 if fo.bits.is_some() {
@@ -25210,8 +25224,8 @@ impl<'a> Body<'a> {
                 } else {
                     fo.open_write.iter().cloned()
                 });
-                self.pending_close.splice(
-                    enclosing..enclosing,
+                self.close_before(
+                    enclosing,
                     if read_only {
                         fo.close_read
                     } else {
@@ -25260,8 +25274,8 @@ impl<'a> Body<'a> {
                 } else {
                     fo.open_write.iter().cloned()
                 });
-                self.pending_close.splice(
-                    enclosing..enclosing,
+                self.close_before(
+                    enclosing,
                     if read_only {
                         fo.close_read
                     } else {
@@ -25299,6 +25313,7 @@ impl<'a> Body<'a> {
             let read_only = fields
                 .iter()
                 .all(|(i, _)| consts.get(*i) == Some(&true) && outs.get(*i) != Some(&true));
+            let mark = self.pending_close.len();
             let ff = self.open_field(&base, &fields[0].1, !read_only)?;
             self.no_value_yet(&ff.a)?;
             // Keep the original record term: a rebuilt eta-record has a
@@ -25322,15 +25337,18 @@ impl<'a> Body<'a> {
                 }
                 opened.insert(*i, at);
             }
-            self.pending_close.push(match saved {
+            let gather = match saved {
                 Some(v) => format!("fold ({}_pts_to {} _ {});", sn, ff.a, v),
                 None => format!("{}_gather {};", sn, ff.a),
-            });
-            self.pending_close.extend(if read_only {
-                ff.close_read
-            } else {
-                ff.close_write
-            });
+            };
+            self.close_before(
+                mark,
+                std::iter::once(gather).chain(if read_only {
+                    ff.close_read
+                } else {
+                    ff.close_write
+                }),
+            );
         }
         Ok(opened)
     }
@@ -25512,6 +25530,7 @@ impl<'a> Body<'a> {
                 && self
                     .place_path(&p)
                     .is_some_and(|key| self.asserted_uninit.remove(&key));
+            let mark = self.pending_close.len();
             let f = self.place(&p, true)?;
             if f.unaligned {
                 let name = match &strip_vattr(&p).val {
@@ -25524,7 +25543,7 @@ impl<'a> Body<'a> {
             if !storage && f.write_fn == format!("{}_write", f.pn) {
                 self.lines.push(format!("{}_forget {};", f.pn, f.at));
             }
-            self.pending_close.extend(f.close_write);
+            self.close_before(mark, f.close_write);
             return Ok(f.at);
         }
         // A heap block handed to an `_out` array parameter. What `malloc`

@@ -23,3 +23,29 @@ void k(struct w *p)
     struct s *e = &p->a[0];
     set(&e->x);
 }
+void init(_out int *q)
+    _ensures(*q == 1)
+{
+    *q = 1;
+}
+void out_arg(struct w *p)
+{
+    init(&p->a[0].x);
+}
+int get(const int *q)
+{
+    return *q;
+}
+int const_arg(struct w *p)
+{
+    return get(&p->a[1].y);
+}
+struct m { struct w b[2]; };
+void two_levels(struct m *p)
+{
+    set(&p->b[1].a[0].x);
+}
+void two_levels_out(struct m *p)
+{
+    init(&p->b[0].a[1].y);
+}
