@@ -25197,6 +25197,10 @@ impl<'a> Body<'a> {
                     continue;
                 }
                 let read_only = consts.get(i) == Some(&true);
+                // `place` leaves the closes of what encloses the field --
+                // an array element, the struct holding the array -- pending
+                // itself, and the field has to be put back before those.
+                let enclosing = self.pending_close.len();
                 let fo = self.place(inner, !read_only)?;
                 if fo.bits.is_some() {
                     return Err(format!("the address of bit-field `{}`", f.val));
@@ -25206,11 +25210,14 @@ impl<'a> Body<'a> {
                 } else {
                     fo.open_write.iter().cloned()
                 });
-                self.pending_close.extend(if read_only {
-                    fo.close_read
-                } else {
-                    fo.close_write
-                });
+                self.pending_close.splice(
+                    enclosing..enclosing,
+                    if read_only {
+                        fo.close_read
+                    } else {
+                        fo.close_write
+                    },
+                );
                 opened.insert(i, fo.at);
                 continue;
             }
@@ -25243,6 +25250,7 @@ impl<'a> Body<'a> {
                 }
                 let place = ExprT::Member(base.clone(), f.clone()).with_loc(base.loc.clone());
                 let read_only = consts.get(*i) == Some(&true);
+                let enclosing = self.pending_close.len();
                 let fo = self.place(&place, !read_only)?;
                 if fo.bits.is_some() {
                     return Err(format!("the address of bit-field `{}`", f.val));
@@ -25252,11 +25260,14 @@ impl<'a> Body<'a> {
                 } else {
                     fo.open_write.iter().cloned()
                 });
-                self.pending_close.extend(if read_only {
-                    fo.close_read
-                } else {
-                    fo.close_write
-                });
+                self.pending_close.splice(
+                    enclosing..enclosing,
+                    if read_only {
+                        fo.close_read
+                    } else {
+                        fo.close_write
+                    },
+                );
                 opened.insert(*i, fo.at);
                 continue;
             }
