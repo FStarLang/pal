@@ -1329,6 +1329,7 @@ part of `make -C pulse`.
 | `Pulse.Lib.C.Palow.Array` | proved | generic `array_repr`/`array_pts_to`, split/join, per-element focus |
 | `Pulse.Lib.C.Palow.Union` | proved | `union U { uint32_t x; struct T t; }`, member views, the type-punning acceptance test |
 | `Pulse.Lib.C.Palow.Pool` | proved | bump allocator handing out `uint32_t`s from a byte range |
+| `Pulse.Lib.C.Palow.Refined` | proved | `refined_pts`, a points-to packed with a fact about its value, and its fold/unfold pair |
 | `Pulse.Lib.C.Palow.Float` | axiomatized | the injective map from a `float`/`double` to its object representation, and the two conversions between the widths |
 
 Eight results are worth calling out, because they are the ones that would have
@@ -1883,6 +1884,15 @@ Limitations:
    condition. No `ensures` annotation is emitted on an `if` at all, and the
    emitter tracks no values -- the same way `let mut` behaves in ordinary
    Pulse code.
+
+   The join does not match pure facts, though: one about a value an arm
+   computed survives only under that arm's condition. A parameter's
+   `_refine` holds on every path, so where an arm hands the parameter to a
+   call or writes it, each arm that reaches the join packs the refinement
+   into the points-to with `refined_fold` -- `refined_pts` is keyed on the
+   pointer like the rest -- and `refined_unfold` after the `if` gives it back
+   about the joined value. An `ensures` on the `if` would say the same, but it
+   would also have to restate everything else, and lose what it did not.
 
    Getting there required abstracting layer 1. As long as `t_pts_to` was a
    transparent `let`, F\* would unfold it past `mem_pts_to` down to the
