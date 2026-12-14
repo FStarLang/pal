@@ -15936,6 +15936,15 @@ pub fn emit_palow(
                 fp_wits: sig.fp_wits,
                 implicits: sig.implicits.clone(),
                 ghost_args: sig.ghost_args.clone(),
+                params: fndecl
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| match &a.name {
+                        Some(n) => n.val.to_string(),
+                        None => format!("arg_{}", i),
+                    })
+                    .collect(),
                 outs: fndecl
                     .args
                     .iter()
@@ -16949,6 +16958,9 @@ struct Callee {
     /// `_ghost_arg`s; see `Sig::implicits`.
     implicits: Vec<String>,
     ghost_args: Vec<String>,
+    /// The parameters' C names, by position. An array argument's implicits
+    /// are found among `implicits` by the names they are derived from.
+    params: Vec<String>,
     /// Which parameters are `_out`, by position. Those arguments are not
     /// evaluated: what is passed is storage, not a value.
     outs: Vec<bool>,
@@ -24626,6 +24638,7 @@ impl<'a> Body<'a> {
         let null_inputs = c.null_inputs.clone();
         let refined_pointees = c.refined_pointees.clone();
         let (implicits, ghost_args) = (c.implicits.clone(), c.ghost_args.clone());
+        let params = c.params.clone();
         // The hint belongs to the statement's outermost call, which is entered
         // first; the calls in its arguments see none.
         let at_call = if self.at_call_live.as_deref() == Some(&*name.val) {
@@ -24656,7 +24669,7 @@ impl<'a> Body<'a> {
             ));
         }
         let mut out = format!("func_{}", name.val);
-        let mut implicit_args: Vec<String> = Vec::new();
+        let mut implicit_args: Vec<(String, String)> = Vec::new();
         // Read scalar arguments before lending fields: `f(&s->a, s->n)`
         // must read `n` while the enclosing object is still whole.
         let mut values = HashMap::new();
@@ -24979,17 +24992,16 @@ impl<'a> Body<'a> {
                 && let Some(slot) = self.slots.iter().find(|s| s.addr == v)
                 && let Some(value) = &slot.array_value
             {
+                let pn = params.get(i).cloned().unwrap_or_default();
                 if const_args.get(i) == Some(&true) {
-                    implicit_args.push("#1.0R".to_string());
+                    implicit_args.push((format!("perm_{}", pn), "#1.0R".to_string()));
                 }
-                if retyped {
-                    implicit_args.push(format!(
-                        "#(hide (seq_map FStar.Int.Cast.int8_to_uint8 {}))",
-                        value
-                    ));
+                let v = if retyped {
+                    format!("#(hide (seq_map FStar.Int.Cast.int8_to_uint8 {}))", value)
                 } else {
-                    implicit_args.push(format!("#(hide {})", value));
-                }
+                    format!("#(hide {})", value)
+                };
+                implicit_args.push((format!("val_{}", pn), v));
             }
             arg_terms.push(v.clone());
             out += &format!(" {}", v);
@@ -25007,18 +25019,22 @@ impl<'a> Body<'a> {
         if nested_witness && self.fp_witness.is_some() {
             return Err("the nested call did not consume its `$witness`".into());
         }
+        // Implicits apply positionally, and the callee's are not grouped by
+        // parameter: a struct pointer's value binder may come before an
+        // array's. So each one is placed by name, with `#_` for the ones in
+        // between that are left to inference.
+        let mut imps: Vec<String> = vec!["#_".to_string(); implicits.len()];
+        for (b, a) in implicit_args {
+            let Some(k) = implicits.iter().position(|x| *x == b) else {
+                return Err(format!(
+                    "internal: `{}` has no implicit `{}` for an array argument",
+                    name.val, b
+                ));
+            };
+            imps[k] = a;
+        }
         if let Some(w) = witness {
             let n = ghost_args.len();
-            let mut imps: Vec<String> = vec!["#_".to_string(); implicits.len()];
-            for (k, a) in implicit_args.into_iter().enumerate() {
-                if k >= imps.len() || ghost_args.contains(&implicits[k]) {
-                    return Err(format!(
-                        "a `$witness` before a call to `{}` with an array argument",
-                        name.val
-                    ));
-                }
-                imps[k] = a;
-            }
             for (i, g) in ghost_args.iter().enumerate() {
                 let Some(k) = implicits.iter().position(|x| x == g) else {
                     continue;
@@ -25033,12 +25049,11 @@ impl<'a> Body<'a> {
                     _ => format!("#(hide (Mktuple{}?._{} (reveal ({}))))", n, i + 1, w),
                 };
             }
-            while imps.last().is_some_and(|i| i == "#_") {
-                imps.pop();
-            }
-            implicit_args = imps;
         }
-        for a in implicit_args {
+        while imps.last().is_some_and(|i| i == "#_") {
+            imps.pop();
+        }
+        for a in imps {
             out += &format!(" {}", a);
         }
         // A callee that was handed a pointer may have made a different member
