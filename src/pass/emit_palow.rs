@@ -29464,8 +29464,10 @@ impl<'a> Body<'a> {
                 let entry_uninit = self.asserted_uninit.clone();
                 let entry_inits: Vec<bool> = self.slots.iter().map(|s| s.init).collect();
                 let entry_blocks = self.blocks.clone();
+                let entry_freed = self.consumed_freed.clone();
                 let restore = |b: &mut Self| {
                     b.blocks = entry_blocks.clone();
+                    b.consumed_freed = entry_freed.clone();
                     b.out_params = entry_out.clone();
                     b.asserted_uninit = entry_uninit.clone();
                     for (slot, init) in b.slots.iter_mut().zip(&entry_inits) {
@@ -29474,6 +29476,9 @@ impl<'a> Body<'a> {
                 };
 
                 let mut arms: Vec<(String, BranchResult)> = Vec::new();
+                // What a case freed is freed after the `switch` only if the
+                // case goes on to it.
+                let mut freed_after: HashSet<String> = entry_freed.clone();
                 for br in branches.iter() {
                     for p in br.patterns.iter() {
                         let lit = match &strip_vattr(p).val {
@@ -29488,10 +29493,16 @@ impl<'a> Body<'a> {
                         };
                         restore(self);
                         arms.push((format!("({})", lit), self.branch(&br.body)?));
+                        if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
+                            freed_after.extend(self.consumed_freed.drain());
+                        }
                     }
                 }
                 restore(self);
                 arms.push(("_".to_string(), self.branch(default_branch)?));
+                if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
+                    freed_after.extend(self.consumed_freed.drain());
+                }
 
                 // Every arm has to leave the same state behind, or there is no
                 // join. The `default` arm is the one C always has, so it is
@@ -29516,6 +29527,7 @@ impl<'a> Body<'a> {
                     );
                 }
                 restore(self);
+                self.consumed_freed = freed_after;
                 self.out_params = outs;
                 self.asserted_uninit = last.asserted_uninit.clone();
                 self.asserted_pieces = last.asserted_pieces.clone();
@@ -30153,6 +30165,7 @@ impl<'a> Body<'a> {
                 let entry_uninit = self.asserted_uninit.clone();
                 let entry_inits: Vec<bool> = self.slots.iter().map(|s| s.init).collect();
                 let entry_blocks = self.blocks.clone();
+                let entry_freed = self.consumed_freed.clone();
                 let live_then = matches!(nt, Some((_, false)));
                 if let Some((i, _)) = nt {
                     self.mark_checked(i, live_then);
@@ -30176,6 +30189,7 @@ impl<'a> Body<'a> {
                 let mut then = then?;
                 let then_blocks = self.blocks.clone();
                 self.blocks = entry_blocks.clone();
+                let then_freed = std::mem::replace(&mut self.consumed_freed, entry_freed);
                 self.out_params = entry_out.clone();
                 self.asserted_uninit = entry_uninit;
                 for (slot, init) in self.slots.iter_mut().zip(&entry_inits) {
@@ -30245,6 +30259,13 @@ impl<'a> Body<'a> {
                 }
                 let els_blocks = self.blocks.clone();
                 self.blocks = entry_blocks;
+                // A consumed parameter freed on a path that does not come
+                // back is not freed on the one that does.
+                match (then.diverged || then.returned, els.diverged || els.returned) {
+                    (true, false) => {}
+                    (false, true) => self.consumed_freed = then_freed,
+                    _ => self.consumed_freed.extend(then_freed),
+                }
                 // An arm that does not come back has no state to join. What
                 // holds after the `if` is what the other arm left -- which is
                 // what makes `if (!p) abort();` a null check rather than a
@@ -30742,6 +30763,7 @@ impl<'a> Body<'a> {
                     };
                     let live_then = matches!(nt, Some((_, false)));
                     let entry_blocks = self.blocks.clone();
+                    let entry_freed = self.consumed_freed.clone();
                     if let Some((i, _)) = nt {
                         self.mark_checked(i, live_then);
                     }
@@ -30793,6 +30815,7 @@ impl<'a> Body<'a> {
                     };
                     close(self, pt_live_then, &mut then_lines);
                     self.blocks = entry_blocks.clone();
+                    self.consumed_freed = entry_freed.clone();
                     if let Some((i, _)) = nt {
                         self.mark_checked(i, !live_then);
                     }
@@ -30807,6 +30830,7 @@ impl<'a> Body<'a> {
                     };
                     close(self, !pt_live_then, &mut else_lines);
                     self.blocks = entry_blocks;
+                    self.consumed_freed = entry_freed;
                     let then_lines: Vec<String> = then_pre.into_iter().chain(then_lines).collect();
                     let else_lines: Vec<String> = else_pre.into_iter().chain(else_lines).collect();
                     if then_val != else_val && !then_diverged && !else_diverged {
