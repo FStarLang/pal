@@ -3216,6 +3216,9 @@ struct FnSurface {
     self_rec: bool,
 }
 
+/// The placeholder `OwnedParam::refine` writes its value as.
+const REFINE_THIS: &str = "__pal_refine_this__";
+
 /// One parameter's pointee ownership, in the form a loop invariant needs: the
 /// C name of the parameter, the F* type of the value, and the points-to less
 /// its final value argument.
@@ -3238,6 +3241,12 @@ struct OwnedParam {
     /// array's sequence states it again, or the refinement would be lost on
     /// the first iteration.
     elem_refine: Option<String>,
+    /// The pure `_refine` clauses on a single-object pointee, each written
+    /// about `REFINE_THIS`. A frame that rebinds the value -- a loop
+    /// invariant, the join of an `if` -- states them again of its binder:
+    /// Pulse keeps a fact about the entry value only as a hypothesis, and an
+    /// arm that calls a function hands back a fresh value it says nothing of.
+    refine: Vec<String>,
     /// A `const` pointee, which nothing in the body can change.
     fixed: bool,
     /// The deep half of the ownership, for a pointee with owned pointer
@@ -6755,6 +6764,7 @@ fn emit_fn(
                             uninit: Some(format!("{}_pts_to_uninit {}", pn, pname)),
                             entry: String::new(),
                             elem_refine: None,
+                            refine: Vec::new(),
                             fixed: false,
                             own: None,
                         });
@@ -6854,6 +6864,7 @@ fn emit_fn(
                         uninit: Some(format!("{}_pts_to_uninit {}", pn, pname)),
                         entry: String::new(),
                         elem_refine: None,
+                        refine: Vec::new(),
                         fixed: false,
                         own: None,
                     });
@@ -6908,6 +6919,7 @@ fn emit_fn(
                     uninit: None,
                     entry: format!("(reveal {})", vname),
                     elem_refine: elem_refine.clone(),
+                    refine: Vec::new(),
                     fixed: true,
                     own: own_info
                         .as_ref()
@@ -6943,6 +6955,7 @@ fn emit_fn(
                     uninit: None,
                     entry: format!("(reveal {})", vname),
                     elem_refine: elem_refine.clone(),
+                    refine: Vec::new(),
                     fixed: false,
                     own: own_info
                         .as_ref()
@@ -7000,6 +7013,7 @@ fn emit_fn(
                     uninit: None,
                     entry: format!("(reveal {})", vname),
                     elem_refine: elem_refine.clone(),
+                    refine: Vec::new(),
                     fixed: false,
                     own: own_info
                         .as_ref()
@@ -8239,6 +8253,37 @@ fn emit_fn(
             own_post = refine_own(When::Post)?;
             Ok((pre, post))
         });
+    for o in owned.iter_mut() {
+        if o.fixed || spec.arrays.contains(&o.base) || null_wrap.contains_key(&o.base) {
+            continue;
+        }
+        for (base, ty, p) in &refines_struct {
+            if *base != o.base || refine_states_own(tds, p) {
+                continue;
+            }
+            let t = with_this(
+                base,
+                Some((REFINE_THIS, None, false)),
+                ty,
+                p,
+                When::Pre,
+                false,
+                None,
+                &[],
+                &|sp: &Spec, w| {
+                    let t = sp.prop(p, w)?;
+                    if sp.guards.borrow().is_empty() {
+                        Ok(t)
+                    } else {
+                        Err(String::new())
+                    }
+                },
+            );
+            if let Ok(t) = t {
+                o.refine.push(t);
+            }
+        }
+    }
     let (pre_props, post_props, contract_ok, dropped) = match contract {
         Ok((pre, post)) if slprop_err.is_none() && value_err.is_none() => {
             req.extend(own_pre.iter().cloned());
@@ -27494,6 +27539,9 @@ impl<'a> Body<'a> {
             if let Some(r) = &o.elem_refine {
                 owns.push(format!("pure (seq_forall {} {})", r, b));
             }
+            for r in &o.refine {
+                owns.push(format!("pure ({})", r.replace(REFINE_THIS, &b)));
+            }
             // A write through the model replaces an element and never the
             // length, so an array a loop only writes to keeps the length it
             // had on entry. A call could hand back a sequence of any length
@@ -30260,9 +30308,38 @@ impl<'a> Body<'a> {
                     let j = self.frame_slprop(ensures, "an `if`", "    ");
                     self.join_written = None;
                     Some(j?)
+                } else if !states_own && source_contract.is_none() {
+                    // Pulse joins a fact about a value one arm keeps and the
+                    // other replaces -- a refined parameter handed to a call
+                    // -- as a fact that holds only when the condition does.
+                    // The parameter's `_refine` holds on both paths, so the
+                    // join says so; when the frame cannot be stated, the old
+                    // join is no worse than it was.
+                    let mut t = Touched::default();
+                    touch_stmts(then_branch, &mut t);
+                    touch_stmts(else_branch, &mut t);
+                    let refined = self.owned.iter().any(|o| {
+                        !o.refine.is_empty()
+                            && t.vars.contains(&o.base)
+                            && (!t.calls.is_empty() || t.written.contains(&o.base))
+                    });
+                    if refined {
+                        let before = self.lines.len();
+                        self.join_written = Some(t.written);
+                        let j = self.frame_slprop(&Vec::new(), "an `if`", "    ");
+                        self.join_written = None;
+                        self.frame_slots.clear();
+                        if j.is_err() {
+                            self.lines.truncate(before);
+                        }
+                        j.ok()
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
+                let pure_join = pure_join || join.is_some();
                 self.lines.push(format!("if ({})", c));
                 if let Some(contract) = &source_contract {
                     self.lines.push(format!("  {contract}"));
