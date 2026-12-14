@@ -10,3 +10,4 @@ pub mod merge;
 pub mod normalize_casts;
 pub mod prune;
 pub mod restructure_goto;
+pub mod scope_names;
