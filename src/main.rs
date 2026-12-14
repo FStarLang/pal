@@ -435,6 +435,12 @@ fn main() {
     }
 
     let t = Instant::now();
+    pass::scope_names::scope_names(&mut combined_tu);
+    if cli.time_passes {
+        eprintln!("  scope_names: {:.3}s", t.elapsed().as_secs_f64());
+    }
+
+    let t = Instant::now();
     pass::restructure_goto::restructure_goto(&mut diags, &mut combined_tu);
     if cli.time_passes {
         eprintln!("  restructure_goto: {:.3}s", t.elapsed().as_secs_f64());

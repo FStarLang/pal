@@ -194,7 +194,7 @@ fn rename_shadowed_expr(
     }
 }
 
-fn rename_expr_in_place(expr: &mut Expr, renames: &HashMap<Rc<str>, Rc<Ident>>) {
+pub(crate) fn rename_expr_in_place(expr: &mut Expr, renames: &HashMap<Rc<str>, Rc<Ident>>) {
     match &mut expr.val {
         ExprT::Var(name) => {
             if let Some(new_name) = renames.get(&name.val) {
@@ -297,7 +297,10 @@ fn rename_expr_in_place(expr: &mut Expr, renames: &HashMap<Rc<str>, Rc<Ident>>) 
     }
 }
 
-fn rename_inline_pulse_in_place(code: &mut InlinePulseCode, renames: &HashMap<Rc<str>, Rc<Ident>>) {
+pub(crate) fn rename_inline_pulse_in_place(
+    code: &mut InlinePulseCode,
+    renames: &HashMap<Rc<str>, Rc<Ident>>,
+) {
     for token in &mut code.tokens {
         match token {
             InlinePulseToken::RValueAntiquot { expr, .. }
@@ -315,7 +318,7 @@ fn rename_inline_pulse_in_place(code: &mut InlinePulseCode, renames: &HashMap<Rc
     }
 }
 
-fn rename_type_in_place(ty: &mut Type, renames: &HashMap<Rc<str>, Rc<Ident>>) {
+pub(crate) fn rename_type_in_place(ty: &mut Type, renames: &HashMap<Rc<str>, Rc<Ident>>) {
     match &mut ty.val {
         TypeT::Pointer(inner, _)
         | TypeT::FixedArray(inner, _)
