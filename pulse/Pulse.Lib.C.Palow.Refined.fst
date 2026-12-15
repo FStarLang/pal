@@ -1,0 +1,35 @@
+module Pulse.Lib.C.Palow.Refined
+
+#lang-pulse
+open Pulse
+open Pulse.Lib.C.Palow.Ptr
+
+let refined_pts #a pts r x q v = pts x q v ** pure (r v)
+
+ghost fn refined_fold
+  (#a: Type0)
+  (pts: ptr -> perm -> a -> slprop)
+  (r: a -> prop)
+  (x: ptr)
+  (#q: perm)
+  (#v: a)
+  requires pts x q v
+  requires pure (r v)
+  ensures  refined_pts pts r x q v
+{
+  fold (refined_pts pts r x q v);
+}
+
+ghost fn refined_unfold
+  (#a: Type0)
+  (pts: ptr -> perm -> a -> slprop)
+  (r: a -> prop)
+  (x: ptr)
+  (#q: perm)
+  (#v: a)
+  requires refined_pts pts r x q v
+  ensures  pts x q v
+  ensures  pure (r v)
+{
+  unfold (refined_pts pts r x q v);
+}

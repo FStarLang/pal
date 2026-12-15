@@ -3216,6 +3216,9 @@ struct FnSurface {
     self_rec: bool,
 }
 
+/// The placeholder `OwnedParam::refine` writes its value as.
+const REFINE_THIS: &str = "__pal_refine_this__";
+
 /// One parameter's pointee ownership, in the form a loop invariant needs: the
 /// C name of the parameter, the F* type of the value, and the points-to less
 /// its final value argument.
@@ -3238,6 +3241,15 @@ struct OwnedParam {
     /// array's sequence states it again, or the refinement would be lost on
     /// the first iteration.
     elem_refine: Option<String>,
+    /// The pure `_refine` clauses on a single-object pointee, each written
+    /// about `REFINE_THIS`. A frame that rebinds the value -- a loop
+    /// invariant, the join of an `if` -- states them again of its binder:
+    /// Pulse keeps a fact about the entry value only as a hypothesis, and an
+    /// arm that calls a function hands back a fresh value it says nothing of.
+    refine: Vec<String>,
+    /// For a single object, its points-to's predicate and pointer:
+    /// `refined_fold` takes them apart.
+    single: Option<(String, String)>,
     /// A `const` pointee, which nothing in the body can change.
     fixed: bool,
     /// The deep half of the ownership, for a pointee with owned pointer
@@ -6642,6 +6654,8 @@ fn emit_fn(
         // same terms as the struct itself: inside the guard, at the value the
         // guard's points-to is at.
         let raw_pts_to: Rc<dyn Fn(&str, &str) -> String> = Rc::from(pts_to);
+        let single = (extent(tds, &arg.ty) == Some(Extent::One) && !null_guard)
+            .then(|| (format!("{}_pts_to", pn), pname.clone()));
         let guarded_deep = |perm: &str, v: &str, o: &str| -> String {
             let (sn, _) = own_info.as_ref().unwrap();
             format!(
@@ -6755,6 +6769,8 @@ fn emit_fn(
                             uninit: Some(format!("{}_pts_to_uninit {}", pn, pname)),
                             entry: String::new(),
                             elem_refine: None,
+                            refine: Vec::new(),
+                            single: None,
                             fixed: false,
                             own: None,
                         });
@@ -6854,6 +6870,8 @@ fn emit_fn(
                         uninit: Some(format!("{}_pts_to_uninit {}", pn, pname)),
                         entry: String::new(),
                         elem_refine: None,
+                        refine: Vec::new(),
+                        single: None,
                         fixed: false,
                         own: None,
                     });
@@ -6908,6 +6926,8 @@ fn emit_fn(
                     uninit: None,
                     entry: format!("(reveal {})", vname),
                     elem_refine: elem_refine.clone(),
+                    refine: Vec::new(),
+                    single: single.clone(),
                     fixed: true,
                     own: own_info
                         .as_ref()
@@ -6943,6 +6963,8 @@ fn emit_fn(
                     uninit: None,
                     entry: format!("(reveal {})", vname),
                     elem_refine: elem_refine.clone(),
+                    refine: Vec::new(),
+                    single: single.clone(),
                     fixed: false,
                     own: own_info
                         .as_ref()
@@ -7000,6 +7022,8 @@ fn emit_fn(
                     uninit: None,
                     entry: format!("(reveal {})", vname),
                     elem_refine: elem_refine.clone(),
+                    refine: Vec::new(),
+                    single: single.clone(),
                     fixed: false,
                     own: own_info
                         .as_ref()
@@ -8239,6 +8263,37 @@ fn emit_fn(
             own_post = refine_own(When::Post)?;
             Ok((pre, post))
         });
+    for o in owned.iter_mut() {
+        if o.fixed || spec.arrays.contains(&o.base) || null_wrap.contains_key(&o.base) {
+            continue;
+        }
+        for (base, ty, p) in &refines_struct {
+            if *base != o.base || refine_states_own(tds, p) {
+                continue;
+            }
+            let t = with_this(
+                base,
+                Some((REFINE_THIS, None, false)),
+                ty,
+                p,
+                When::Pre,
+                false,
+                None,
+                &[],
+                &|sp: &Spec, w| {
+                    let t = sp.prop(p, w)?;
+                    if sp.guards.borrow().is_empty() {
+                        Ok(t)
+                    } else {
+                        Err(String::new())
+                    }
+                },
+            );
+            if let Ok(t) = t {
+                o.refine.push(t);
+            }
+        }
+    }
     let (pre_props, post_props, contract_ok, dropped) = match contract {
         Ok((pre, post)) if slprop_err.is_none() && value_err.is_none() => {
             req.extend(own_pre.iter().cloned());
@@ -16320,6 +16375,7 @@ open Pulse.Lib.C.Palow.Alloc\n\
 open Pulse.Lib.C.Palow.FnPtr\n\
 open Pulse.Lib.C.Palow.Expose\n\
 open Pulse.Lib.C.Palow.Empty\n\
+open Pulse.Lib.C.Palow.Refined\n\
 module Seq = FStar.Seq\n\
 module Bits = Pulse.Lib.C.Palow.Bits\n\
 module ET = Pulse.Lib.C.Palow.Etype\n\
@@ -17470,6 +17526,45 @@ struct ArrayParam {
     /// the function's own `_requires`; a block allocated in this body has the
     /// length written into the sequence it was claimed at.
     known_len: bool,
+}
+
+/// Whether control leaves the end of this statement list by a jump --
+/// `break`, `continue`, `goto`, `return` -- rather than falling off it:
+/// `None` when that depends on more than the list's shape says.
+fn ends_in_jump(body: &Stmts) -> Option<bool> {
+    fn has_jump(body: &[Rc<Stmt>]) -> bool {
+        body.iter().any(|s| match &s.val {
+            StmtT::Break | StmtT::Continue | StmtT::Goto(_) | StmtT::Return(_) => true,
+            StmtT::If {
+                then_branch,
+                else_branch,
+                ..
+            } => has_jump(then_branch) || has_jump(else_branch),
+            StmtT::Match {
+                branches,
+                default_branch,
+                ..
+            } => branches.iter().any(|b| has_jump(&b.body)) || has_jump(default_branch),
+            StmtT::While { body, .. } | StmtT::GotoBlock { body, .. } => has_jump(body),
+            _ => false,
+        })
+    }
+    match body.last().map(|s| &s.val) {
+        None => Some(false),
+        Some(StmtT::Break | StmtT::Continue | StmtT::Goto(_) | StmtT::Return(_)) => Some(true),
+        Some(StmtT::If {
+            then_branch,
+            else_branch,
+            ..
+        }) => Some(ends_in_jump(then_branch)? && ends_in_jump(else_branch)?),
+        Some(StmtT::Label { .. }) => None,
+        Some(StmtT::Match { .. } | StmtT::While { .. } | StmtT::GotoBlock { .. })
+            if has_jump(std::slice::from_ref(body.last().unwrap())) =>
+        {
+            None
+        }
+        Some(_) => Some(false),
+    }
 }
 
 /// Whether a `break` in this statement list leaves *this* loop. A nested
@@ -27671,6 +27766,9 @@ impl<'a> Body<'a> {
             if let Some(r) = &o.elem_refine {
                 owns.push(format!("pure (seq_forall {} {})", r, b));
             }
+            for r in &o.refine {
+                owns.push(format!("pure ({})", r.replace(REFINE_THIS, &b)));
+            }
             // A write through the model replaces an element and never the
             // length, so an array a loop only writes to keeps the length it
             // had on entry. A call could hand back a sequence of any length
@@ -30461,6 +30559,57 @@ impl<'a> Body<'a> {
                 } else {
                     None
                 };
+                // Pulse joins a fact about a value one arm keeps and the other
+                // replaces -- a refined parameter handed to a call -- as a fact
+                // that holds only when the condition does, and keeps a fact
+                // about a value an arm computed only under that arm's
+                // condition. The parameter's `_refine` holds on both paths, so
+                // each arm that reaches the join packs it into the points-to
+                // (`refined_fold`), which the join matches like any other, and
+                // it is unpacked after. Nothing else about the join changes,
+                // which an `ensures` on the `if` could not promise.
+                let reaches = |arm: &BranchResult, body: &Stmts| {
+                    ends_in_jump(body).map(|j| !(j || arm.returned || arm.diverged))
+                };
+                let reach = (reaches(&then, then_branch), reaches(&els, else_branch));
+                let mut refolds: Vec<(String, String)> = Vec::new();
+                if join.is_none()
+                    && let (Some(then_reaches), Some(else_reaches)) = reach
+                    && (then_reaches || else_reaches)
+                    && !states_own
+                    && source_contract.is_none()
+                {
+                    let mut t = Touched::default();
+                    touch_stmts(then_branch, &mut t);
+                    touch_stmts(else_branch, &mut t);
+                    for o in self.owned.iter() {
+                        if o.refine.is_empty()
+                            || !t.vars.contains(&o.base)
+                            || (t.calls.is_empty() && !t.written.contains(&o.base))
+                        {
+                            continue;
+                        }
+                        let Some((pts, ptr)) = &o.single else {
+                            continue;
+                        };
+                        let v = "refine_v";
+                        let props: Vec<String> =
+                            o.refine.iter().map(|r| r.replace(REFINE_THIS, v)).collect();
+                        let r = format!("(fun ({}: {}) -> {})", v, o.vty, props.join(r" /\ "));
+                        refolds.push((
+                            format!("refined_fold {} {} {};", pts, r, ptr),
+                            format!("refined_unfold {} {} {};", pts, r, ptr),
+                        ));
+                    }
+                }
+                let mut then = then;
+                let mut els = els;
+                for (arm, reaches) in [(&mut then, reach.0), (&mut els, reach.1)] {
+                    if reaches == Some(true) {
+                        arm.lines.extend(refolds.iter().map(|(f, _)| f.clone()));
+                    }
+                }
+                let pure_join = pure_join || join.is_some();
                 self.lines.push(format!("if ({})", c));
                 if let Some(contract) = &source_contract {
                     self.lines.push(format!("  {contract}"));
@@ -30508,6 +30657,7 @@ impl<'a> Body<'a> {
                 self.lines.extend(else_pre.iter().map(|l| indent(l)));
                 self.lines.extend(els.lines.iter().map(|l| indent(l)));
                 self.lines.push("};".to_string());
+                self.lines.extend(refolds.into_iter().map(|(_, u)| u));
                 // Pulse refuses an annotated `if` in tail position under an
                 // expected postcondition -- the end of an enclosing annotated
                 // `if`'s arm, or of a loop body -- as two postconditions for

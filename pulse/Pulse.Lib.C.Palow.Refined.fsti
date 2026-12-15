@@ -1,0 +1,52 @@
+module Pulse.Lib.C.Palow.Refined
+
+(* ---------------------------------------------------------------------------
+   A points-to that carries a fact about its value across the join of an `if`.
+
+   Pulse joins two arms by matching points-tos on their `@@@mkey` pointer and
+   turning a differing value into one that depends on the condition. A pure
+   fact about that value is not matched: an arm-local fact survives only
+   guarded by its arm's condition, and a fact about the value an arm left
+   alone only as a hypothesis about the entry value. So a struct's `_refine`,
+   true on both paths, comes out of a join true on neither.
+
+   `refined_pts` puts the fact inside a keyed predicate. Each arm folds it
+   before the join and the code after the `if` unfolds it, and the fact is
+   then about whatever value the join chose. It is abstract so that Pulse
+   matches it rather than unfolding it.
+   --------------------------------------------------------------------------- *)
+
+#lang-pulse
+open Pulse
+open Pulse.Lib.C.Palow.Ptr
+
+val refined_pts
+  (#a: Type0)
+  (pts: ptr -> perm -> a -> slprop)
+  (r: a -> prop)
+  ([@@@mkey] x: ptr)
+  (q: perm)
+  (v: a)
+  : slprop
+
+ghost fn refined_fold
+  (#a: Type0)
+  (pts: ptr -> perm -> a -> slprop)
+  (r: a -> prop)
+  (x: ptr)
+  (#q: perm)
+  (#v: a)
+  requires pts x q v
+  requires pure (r v)
+  ensures  refined_pts pts r x q v
+
+ghost fn refined_unfold
+  (#a: Type0)
+  (pts: ptr -> perm -> a -> slprop)
+  (r: a -> prop)
+  (x: ptr)
+  (#q: perm)
+  (#v: a)
+  requires refined_pts pts r x q v
+  ensures  pts x q v
+  ensures  pure (r v)
