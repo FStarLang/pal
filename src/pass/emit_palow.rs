@@ -10449,12 +10449,7 @@ fn emit_overlay_own(tds: &Typedefs, name: &str) -> String {
     let owned: Vec<&str> = tds.structs[&o.sn]
         .fields
         .iter()
-        .filter(|f| {
-            tds.structs[&o.sn]
-                .own
-                .iter()
-                .any(|i| i.at.contains(&format!("(x).fld_{})", f.name)))
-        })
+        .filter(|f| tds.structs[&o.sn].own.iter().any(|i| i.reads(&f.name)))
         .map(|f| &*f.name)
         .collect();
     let rw: String = owned
@@ -10561,11 +10556,7 @@ fn overlay_union_own(
     let reads = si
         .fields
         .iter()
-        .filter(|f| {
-            si.own
-                .iter()
-                .any(|i| i.at.contains(&format!("(x).fld_{})", f.name)))
-        })
+        .filter(|f| si.own.iter().any(|i| i.reads(&f.name)))
         .map(|f| (f.offset, f.offset + f.size))
         .collect();
     let mut ptrs = Vec::new();
@@ -11478,6 +11469,9 @@ struct OwnItem {
     at: String,
     /// Embedded values contribute `_own`, not a second claim on their bytes.
     embedded: bool,
+    /// The field of the struct `x` that `at` reads, when it reads one: the
+    /// first link of a chain does, the later ones read the spec record.
+    field: Option<String>,
     /// The element size, when the field is an `_array` pointer and what it
     /// owns is therefore an extent rather than one object.
     ///
@@ -11495,6 +11489,12 @@ struct OwnItem {
 }
 
 impl OwnItem {
+    /// Whether the predicate reads field `f` of the struct, so that writing
+    /// `f` changes what the ownership is about.
+    fn reads(&self, f: &str) -> bool {
+        self.field.as_deref() == Some(f)
+    }
+
     /// The same item at a different address, which the gather needs: its
     /// ghost binders stand where the spec record's fields do.
     fn at(&self, at: String) -> OwnItem {
@@ -11546,7 +11546,14 @@ fn owned_pointer<'a>(tds: &'a Typedefs, ty: &'a Type) -> Option<&'a Rc<Type>> {
 /// because following that would need the pointee's module -- which for a
 /// mutually recursive pair does not exist yet -- and would make a
 /// self-referential struct's predicate infinite.
-fn own_chain(tds: &Typedefs, at: String, name: String, ty: &Type, out: &mut Vec<OwnItem>) {
+fn own_chain(
+    tds: &Typedefs,
+    at: String,
+    field: Option<String>,
+    name: String,
+    ty: &Type,
+    out: &mut Vec<OwnItem>,
+) {
     let (Some(pn), Some(fty)) = (palow_name(tds, ty), fstar_type(tds, ty)) else {
         return;
     };
@@ -11556,6 +11563,7 @@ fn own_chain(tds: &Typedefs, at: String, name: String, ty: &Type, out: &mut Vec<
         pn,
         at,
         embedded: false,
+        field,
         esize: None,
         inv: owned_target_inv(tds, ty),
     });
@@ -11564,6 +11572,7 @@ fn own_chain(tds: &Typedefs, at: String, name: String, ty: &Type, out: &mut Vec<
         own_chain(
             tds,
             format!("((s).own_{})", name),
+            None,
             format!("{}_1", name),
             &to,
             out,
@@ -11597,6 +11606,7 @@ fn collect_own_items(tds: &Typedefs, si: &StructInfo, self_name: &str) -> Vec<Ow
                 pn,
                 at: format!("((x).fld_{})", f.name),
                 embedded: false,
+                field: Some(f.name.clone()),
                 esize: Some(es),
                 inv: f.inv.clone(),
             });
@@ -11621,6 +11631,7 @@ fn collect_own_items(tds: &Typedefs, si: &StructInfo, self_name: &str) -> Vec<Ow
                 pn,
                 at: format!("((x).fld_{})", f.name),
                 embedded: true,
+                field: Some(f.name.clone()),
                 esize: None,
                 inv: None,
             });
@@ -11640,6 +11651,7 @@ fn collect_own_items(tds: &Typedefs, si: &StructInfo, self_name: &str) -> Vec<Ow
         own_chain(
             tds,
             format!("((x).fld_{})", f.name),
+            Some(f.name.clone()),
             f.name.clone(),
             &to,
             &mut out,
@@ -11749,11 +11761,7 @@ fn emit_struct_own(tds: &Typedefs, name: &str) -> String {
         .fields
         .iter()
         .map(|f| f.name.as_str())
-        .filter(|f| {
-            items
-                .iter()
-                .any(|i| i.at.contains(&format!("(x).fld_{})", f)))
-        })
+        .filter(|f| items.iter().any(|i| i.reads(f)))
         .collect();
     let same = if read.is_empty() {
         "True".to_string()
@@ -18135,10 +18143,7 @@ impl<'a> Body<'a> {
         };
         let mut out = Vec::new();
         for item in &si.own {
-            if item.embedded
-                || item.esize.is_some()
-                || item.at != format!("((x).fld_{})", item.name)
-            {
+            if item.embedded || item.esize.is_some() || !item.reads(&item.name) {
                 continue;
             }
             let Some(f) = si.fields.iter().find(|f| f.name == item.name) else {
@@ -18366,6 +18371,35 @@ impl<'a> Body<'a> {
         let ExprT::Member(base, f) = &strip_vattr(lhs).val else {
             return None;
         };
+        // `o->i.n`, with `i` an embedded struct whose ownership `o`'s holds:
+        // the follow above moves only `o`'s own record, which reads all of
+        // `i`. Unfolding the ownership down to `i` for the statement instead
+        // lets `close_own` fold it back at the value then in memory, which
+        // holds as long as `n` is not a field `i`'s ownership reads.
+        let place = self.unalias_place(lhs);
+        if let ExprT::Member(base, f) = &strip_vattr(&place).val
+            && let Some(path) = self.own_path(base)
+            && !path.fields.is_empty()
+            && path.union.is_none()
+        {
+            if !self
+                .own_items_of(path.struct_name())
+                .iter()
+                .any(|i| i.reads(&f.val))
+            {
+                let mark = (
+                    self.lines.len(),
+                    self.own_open.len(),
+                    self.pending_close.len(),
+                );
+                if self.open_own_path(&path).is_err() {
+                    self.lines.truncate(mark.0);
+                    self.own_open.truncate(mark.1);
+                    self.pending_close.truncate(mark.2);
+                }
+            }
+            return None;
+        }
         let ExprT::Deref(root) = &strip_vattr(base).val else {
             return None;
         };
@@ -18381,8 +18415,7 @@ impl<'a> Body<'a> {
             return None;
         };
         let items = self.own_items_of(&n.val);
-        let read = format!("(x).fld_{})", f.val);
-        if items.is_empty() || items.iter().any(|i| i.at.contains(&read)) {
+        if items.is_empty() || items.iter().any(|i| i.reads(&f.val)) {
             return None;
         }
         // While the ownership is scattered for this statement it is gathered
