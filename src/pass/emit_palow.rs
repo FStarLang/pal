@@ -24812,6 +24812,7 @@ impl<'a> Body<'a> {
             // the same unfocus a write through the field would use -- the
             // callee may have changed the elements, which is exactly what the
             // implicit value argument is for.
+            let mut inline_arg: Option<String> = None;
             if arr_args.get(i) == Some(&true)
                 && outs.get(i) != Some(&true)
                 && let ExprT::Member(base, f) = &strip_casts(a).val
@@ -24819,18 +24820,23 @@ impl<'a> Body<'a> {
                 && matches!(peel(self.tds, &aty).val, TypeT::FixedArray(..))
             {
                 let (sn, _) = self.struct_of(base)?;
-                // The struct itself may have to be opened first -- an entry
-                // of a constant table is acquired -- and that is given back
-                // after the field is.
-                let (at, _, close) = if self.global_root(base) {
-                    self.base_addr(base, true)?
-                } else {
-                    (self.addr_only(base)?, Vec::new(), Vec::new())
-                };
+                // The struct itself may have to be opened first -- an array
+                // element is focused, a nested struct field is focused out of
+                // its parent, an entry of a constant table is acquired -- and
+                // that is given back after the field is.
+                let mark = self.pending_close.len();
+                let (at, _, close) = self.base_addr(base, true)?;
+                // The argument is the field's address in the base just
+                // opened, so translating it does not open the base again. A
+                // global's argument already names the acquired entry.
+                if !self.global_root(base) {
+                    inline_arg = Some(format!("({} +! {}_offsetof_{})", at, sn, f.val));
+                }
                 self.lines.push(format!("{}_focus_{} {};", sn, f.val, at));
-                self.pending_close
-                    .push(format!("{}_unfocus_{} {};", sn, f.val, at));
-                self.pending_close.extend(close);
+                self.pending_close.splice(
+                    mark..mark,
+                    std::iter::once(format!("{}_unfocus_{} {};", sn, f.val, at)).chain(close),
+                );
             }
             // An array field decayed into a parameter that is not `_array`
             // is the address of its first element, and a one-object pointer
@@ -24866,7 +24872,9 @@ impl<'a> Body<'a> {
                 continue;
             }
             let close_mark = self.pending_close.len();
-            let v = if outs.get(i) == Some(&true) {
+            let v = if let Some(v) = inline_arg {
+                v
+            } else if outs.get(i) == Some(&true) {
                 self.out_arg(a)?
             } else if is_literal(a)
                 && arr_args.get(i) == Some(&true)
