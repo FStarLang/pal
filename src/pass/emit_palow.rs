@@ -28186,17 +28186,8 @@ impl<'a> Body<'a> {
                     self.rest(std::slice::from_ref(s))?;
                     break;
                 }
-                if k + 1 == folded.len()
-                    && let StmtT::If {
-                        then_branch,
-                        else_branch,
-                        ensures,
-                        ..
-                    } = &s.val
-                    && ensures.is_empty()
-                    && exits(then_branch) != exits(else_branch)
-                {
-                    tail_if = Some((self.lines.len(), !exits(then_branch)));
+                if k + 1 == folded.len() {
+                    tail_if = tail_if_arms(s).map(|arms| (self.lines.len(), arms));
                 }
                 self.env.push_stmt(s);
                 self.stmt(s)?;
@@ -28227,20 +28218,14 @@ impl<'a> Body<'a> {
                 self.slots.extend(body_slots);
                 self.env = body_env;
             }
-            // The arm that leaves has released all of this already, so it
-            // goes at the end of the other arm. The `if` is then the body's
-            // last statement, which Pulse checks arm by arm against the
-            // invariant, instead of joining the arms first and forgetting
+            // An arm that leaves has released all of this already, so it
+            // goes at the end of each arm that falls through. The `if` is then
+            // the body's last statement, which Pulse checks arm by arm against
+            // the invariant, instead of joining the arms first and forgetting
             // what the arm that falls through knew (`if (!c) return 0;`
             // followed by an `if` that writes a local).
-            if let Some((start, then_falls)) = tail_if
-                && released < self.lines.len()
-                && self.lines[..released].last().map(String::as_str) == Some("};")
-                && let Some(mid) = (start..released).rfind(|&j| self.lines[j] == "} else {")
-            {
-                let cleanup = self.lines.split_off(released);
-                let at = if then_falls { mid } else { released - 1 };
-                self.lines.splice(at..at, cleanup.iter().map(|l| indent(l)));
+            if let Some((start, arms)) = tail_if {
+                sink_release(&mut self.lines, start, released, arms);
             }
             for &i in &self.loop_storage {
                 self.slots[i].init = false;
@@ -31244,12 +31229,18 @@ impl<'a> Body<'a> {
         } else {
             stmts.clone()
         };
+        // Where the arm ends in an `if`, the start of its lines and which of
+        // its arms fall through.
+        let mut tail_if = None;
         let result = (|| -> Result<bool, String> {
-            for s in folded.iter() {
+            for (k, s) in folded.iter().enumerate() {
                 if self.diverged {
                     break;
                 }
                 self.at_call_step(s)?;
+                if k + 1 == folded.len() {
+                    tail_if = tail_if_arms(s).map(|arms| (self.lines.len(), arms));
+                }
                 if self.returns_early() && matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     return Ok(true);
@@ -31307,7 +31298,16 @@ impl<'a> Body<'a> {
             // steps after the program has stopped.
             let returned = result?;
             if !returned && !diverged {
+                let released = self.lines.len();
                 self.release_from(mark);
+                // The arm's locals are released inside a trailing `if`'s arms,
+                // so that it stays in tail position: Pulse checks each of its
+                // arms against what the enclosing join expects, rather than
+                // joining them first and forgetting what each knew about a
+                // pointer it stepped (a local declared in a loop's `if`).
+                if let Some((start, arms)) = tail_if {
+                    sink_release(&mut self.lines, start, released, arms);
+                }
             }
             self.seeded = outer_seeded;
             Ok(BranchResult {
@@ -35972,6 +35972,48 @@ fn branches_on_return(
 /// what each loop established anyway; with the tail in each arm there is no
 /// join at all. Only a tail without control flow is copied, so the copies
 /// stay small, and only when neither arm declares a name the copy could see.
+/// For an `if` without a contract of its own, whether each of its arms falls
+/// through to what follows it; `None` when neither does.
+fn tail_if_arms(s: &Stmt) -> Option<(bool, bool)> {
+    match &s.val {
+        StmtT::If {
+            then_branch,
+            else_branch,
+            ensures,
+            ..
+        } if ensures.is_empty() => {
+            let arms = (!exits(then_branch), !exits(else_branch));
+            (arms.0 || arms.1).then_some(arms)
+        }
+        _ => None,
+    }
+}
+
+/// Move the release lines from `released` on into the arms of the `if` whose
+/// lines start at `start` and end just before them, into each arm that falls
+/// through. Nothing moves unless the `if` was emitted bare, ending in `};`
+/// with nothing after it.
+fn sink_release(lines: &mut Vec<String>, start: usize, released: usize, arms: (bool, bool)) {
+    if released >= lines.len() || lines[..released].last().map(String::as_str) != Some("};") {
+        return;
+    }
+    let Some(mid) = (start..released).rfind(|&j| lines[j] == "} else {") else {
+        return;
+    };
+    let cleanup: Vec<String> = lines
+        .split_off(released)
+        .iter()
+        .map(|l| indent(l))
+        .collect();
+    if arms.1 {
+        let at = released - 1;
+        lines.splice(at..at, cleanup.iter().cloned());
+    }
+    if arms.0 {
+        lines.splice(mid..mid, cleanup);
+    }
+}
+
 fn copyable_tail(then_branch: &Stmts, else_branch: &Stmts, after: &[Rc<Stmt>]) -> bool {
     // The locals `hoist_cursor_derefs` introduces have fresh names, so
     // extending their scope over the tail cannot capture anything.
