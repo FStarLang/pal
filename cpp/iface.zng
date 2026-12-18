@@ -210,6 +210,7 @@ mod crate::clang {
         fn set_uses_address_spaces(&mut self);
 
         fn set_type_layout(&mut self, u32, &str, u64, u64);
+        fn set_type_layout_by_rules(&mut self, u32, &str);
         fn set_field_offset(&mut self, u32, &str, &str, u64);
         fn set_field_bit_offset(&mut self, u32, &str, &str, u64);
 

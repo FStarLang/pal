@@ -217,6 +217,17 @@ impl<'a> Ctx<'a> {
         entry.align = align;
     }
 
+    /// Record that the named type may be laid out by C's rules; see
+    /// [`ir::TypeLayout::by_rules`].
+    fn set_type_layout_by_rules(&mut self, kind: u32, name: &str) {
+        let key = layout_key(kind, self.intern_str(name));
+        self.translation_unit
+            .layouts
+            .entry(key)
+            .or_default()
+            .by_rules = true;
+    }
+
     /// Record the clang-computed byte offset of `field` within the named type
     /// `name`. See [`Ctx::set_type_layout`] for the `kind` encoding.
     fn set_field_offset(&mut self, kind: u32, name: &str, field: &str, offset: u64) {

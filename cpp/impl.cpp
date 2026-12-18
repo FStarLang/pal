@@ -9,6 +9,7 @@
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -852,13 +853,165 @@ public:
   // Report the target-ABI size and alignment of `qt` under the name PAL uses
   // for it, so that the emitter can turn `sizeof`/`_Alignof` into concrete
   // `SizeT` literals rather than opaque `c_sizeof` applications.
-  void recordTypeLayout(uint32_t kind, StringRef name, QualType qt) {
+  // `by_rules` is `isLaidOutByRules` of the declaration.
+  void recordTypeLayout(uint32_t kind, StringRef name, QualType qt,
+                        bool by_rules) {
     if (qt.isNull() || qt->isIncompleteType() || qt->isDependentType() ||
         qt->isVariableArrayType())
       return;
     ctx.set_type_layout(kind, toStr(name),
                         astCtx->getTypeSizeInChars(qt).getQuantity(),
                         astCtx->getTypeAlignInChars(qt).getQuantity());
+    if (by_rules)
+      ctx.set_type_layout_by_rules(kind, toStr(name));
+  }
+
+  // Whether `--portable` may lay the type written at `tl` out again for the
+  // other pointer width (`TypeLayout::by_rules`), from the members the
+  // translation gives it and C's layout rules alone.
+  //
+  // This is a list of what is known to be safe, and the only place that
+  // decides it: each case below has the same size and alignment on every
+  // target of one pointer width that the model admits, and the translation
+  // represents it as such. Whatever is not listed -- a type, a qualifier, an
+  // attribute, an expression, or something clang has already resolved for the
+  // target it parsed for -- is not laid out again, and the translation unit
+  // keeps its single-width layout. So `long`, `ptrdiff_t`, `va_list`, `typeof`,
+  // enumerations with a type of their own, bit-fields, packing, alignment, and
+  // lengths computed with `sizeof` are all out, without being named.
+  bool isLaidOutByRules(TypeLoc tl) {
+    if (!tl)
+      return false;
+    if (auto q = tl.getAs<QualifiedTypeLoc>()) {
+      // A qualified `size_t` is translated as the integer it is on this
+      // target.
+      TypeLoc inner = q.getUnqualifiedLoc();
+      return !tl.getType().getLocalQualifiers().hasNonFastQualifiers() &&
+             !isTranslatedAsSizeT(inner.getType()) && isLaidOutByRules(inner);
+    }
+    if (auto p = tl.getAs<ParenTypeLoc>())
+      return isLaidOutByRules(p.getInnerLoc());
+#if LLVM_VERSION_MAJOR < 22
+    if (auto e = tl.getAs<ElaboratedTypeLoc>())
+      return isLaidOutByRules(e.getNamedTypeLoc());
+#endif
+    if (auto p = tl.getAs<PointerTypeLoc>())
+      return p.getType()->getPointeeType().getAddressSpace() == LangAS::Default;
+    if (auto b = tl.getAs<BuiltinTypeLoc>())
+      switch (b.getTypePtr()->getKind()) {
+      case BuiltinType::Bool:
+      case BuiltinType::Char_S:
+      case BuiltinType::Char_U:
+      case BuiltinType::SChar:
+      case BuiltinType::UChar:
+      case BuiltinType::Short:
+      case BuiltinType::UShort:
+      case BuiltinType::Int:
+      case BuiltinType::UInt:
+      case BuiltinType::LongLong:
+      case BuiltinType::ULongLong:
+      case BuiltinType::Float:
+      case BuiltinType::Double:
+        return true;
+      default:
+        return false;
+      }
+    if (auto a = tl.getAs<ConstantArrayTypeLoc>())
+      return a.getSizeExpr() && isWrittenNumber(a.getSizeExpr()) &&
+             !a.getTypePtr()->isZeroSize() &&
+             isLaidOutByRules(a.getElementLoc());
+    // A flexible array member: C allows no other array without a length here.
+    if (auto a = tl.getAs<IncompleteArrayTypeLoc>())
+      return isLaidOutByRules(a.getElementLoc());
+    if (auto t = tl.getAs<TypedefTypeLoc>()) {
+      const TypedefNameDecl *d = t.getDecl();
+      if (d->isImplicit() || d->getLocation().isInvalid())
+        return false;
+      if (!sm.isInSystemHeader(sm.getExpansionLoc(d->getLocation())))
+        // One of the program's own stands for what it is declared as.
+        return !isTranslatedAsSizeT(tl.getType()) && isLaidOutByRules(d);
+      static const llvm::StringSet<> exact = {"int8_t",   "uint8_t", "int16_t",
+                                              "uint16_t", "int32_t", "uint32_t",
+                                              "int64_t",  "uint64_t"};
+      return isTranslatedAsSizeT(tl.getType()) || exact.contains(d->getName());
+    }
+    if (auto r = tl.getAs<RecordTypeLoc>())
+      return isLaidOutByRules(r.getDecl());
+    if (auto e = tl.getAs<EnumTypeLoc>())
+      return isLaidOutByRules(e.getDecl());
+    return false;
+  }
+
+  bool isLaidOutByRules(const TypedefNameDecl *td) {
+    return hasOnlyAnnotations(td) && td->getTypeSourceInfo() &&
+           isLaidOutByRules(td->getTypeSourceInfo()->getTypeLoc());
+  }
+
+  bool isLaidOutByRules(const RecordDecl *rd) {
+    rd = rd->getDefinition();
+    if (!rd || isa<CXXRecordDecl>(rd) || !hasOnlyAnnotations(rd) ||
+        !(rd->isStruct() || rd->isUnion()) || rd->field_empty())
+      return false;
+    for (const FieldDecl *f : rd->fields())
+      if (f->isBitField() || !hasOnlyAnnotations(f) ||
+          !f->getTypeSourceInfo() ||
+          !isLaidOutByRules(f->getTypeSourceInfo()->getTypeLoc()))
+        return false;
+    return true;
+  }
+
+  // Whether `d` has no attributes but PAL's own, which are annotations.
+  static bool hasOnlyAnnotations(const Decl *d) {
+    return llvm::all_of(d->attrs(),
+                        [](const Attr *a) { return isa<AnnotateAttr>(a); });
+  }
+
+  // An enumeration is an `int` (or `unsigned`, of the same size) where the
+  // target does not shorten it, if its values are the same everywhere and fit:
+  // each one is written as a number, or follows the one before it.
+  bool isLaidOutByRules(const EnumDecl *ed) {
+    ed = ed->getDefinition();
+    if (!ed || ed->isFixed() || !hasOnlyAnnotations(ed) ||
+        !(astCtx->hasSameType(ed->getIntegerType(), astCtx->IntTy) ||
+          astCtx->hasSameType(ed->getIntegerType(), astCtx->UnsignedIntTy)))
+      return false;
+    for (const EnumConstantDecl *k : ed->enumerators())
+      if ((k->getInitExpr() && !isWrittenNumber(k->getInitExpr())) ||
+          !hasOnlyAnnotations(k) || k->getInitVal().getActiveBits() > 31)
+        return false;
+    return true;
+  }
+
+  // Whether `e` is a number written in the program, or a sum or product of
+  // such in `int` or `unsigned`. Not one that a macro of clang's or of a
+  // system header stands for (`__SIZEOF_POINTER__`), which is this target's.
+  bool isWrittenNumber(const Expr *e) {
+    e = e->IgnoreParens();
+    if (const auto *c = dyn_cast<ConstantExpr>(e))
+      return isWrittenNumber(c->getSubExpr());
+    if (const auto *n = dyn_cast<IntegerLiteral>(e)) {
+      SourceLocation loc = sm.getSpellingLoc(n->getLocation());
+      return loc.isValid() && !sm.isWrittenInBuiltinFile(loc) &&
+             !sm.isWrittenInScratchSpace(loc) && !sm.isInSystemHeader(loc);
+    }
+    if (!astCtx->hasSameType(e->getType(), astCtx->IntTy) &&
+        !astCtx->hasSameType(e->getType(), astCtx->UnsignedIntTy))
+      return false;
+    if (const auto *c = dyn_cast<ImplicitCastExpr>(e))
+      return c->getCastKind() == CK_IntegralCast &&
+             isWrittenNumber(c->getSubExpr());
+    if (const auto *b = dyn_cast<BinaryOperator>(e))
+      return (b->getOpcode() == BO_Add || b->getOpcode() == BO_Mul) &&
+             isWrittenNumber(b->getLHS()) && isWrittenNumber(b->getRHS());
+    return false;
+  }
+
+  // Whether the translation gives `t` the target's `size_t` (`TypeT::SizeT`),
+  // whose width it keeps abstract. Only the target's `size_t` spelled as such
+  // is: not a qualified one, nor a program's own type of that name.
+  bool isTranslatedAsSizeT(QualType t) {
+    return t.getAsString() == "size_t" &&
+           astCtx->hasSameType(t, astCtx->getSizeType());
   }
 
   // Report the offset of every field of `decl`. A bit-field has no byte
@@ -1318,7 +1471,7 @@ public:
                             "");
       }
       recordTypeLayout(kLayoutStruct, toStringRef(ident_name(ident)),
-                       typeForDecl(*astCtx, decl));
+                       typeForDecl(*astCtx, decl), isLaidOutByRules(decl));
       recordFieldOffsets(kLayoutStruct, toStringRef(ident_name(ident)), decl);
       ctx.add_struct(std::move(builder));
     } else if (decl->getTagKind() == TagTypeKind::Union) {
@@ -1362,7 +1515,7 @@ public:
                                           getRange(f->getSourceRange())));
       }
       recordTypeLayout(kLayoutUnion, toStringRef(ident_name(ident)),
-                       typeForDecl(*astCtx, decl));
+                       typeForDecl(*astCtx, decl), isLaidOutByRules(decl));
       ctx.add_union(std::move(builder));
     } else {
       reportUnsupported(decl->getSourceRange(), loc, "unsupported record kind",
@@ -1415,8 +1568,7 @@ public:
 
     // By name *and* type: a program may declare its own `size_t`, such as a
     // block-scope `typedef uint8_t size_t;`, which is not the target's.
-    if (t.getAsString() == "size_t" &&
-        astCtx->hasSameType(t, astCtx->getSizeType())) {
+    if (isTranslatedAsSizeT(t)) {
       return mk_sizet(std::move(loc));
     } else if (auto typeOf = dyn_cast<TypeOfType>(t)) {
       return trQualType(typeOf->desugar(), range, liftStructs);
@@ -5657,7 +5809,8 @@ public:
           trQualType(TD->getUnderlyingType(), TD->getSourceRange(), &anon,
                      findFnProtoTypeLoc(TD->getTypeSourceInfo()));
       type = trTypeAttrs(TD->getAttrs(), std::move(type));
-      recordTypeLayout(kLayoutTypedef, TD->getName(), typeForDecl(*astCtx, TD));
+      recordTypeLayout(kLayoutTypedef, TD->getName(), typeForDecl(*astCtx, TD),
+                       isLaidOutByRules(TD));
       bool isPointerView = false;
       if (TD->hasAttrs()) {
         for (auto *attr : TD->getAttrs()) {

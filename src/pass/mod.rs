@@ -8,6 +8,7 @@ pub mod emit_palow;
 pub mod linkage;
 pub mod merge;
 pub mod normalize_casts;
+pub mod portable;
 pub mod prune;
 pub mod restructure_goto;
 pub mod scope_names;
