@@ -25077,8 +25077,23 @@ impl<'a> Body<'a> {
                 && let Some(owner) = self.lent_owner(a)?
             {
                 let ap = self.arrays[&owner].clone();
-                let q = self.fresh("lent");
-                self.lines.push(format!("let {} = {};", q, v));
+                // A pointer already read into a variable is lent under that
+                // name. A fresh alias of it would be a plain `let`, which Pulse
+                // relates to nothing it knows: a join after an arm that lends
+                // it has to state the array split at a position only the
+                // alias names, and cannot. The part the caller keeps is an
+                // `array_lent_prefix`, so a pointer Pulse knows is the base
+                // does not make it a second candidate for the callee.
+                let q = if !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
+                {
+                    v.clone()
+                } else {
+                    let q = self.fresh("lent");
+                    self.lines.push(format!("let {} = {};", q, v));
+                    q
+                };
                 let common = format!(
                     "{}_repr {} {} {}_alignof {}",
                     ap.pn, ap.addr, ap.esize, ap.pn, q

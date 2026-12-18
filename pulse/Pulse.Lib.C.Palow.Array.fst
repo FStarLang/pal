@@ -982,11 +982,19 @@ let append_lent_slices (#t: Type) (xs: Seq.seq t) (w: nat { w <= Seq.length xs }
           [SMTPat (Seq.append (Seq.slice xs 0 w) (Seq.slice xs w (Seq.length xs)))]
   = Seq.lemma_split xs w
 
+(* What the caller keeps of an array while it lends the part from `q` on: the
+   elements before `q`, at the array's base. It is that array's points-to under
+   another name, which also names `q`, so that the lent part -- at `q`, which
+   may well be the base -- is the only `array_pts_to` a callee can take. *)
+let array_lent_prefix (#t: Type0) (t_repr: t -> bytes -> prop) (esize ealign: nat) (a q: ptr)
+                      (p: perm) (xs: Seq.seq t) : slprop =
+  array_pts_to t_repr esize ealign a p xs
+
 ghost fn array_lend_at (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esize: SZ.t) (ealign: SZ.t)
                        (#p: perm) (#xs: Seq.seq t)
                        (q: ptr { walk_ok (SZ.v esize) a q /\ walk_idx (SZ.v esize) a q <= Seq.length xs })
   requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs
-  ensures  array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p
+  ensures  array_lent_prefix t_repr (SZ.v esize) (SZ.v ealign) a q p
                         (Seq.slice xs 0 (walk_idx (SZ.v esize) a q))
   ensures  array_pts_to t_repr (SZ.v esize) (SZ.v ealign) q p
                         (Seq.slice xs (walk_idx (SZ.v esize) a q) (Seq.length xs))
@@ -1005,15 +1013,18 @@ ghost fn array_lend_at (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esize:
   ptr_ext (a +! off) q;
   array_split t_repr a esize ealign n off;
   rewrite each (a +! off) as q;
+  fold (array_lent_prefix t_repr (SZ.v esize) (SZ.v ealign) a q p
+          (Seq.slice xs 0 (walk_idx (SZ.v esize) a q)));
 }
 
 ghost fn array_return_at (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esize: SZ.t) (ealign: SZ.t)
                          (q: ptr) (#p: perm) (#xs #ys: Seq.seq t)
-  requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs
+  requires array_lent_prefix t_repr (SZ.v esize) (SZ.v ealign) a q p xs
   requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) q p ys
   requires pure (walk_ok (SZ.v esize) a q /\ walk_idx (SZ.v esize) a q == Seq.length xs)
   ensures  array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p (Seq.append xs ys)
 {
+  unfold (array_lent_prefix t_repr (SZ.v esize) (SZ.v ealign) a q p xs);
   array_fits t_repr a esize ealign;
   let w : erased nat = walk_idx (SZ.v esize) a q;
   array_fits t_repr q esize ealign;
@@ -1032,7 +1043,7 @@ ghost fn array_return_at (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esiz
 ghost fn array_return_whole_at (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esize: SZ.t) (ealign: SZ.t)
                                (#p: perm) (#xs: Seq.seq t)
                                (q: ptr { walk_ok (SZ.v esize) a q /\ walk_idx (SZ.v esize) a q <= Seq.length xs })
-  requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p
+  requires array_lent_prefix t_repr (SZ.v esize) (SZ.v ealign) a q p
                         (Seq.slice xs 0 (walk_idx (SZ.v esize) a q))
   requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) q p
                         (Seq.slice xs (walk_idx (SZ.v esize) a q) (Seq.length xs))
@@ -1053,7 +1064,7 @@ ghost fn array_lend_whole_at (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (
                              (#p: perm) (#xs: Seq.seq t)
                              (q: ptr { walk_ok (SZ.v esize) a q /\ walk_idx (SZ.v esize) a q <= Seq.length xs })
   requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs
-  ensures  array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p
+  ensures  array_lent_prefix t_repr (SZ.v esize) (SZ.v ealign) a q p
                         (Seq.slice xs 0 (walk_idx (SZ.v esize) a q))
   ensures  array_pts_to t_repr (SZ.v esize) (SZ.v ealign) q p
                         (Seq.slice xs (walk_idx (SZ.v esize) a q) (Seq.length xs))
