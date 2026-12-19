@@ -33436,6 +33436,7 @@ fn base_copies(body: &Stmts, arrays: &HashSet<String>) -> HashSet<String> {
 }
 
 fn walk_map(
+    tds: &Typedefs,
     body: &Stmts,
     arrays: &HashSet<String>,
     seeds: &HashMap<String, String>,
@@ -33446,6 +33447,9 @@ fn walk_map(
         srcs: HashMap<String, Vec<String>>,
         stepped: HashSet<String>,
         unknown: HashSet<String>,
+        /// Locals declared at an integer type: `ptrdiff_t d = q - p` is a
+        /// number, whatever its initializer is built from.
+        scalars: HashSet<String>,
     }
     // The names a value comes from, or `None` when it comes from something
     // that is not a pointer this can follow. A call whose contract says it
@@ -33547,13 +33551,20 @@ fn walk_map(
             _ => {}
         }
     }
-    fn stmts(f: &mut Facts, ss: &Stmts, r0: &dyn Fn(&Ident) -> Option<usize>) {
+    fn stmts(tds: &Typedefs, f: &mut Facts, ss: &Stmts, r0: &dyn Fn(&Ident) -> Option<usize>) {
         for s in ss.iter() {
             match &s.val {
                 StmtT::Call(e) | StmtT::Return(Some(e)) => expr(f, e, r0),
-                StmtT::Let(x, _, e) => {
-                    assign(f, x.val.to_string(), e, r0);
+                StmtT::Let(x, ty, e) => {
+                    if matches!(peel(tds, ty).val, TypeT::Int { .. }) {
+                        f.scalars.insert(x.val.to_string());
+                    } else {
+                        assign(f, x.val.to_string(), e, r0);
+                    }
                     expr(f, e, r0);
+                }
+                StmtT::Decl(x, ty) if matches!(peel(tds, ty).val, TypeT::Int { .. }) => {
+                    f.scalars.insert(x.val.to_string());
                 }
                 StmtT::Assign(l, r) => {
                     if let ExprT::Var(v) = &strip_vattr(l).val {
@@ -33569,8 +33580,8 @@ fn walk_map(
                     ..
                 } => {
                     expr(f, cond, r0);
-                    stmts(f, then_branch, r0);
-                    stmts(f, else_branch, r0);
+                    stmts(tds, f, then_branch, r0);
+                    stmts(tds, f, else_branch, r0);
                 }
                 StmtT::Match {
                     scrutinee,
@@ -33580,15 +33591,15 @@ fn walk_map(
                 } => {
                     expr(f, scrutinee, r0);
                     for b in branches.iter() {
-                        stmts(f, &b.body, r0);
+                        stmts(tds, f, &b.body, r0);
                     }
-                    stmts(f, default_branch, r0);
+                    stmts(tds, f, default_branch, r0);
                 }
                 StmtT::While { cond, body, .. } => {
                     expr(f, cond, r0);
-                    stmts(f, body, r0);
+                    stmts(tds, f, body, r0);
                 }
-                StmtT::GotoBlock { body, .. } => stmts(f, body, r0),
+                StmtT::GotoBlock { body, .. } => stmts(tds, f, body, r0),
                 // A ghost statement can say anything about a pointer it names.
                 StmtT::GhostStmt(c) => {
                     let mut out = HashSet::new();
@@ -33600,7 +33611,11 @@ fn walk_map(
         }
     }
     let mut f = Facts::default();
-    stmts(&mut f, body, returned);
+    stmts(tds, &mut f, body, returned);
+    for x in &f.scalars {
+        f.srcs.remove(x);
+        f.stepped.remove(x);
+    }
     // A `_cursor_from` seed arrives as the base of its cursor's array, when
     // it is not null.
     for (seed, cursor) in seeds {
@@ -35408,7 +35423,7 @@ fn emit_body(
             .filter_map(|a| a.name.as_ref().map(|n| n.val.to_string()))
             .filter(|n| !seeds.contains_key(n))
             .collect();
-        walk_map(&defn.body, &names, &seeds, &|g| returned_arg(&env, g))
+        walk_map(tds, &defn.body, &names, &seeds, &|g| returned_arg(&env, g))
             .into_values()
             .filter_map(|o| o.ok())
             .collect()
@@ -35523,6 +35538,7 @@ fn emit_body(
     }
 
     let walks = walk_map(
+        tds,
         &defn.body,
         &arrays.keys().cloned().collect(),
         &seeds,
