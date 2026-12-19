@@ -16950,6 +16950,9 @@ struct ArrayBlock {
     /// ordinary array wants the other view. Which one it is in decides how it
     /// is given back.
     filled: bool,
+    /// Whether a cell has been written in the uninitialised view, so that
+    /// what the allocator promised is no longer what the block holds.
+    written: bool,
 }
 
 /// What one arm of an `if` produced: its statements, and the state it leaves
@@ -21499,6 +21502,9 @@ impl<'a> Body<'a> {
                     .iter()
                     .find(|b| b.var == v && b.checked && !b.freed && b.array.is_some())
                 {
+                    // Once claimed into the initialised view -- handed to a
+                    // callee that takes an ordinary or an `_out` array -- the
+                    // block's cells are plain values.
                     let a = b.array.clone().unwrap();
                     return Ok(ArrayPlace {
                         addr: b.tmp.clone(),
@@ -21507,7 +21513,7 @@ impl<'a> Body<'a> {
                         base: 0,
                         close_read: Vec::new(),
                         close_write: Vec::new(),
-                        maybe: true,
+                        maybe: !a.filled,
                         walk: None,
                     });
                 }
@@ -21635,6 +21641,9 @@ impl<'a> Body<'a> {
                         .iter()
                         .find(|b| b.var == n && b.checked && !b.freed && b.array.is_some())
                 {
+                    // Once claimed into the initialised view -- handed to a
+                    // callee that takes an ordinary or an `_out` array -- the
+                    // block's cells are plain values.
                     let a = b.array.clone().unwrap();
                     return Ok(ArrayPlace {
                         addr: b.tmp.clone(),
@@ -21643,7 +21652,7 @@ impl<'a> Body<'a> {
                         base: 0,
                         close_read: Vec::new(),
                         close_write: Vec::new(),
-                        maybe: true,
+                        maybe: !a.filled,
                         walk: None,
                     });
                 }
@@ -21951,6 +21960,13 @@ impl<'a> Body<'a> {
         };
         if writing && let Some(s) = self.slots.iter_mut().find(|s| s.addr == arr) {
             s.array_value = None;
+        }
+        if writing && maybe {
+            for b in self.blocks.iter_mut().filter(|b| b.tmp == arr && !b.freed) {
+                if let Some(a) = b.array.as_mut() {
+                    a.written = true;
+                }
+            }
         }
         self.lines.push(format!(
             "array_offset_fits{} {} {} {} {}_alignof{} {};",
@@ -24918,7 +24934,10 @@ impl<'a> Body<'a> {
             // a `Some`, but a `Some` all the same -- and a callee that takes
             // an ordinary array wants the other one. The values are known, so
             // the claim is exact: nothing is assumed about what is there, only
-            // that zeros are what the allocator promised.
+            // that zeros are what the allocator promised. A block whose cells
+            // have since been written -- a `malloc`ed one filled by `memset`,
+            // say -- is claimed on the strength of every cell being a `Some`,
+            // which the verifier checks.
             if arr_args.get(i) == Some(&true)
                 && outs.get(i) != Some(&true)
                 && let ExprT::Var(v) = &strip_casts(a).val
@@ -24928,16 +24947,24 @@ impl<'a> Body<'a> {
                         && !b.freed
                         && b.array
                             .as_ref()
-                            .is_some_and(|x| !x.filled && x.zero.is_some())
+                            .is_some_and(|x| !x.filled && (x.zero.is_some() || x.written))
                 })
             {
                 let (pn, tmp) = (self.blocks[bi].pn.clone(), self.blocks[bi].tmp.clone());
                 let ab = self.blocks[bi].array.clone().unwrap();
-                let (z, _) = ab.zero.clone().unwrap();
-                self.lines.push(format!(
-                    "array_claim_all {}_repr {} {} {}_alignof (Seq.create (SizeT.v {}) {});",
-                    pn, tmp, ab.esize, pn, ab.n, z
-                ));
+                // Once a cell has been written the zeros are no longer what
+                // is there; every cell is still a `Some`, which is all the
+                // claim needs.
+                self.lines.push(match &ab.zero {
+                    Some((z, _)) if !ab.written => format!(
+                        "array_claim_all {}_repr {} {} {}_alignof (Seq.create (SizeT.v {}) {});",
+                        pn, tmp, ab.esize, pn, ab.n, z
+                    ),
+                    _ => format!(
+                        "array_claim_all_somes {}_repr {} {} {}_alignof;",
+                        pn, tmp, ab.esize, pn
+                    ),
+                });
                 if let Some(x) = self.blocks[bi].array.as_mut() {
                     x.filled = true;
                 }
@@ -26584,6 +26611,7 @@ impl<'a> Body<'a> {
                 nbytes,
                 zero,
                 filled: false,
+                written: false,
             }),
             flex: None,
             bytes: None,
@@ -30113,6 +30141,13 @@ impl<'a> Body<'a> {
                     }
                     if let Some(slot) = self.slots.iter_mut().find(|slot| slot.addr == arr) {
                         slot.array_value = None;
+                    }
+                    if maybe {
+                        for b in self.blocks.iter_mut().filter(|b| b.tmp == arr && !b.freed) {
+                            if let Some(a) = b.array.as_mut() {
+                                a.written = true;
+                            }
+                        }
                     }
                     let z = zero_value(self.tds, ty)?;
                     // `Seq.length xs == n` is what says the fill stays inside
