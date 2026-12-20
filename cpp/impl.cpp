@@ -268,14 +268,19 @@ Rc<rust::num_bigint::BigInt> toBigInt(llvm::APSInt const &n) {
 
 struct AnonNameGen {
   llvm::StringRef base;
+  llvm::StringRef member;
   unsigned i = 0;
 
-  AnonNameGen(llvm::StringRef b) : base(b) {}
+  AnonNameGen(llvm::StringRef b, llvm::StringRef m = {}) : base(b), member(m) {}
 
   std::string next() {
     std::ostringstream out;
     out.write(base.data(), base.size());
-    out << "_anon_" << ++i;
+    out << "_anon_";
+    if (member.empty())
+      out << ++i;
+    else
+      out.write(member.data(), member.size());
     return out.str();
   }
 };
@@ -741,6 +746,11 @@ public:
   void addRecordField(DeclBuilder &builder, FieldDecl *f,
                       AnonNameGen *liftStructs, bool inUnion) {
     auto floc = getRange(f->getSourceRange());
+    // A named member's anonymous type is named after the member, not by its
+    // position among the anonymous records.
+    std::optional<AnonNameGen> byMember;
+    if (liftStructs && f->getIdentifier())
+      liftStructs = &byMember.emplace(liftStructs->base, f->getName());
     if (f->isBitField()) {
       // Anonymous / zero-width bit-fields are pure padding with no accessible
       // value; drop them entirely.
@@ -805,6 +815,11 @@ public:
   // The file-scope names given to block-scope records, so that two functions
   // may each declare their own `struct item`, or their own anonymous one.
   std::set<std::string> localRecordNames;
+
+  // The names given to anonymous records: `a_anon_b` and `a`'s member `b`, or
+  // two records in one member's type, must not share one, nor take the name
+  // of a tag or typedef declared before.
+  std::set<std::string> anonRecordNames;
 
   // A block-scope struct or union declares a type, and nothing in a C record
   // type can depend on the block it is declared in: a member cannot have a
@@ -1066,10 +1081,22 @@ public:
         structNames.emplace(key, decl->getName().str());
         name = ctx.mk_ident(toStr(decl->getName()), loc.clone());
       } else if (liftStructs) {
-        auto nameStr = liftStructs->next();
+        auto base = liftStructs->next();
+        auto nameStr = base;
+        auto taken = [&](const std::string &n) {
+          for (auto *d : astCtx->getTranslationUnitDecl()->lookup(
+                   DeclarationName(&astCtx->Idents.get(n))))
+            if (isa<RecordDecl, TypedefNameDecl>(d))
+              return true;
+          return !anonRecordNames.insert(n).second;
+        };
+        for (unsigned k = 2; taken(nameStr); ++k)
+          nameStr = base + "_" + std::to_string(k);
         structNames.emplace(key, nameStr);
         name = ctx.mk_ident(toStr(nameStr), loc.clone());
-        trRecordDecl(name.clone(), decl, liftStructs);
+        auto inner = AnonNameGen(nameStr);
+        trRecordDecl(name.clone(), decl,
+                     liftStructs->member.empty() ? liftStructs : &inner);
       } else {
         reportUnsupported(
             range, loc, "unsupported anonymous struct/union outside of typedef",

@@ -170,9 +170,18 @@ pub fn identities(files: &[String]) -> Result<Vec<UnitIdentity>, String> {
                 path.display()
             ));
         }
-        let logical_path = path
-            .strip_prefix(root)
-            .unwrap()
+        let mut relative = path.strip_prefix(root).unwrap();
+        // A file name no other input has identifies the unit by itself, so
+        // that selecting other files does not rename its entities.
+        if paths
+            .iter()
+            .filter(|p| p.file_name() == path.file_name())
+            .count()
+            == 1
+        {
+            relative = std::path::Path::new(relative.file_name().unwrap());
+        }
+        let logical_path = relative
             .components()
             .map(|c| {
                 c.as_os_str()
