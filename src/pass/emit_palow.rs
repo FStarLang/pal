@@ -24824,7 +24824,11 @@ impl<'a> Body<'a> {
         let mut out = format!("func_{}", name.val);
         let mut implicit_args: Vec<(String, String)> = Vec::new();
         // Read scalar arguments before lending fields: `f(&s->a, s->n)`
-        // must read `n` while the enclosing object is still whole.
+        // must read `n` while the enclosing object is still whole. So must
+        // a pointer field, `f(&s->a, s->p)`.
+        let lends = args.iter().any(|a| {
+            matches!(&strip_vattr(a).val, ExprT::Ref(p) if matches!(strip_vattr(p).val, ExprT::Member(..)))
+        });
         let mut values = HashMap::new();
         for (i, a) in args.iter().enumerate() {
             if self.ty_of(a).is_ok_and(|t| {
@@ -24836,7 +24840,13 @@ impl<'a> Body<'a> {
                         | TypeT::SizeT
                         | TypeT::PtrdiffT
                 )
-            }) {
+            }) || (lends
+                && arr_args.get(i) != Some(&true)
+                && matches!(strip_casts(a).val, ExprT::Member(..))
+                && self
+                    .ty_of(strip_casts(a))
+                    .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::Pointer(..))))
+            {
                 values.insert(i, self.arg_value(a)?);
             }
         }
@@ -25413,6 +25423,20 @@ impl<'a> Body<'a> {
     ) -> Result<HashMap<usize, String>, String> {
         let mut groups: Vec<(String, Rc<Expr>, Vec<(usize, Rc<Ident>)>)> = Vec::new();
         let mut opened = HashMap::new();
+        // The objects of the field loans, to find two reached by reading the
+        // same pointer, `f(&t->q->x, &t->q->y)`.
+        let paths: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| outs.get(*i) != Some(&true) && owns_one(*i))
+            .filter_map(|(_, a)| match &strip_vattr(a).val {
+                ExprT::Ref(p) => match &strip_vattr(p).val {
+                    ExprT::Member(b, _) => self.place_path(b),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         for (i, a) in args.iter().enumerate() {
             let out = outs.get(i) == Some(&true);
             if !out && !owns_one(i) {
@@ -25504,14 +25528,19 @@ impl<'a> Body<'a> {
                 self.lines.truncate(mark);
                 self.pending_close.truncate(closes);
                 self.own_open.truncate(opens);
-                // Reading the same pointer local creates different temporary
+                // Reading the same pointer creates different temporary
                 // names, not different parents. Group its field loans before
                 // emitting any of the opens.
                 if !out
-                    && let ExprT::Deref(p) = &strip_vattr(base).val
-                    && let Some(n) = lvalue_name(p)
+                    && let Some(key) = match &strip_vattr(base).val {
+                        ExprT::Deref(p) if let Some(n) = lvalue_name(p) => {
+                            Some(format!("*local:{n}"))
+                        }
+                        _ => (self.place_path(base))
+                            .filter(|k| paths.iter().filter(|p| *p == k).count() > 1)
+                            .map(|(root, path)| format!("*read:{root}:{path}")),
+                    }
                 {
-                    let key = format!("*local:{n}");
                     match groups.iter_mut().find(|g| g.0 == key) {
                         Some(g) => g.2.push((i, f.clone())),
                         None => groups.push((key, base.clone(), vec![(i, f.clone())])),
@@ -25557,18 +25586,36 @@ impl<'a> Body<'a> {
                 None => groups.push((key, base.clone(), vec![(i, f.clone())])),
             }
         }
-        for (key, base, fields) in groups {
-            // Storage still being filled is scattered already, or will be by
-            // the first `_out` that reaches it.
-            let filling = self
-                .slots
+        // Storage still being filled is scattered already, or will be by
+        // the first `_out` that reaches it.
+        let filling = |me: &Self, key: &str| {
+            me.slots
                 .iter()
                 .any(|s| s.addr == key && !s.init && s.array.is_none())
-                || self
+                || me
                     .blocks
                     .iter()
-                    .any(|b| b.tmp == key && b.checked && !b.freed && !b.init);
-            if filling {
+                    .any(|b| b.tmp == key && b.checked && !b.freed && !b.init)
+        };
+        // `f(&s->a, &s->in.y)`: focusing `in` for `y` would need all of `*s`,
+        // so `in` joins the loans of `*s` and `y` is focused in it.
+        let mut inner = HashMap::new();
+        for g in (0..groups.len()).rev() {
+            if let [(i, f)] = &groups[g].2[..]
+                && let ExprT::Member(b2, h) = &strip_vattr(&groups[g].1).val
+                && let Some(path) = self.place_path(b2)
+                && let Some(p) = groups.iter().position(|x| {
+                    self.place_path(&x.1).as_ref() == Some(&path) && !filling(self, &x.0)
+                })
+            {
+                let (i, h) = (*i, h.clone());
+                inner.insert(i, (f.clone(), groups[g].1.clone()));
+                groups[p].2.push((i, h));
+                groups.remove(g);
+            }
+        }
+        for (key, base, fields) in groups {
+            if filling(self, &key) {
                 continue;
             }
             if fields.len() == 1 {
@@ -25643,8 +25690,16 @@ impl<'a> Body<'a> {
                 None
             };
             self.lines.push(format!("{}_scatter {};", sn, ff.a));
+            let mut unfocus = Vec::new();
             for (i, f) in &fields {
                 let at = format!("({} +! {}_offsetof_{})", ff.a, sn, f.val);
+                if let Some((g, gbase)) = inner.get(i) {
+                    let (isn, _) = self.struct_of(gbase)?;
+                    self.lines.push(format!("{}_focus_{} {};", isn, g.val, at));
+                    unfocus.push(format!("{}_unfocus_{} {};", isn, g.val, at));
+                    opened.insert(*i, format!("({} +! {}_offsetof_{})", at, isn, g.val));
+                    continue;
+                }
                 if outs.get(*i) == Some(&true) {
                     let pn = self.field_pn(&base, f)?;
                     self.lines.push(format!("{}_forget {};", pn, at));
@@ -25657,7 +25712,7 @@ impl<'a> Body<'a> {
             };
             self.close_before(
                 mark,
-                std::iter::once(gather).chain(if read_only {
+                unfocus.into_iter().chain([gather]).chain(if read_only {
                     ff.close_read
                 } else {
                     ff.close_write
