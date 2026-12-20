@@ -540,6 +540,7 @@ impl Env {
                 .into()),
             ExprT::Cond(_, then_expr, _) => self.infer_expr(then_expr),
             ExprT::AssignExpr(_, rhs) => self.infer_expr(rhs),
+            ExprT::GhostSeq(_, e) => self.infer_expr(e),
         }
     }
 

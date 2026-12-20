@@ -1,0 +1,8 @@
+Func_in_and_bad
+Func_folded_bad
+FuncImpl_alias_use_bad
+Func_alias_place_bad
+Func_static_bad
+Func_scoped_bad
+FuncImpl_step_not_lone_bad
+FuncImpl_assert_left_bad

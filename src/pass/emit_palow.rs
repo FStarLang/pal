@@ -14643,7 +14643,8 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         | ExprT::CallocFlex(_, x)
         | ExprT::MemsetZero(_, x)
         | ExprT::MemsetFill(_, x, _)
-        | ExprT::Free(x) => go(x),
+        | ExprT::Free(x)
+        | ExprT::GhostSeq(_, x) => go(x),
         ExprT::Live(x) => {
             if let ExprT::Var(v) = &strip_vattr(x).val {
                 t.lived.insert(v.val.to_string());
@@ -23616,6 +23617,13 @@ impl<'a> Body<'a> {
                 self.note_fn_store(lhs, rhs);
                 Ok(v)
             }
+            // Emitted where C evaluates it: in an arm of `&&`, `||` or `?:`,
+            // inside that arm.
+            ExprT::GhostSeq(code, x) => {
+                let t = self.inline_pulse(code)?;
+                self.lines.push(format!("{};", t.trim()));
+                self.rvalue(x)
+            }
             ExprT::Var(v) => {
                 if let Some(s) = self.slots.iter().rev().find(|s| s.name == *v.val) {
                     if !s.init {
@@ -30782,7 +30790,8 @@ impl<'a> Body<'a> {
             return Err(
                 "a `pal_at_call` hint must stand right before a statement whose \
                         outermost expression is a direct call (not a condition, a \
-                        `&&`/`||`/`?:` operand, a label or a `goto`)"
+                        `&&`/`||`/`?:` operand, the operand after a `_ghost_stmt` comma, \
+                        a label or a `goto`)"
                     .into(),
             );
         };
@@ -32683,7 +32692,8 @@ fn expr_operands(e: &Rc<Expr>) -> Vec<&Rc<Expr>> {
         | ExprT::Member(x, _)
         | ExprT::VAttr(_, x)
         | ExprT::UnOp(_, x)
-        | ExprT::Cast(x, _) => vec![x],
+        | ExprT::Cast(x, _)
+        | ExprT::GhostSeq(_, x) => vec![x],
         ExprT::Index(a, b) | ExprT::BinOp(_, a, b) | ExprT::AssignExpr(a, b) => vec![a, b],
         ExprT::Cond(a, b, c) => vec![a, b, c],
         ExprT::FnCall(_, xs) => xs.iter().collect(),
@@ -32718,6 +32728,7 @@ fn replace_subexpr(e: &Rc<Expr>, target: &Rc<Expr>, with: &Rc<Expr>) -> Rc<Expr>
         ExprT::Index(a, b) => ExprT::Index(go(a), go(b)),
         ExprT::BinOp(o, a, b) => ExprT::BinOp(*o, go(a), go(b)),
         ExprT::AssignExpr(a, b) => ExprT::AssignExpr(go(a), go(b)),
+        ExprT::GhostSeq(c, x) => ExprT::GhostSeq(c.clone(), go(x)),
         ExprT::Cond(a, b, c) => ExprT::Cond(go(a), go(b), go(c)),
         ExprT::FnCall(n, xs) => ExprT::FnCall(n.clone(), xs.iter().map(go).collect()),
         ExprT::FnPtrCall(f, xs) => ExprT::FnPtrCall(go(f), xs.iter().map(go).collect()),
@@ -32739,7 +32750,8 @@ fn has_effects(e: &Rc<Expr>) -> bool {
         | ExprT::PostDecr(_)
         | ExprT::Malloc(..)
         | ExprT::Free(_)
-        | ExprT::InlinePulse(..) => true,
+        | ExprT::InlinePulse(..)
+        | ExprT::GhostSeq(..) => true,
         _ => expr_operands(e).into_iter().any(has_effects),
     }
 }

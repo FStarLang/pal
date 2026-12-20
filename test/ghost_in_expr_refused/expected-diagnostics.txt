@@ -1,0 +1,6 @@
+# Expected translation diagnostic substrings
+ghost_in_expr_refused.c:10: unsupported rvalue expression BinaryOperator
+ghost_in_expr_refused.c:15: unsupported statement BinaryOperator
+ghost_in_expr_refused.c:22: unsupported rvalue expression StmtExpr
+ghost_in_expr_refused.c:31: expected lvalue for &
+`Func_at_call`: its body is not translated: a `pal_at_call` hint must stand right before a statement whose outermost expression is a direct call (not a condition, a `&&`/`||`/`?:` operand, the operand after a `_ghost_stmt` comma

@@ -669,6 +669,10 @@ impl Renamer<'_> {
                 self.pulse(Rc::make_mut(code), bound);
                 self.ty(t, bound);
             }
+            ExprT::GhostSeq(code, e) => {
+                self.pulse(Rc::make_mut(code), bound);
+                self.expr(e, bound);
+            }
             ExprT::Cast(e, t)
             | ExprT::MallocArray(t, e)
             | ExprT::CallocArray(t, e)

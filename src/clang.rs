@@ -524,6 +524,19 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    fn mk_ghost_seq(
+        &mut self,
+        loc: Rc<SourceInfo>,
+        idx: u32,
+        snippets: &SnippetMap,
+        value: Rc<Expr>,
+    ) -> Rc<Expr> {
+        match &self.mk_ghost_stmt(loc.clone(), idx, snippets).val {
+            StmtT::GhostStmt(code) => mk_ast(loc, ExprT::GhostSeq(code.clone(), value)),
+            _ => value,
+        }
+    }
+
     fn parse_ghost_arg(
         &mut self,
         builder: &mut DeclBuilder,
