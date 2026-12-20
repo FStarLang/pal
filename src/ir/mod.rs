@@ -524,6 +524,8 @@ pub struct StructDefn {
     /// Pointer fields whose chain reaches `const` data: bit `k` is set when the
     /// pointee at depth `k + 1` is `const`.
     pub const_pointees: Vec<(Rc<str>, u32)>,
+    /// The `_owning _nullable` fields: they own their pointee while not null.
+    pub owning: Vec<Rc<Ident>>,
 }
 
 impl StructDefn {

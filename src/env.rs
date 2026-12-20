@@ -188,6 +188,7 @@ impl Env {
                         fields: vec![],
                         eager_unfold_pred: false,
                         const_pointees: vec![],
+                        owning: vec![],
                     });
                 }
             }
