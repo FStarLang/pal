@@ -1,6 +1,7 @@
 #include "generated.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/Basic/DiagnosticSema.h"
 #include "clang/Driver/Driver.h"
 #include "clang/Frontend/FrontendActions.h"
 #include "clang/Lex/MacroArgs.h"
@@ -5150,6 +5151,32 @@ public:
   }
 
   rust::Unit handleDecl(Decl *D) {
+    // Clang keeps the annotations a redeclaration adds after a definition
+    // that has some. `merge` reconciles a contract and annotated types with
+    // the definition's, and these markers only when the definition has them.
+    const FunctionDecl *def = nullptr;
+    if (auto *fd = dyn_cast<FunctionDecl>(D);
+        fd && !fd->doesThisDeclarationHaveABody() && fd->hasBody(def)) {
+      for (auto *ann : fd->specific_attrs<AnnotateAttr>()) {
+        auto name = ann->getAnnotation();
+        if (ann->isInherited() ||
+            !llvm::is_contained({"pal-pure", "pal-total", "pal-rec",
+                                 "pal-decreases", "pal-ignore", "pal-admit",
+                                 "pal-memset-zero", "pal-opaque-to-smt",
+                                 "pal-block-storage",
+                                 "pal-eager-unfold-predicate"},
+                                name))
+          continue;
+        bool onDef = false;
+        for (auto *defAnn : def->specific_attrs<AnnotateAttr>())
+          onDef |= defAnn->getAnnotation() == name;
+        if (!onDef)
+          ctx.report_diag(getRange(ann->getRange()), true,
+                          "an annotation after the definition is dropped; "
+                          "write it on the definition or on an earlier "
+                          "declaration"_rs);
+      }
+    }
     if (hasAnnotation(D, "pal-ignore")) {
       if (auto *fd = dyn_cast<FunctionDecl>(D);
           fd && fd->doesThisDeclarationHaveABody()) {
@@ -5313,9 +5340,10 @@ public:
         return {};
       }
 
-      // Regular function decl
+      // Regular function decl. `hasBody` would also hold for a redeclaration
+      // after the definition.
       auto builder = fnSignature(FD, getDeclName(FD), !admit);
-      if (FD->hasBody() && !admit &&
+      if (FD->doesThisDeclarationHaveABody() && !admit &&
           ctx.selects_function_body(toStr(FD->getName()))) {
         auto &sm = astCtx->getSourceManager();
         bool outer = inSystemBody;
@@ -5336,6 +5364,10 @@ public:
                                     getRange(FD->getBody()->getSourceRange()),
                                     toStr(FD->getName()));
         }
+        // A redeclaration after the definition: its annotated types, which
+        // clang made include the definition's, are the function's.
+        if (!FD->doesThisDeclarationHaveABody() && FD->hasBody())
+          builder.set_adopts_signature();
         return ctx.add_fn_decl(std::move(builder));
       }
     } else if (auto *TD = dyn_cast<TypedefDecl>(D)) {
@@ -5530,9 +5562,20 @@ public:
     }
     llvm::SmallString<0> out;
     Info.FormatDiagnostic(out);
+    // Clang drops an annotation, a contract say, that a redeclaration adds
+    // after the definition.
+    bool droppedAnnotation =
+        Info.getID() == diag::warn_attribute_precede_definition &&
+        StringRef(sm.getCharacterData(sm.getSpellingLoc(Info.getLocation())))
+            .starts_with("annotate(\"pal-");
+    if (droppedAnnotation)
+      out = "an annotation after the definition is dropped; write it on the "
+            "definition or on an earlier declaration";
     ctx.report_diag(mk_original_location(std::move(file_name), begin_line,
                                          begin_col, end_line, end_col),
-                    DiagLevel >= DiagnosticsEngine::Level::Error, toStr(out));
+                    DiagLevel >= DiagnosticsEngine::Level::Error ||
+                        droppedAnnotation,
+                    toStr(out));
   }
 };
 

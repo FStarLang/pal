@@ -30,9 +30,8 @@
 //           onto the definition (see below, compiled).
 //
 //   4. decl_defn_specs_on_defn_only   — bare decl, specs only on the defn
-//        => FAILS: "definition of X has specifications, but its
-//           declaration does not; specifications should be on the
-//           declaration" (not exercised in compiled code here).
+//        => SUCCEEDS, with a warning when the declaration is in another
+//           file than the definition (not exercised in compiled code here).
 //
 //   5. decl_decl_diff_specs           — two forward decls only (no defn),
 //                                        genuinely DIFFERENT specs
