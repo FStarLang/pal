@@ -1651,6 +1651,7 @@ fn let_signature_parser<
                     ty,
                     mode,
                     cursor_from: None,
+                    c_mutable: false,
                 }
             },
         );

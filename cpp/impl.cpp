@@ -799,6 +799,15 @@ public:
                       trQualType(f->getType(), f->getSourceRange(), liftStructs,
                                  findFnProtoTypeLoc(f->getTypeSourceInfo())),
                       f->getType(), f->getSourceRange()));
+      // Which pointees along the field's chain of pointers C makes `const`.
+      unsigned mask = 0;
+      QualType t = f->getType();
+      for (unsigned k = 0; k < 32 && t->getAs<PointerType>(); ++k) {
+        t = t->getAs<PointerType>()->getPointeeType();
+        mask |= unsigned(t.isConstQualified()) << k;
+      }
+      if (mask)
+        builder.field_const(mask);
     }
   }
 
@@ -4525,6 +4534,10 @@ public:
       } else {
         builder.arg_anon(std::move(ty), std::move(mode));
       }
+      // C's `const` may be on the pointer only (`const SP` for `S *const`).
+      if (auto *ptr = param->getType()->getAs<PointerType>();
+          ptr && !ptr->getPointeeType().isConstQualified())
+        builder.c_mutable();
       // `_cursor_from(s)`: the parameter the cursor starts from when it is
       // not null.
       for (auto *attr : param->getAttrs()) {

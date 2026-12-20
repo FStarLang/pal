@@ -243,6 +243,8 @@ mod crate::clang {
         fn arg(&mut self, Rc<Ident>, Rc<Type>, ParamMode);
         fn arg_anon(&mut self, Rc<Type>, ParamMode);
         fn cursor_from(&mut self, Rc<Ident>);
+        fn c_mutable(&mut self);
+        fn field_const(&mut self, u32);
         fn field(&mut self, Rc<Ident>, Rc<Type>);
         fn field_bitfield(&mut self, Rc<Ident>, Rc<Type>, u32);
         fn refines(&mut self, Rc<Type>);

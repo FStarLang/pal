@@ -519,6 +519,9 @@ pub struct StructDefn {
     pub refines: Rc<Type>,
     pub fields: Vec<Field>,
     pub eager_unfold_pred: bool,
+    /// Pointer fields whose chain reaches `const` data: bit `k` is set when the
+    /// pointee at depth `k + 1` is `const`.
+    pub const_pointees: Vec<(Rc<str>, u32)>,
 }
 
 impl StructDefn {
@@ -654,6 +657,9 @@ pub struct FnArg {
     /// when not null, is where the cursor starts instead of the incoming
     /// `*p`.
     pub cursor_from: Option<Rc<Ident>>,
+    /// C lets the callee write the pointee: no `const` on it, whatever the
+    /// mode says (`const SP` for `typedef S *SP` is `S *const`).
+    pub c_mutable: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]

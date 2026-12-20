@@ -497,6 +497,7 @@ fn scan_translation_unit(deps: &mut Deps<DeclName>, tu: &TranslationUnit) {
                 refines,
                 fields,
                 eager_unfold_pred: _,
+                const_pointees: _,
             }) => {
                 let ds = deps.deps_for(n);
                 scan_type(ds, refines);

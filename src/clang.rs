@@ -308,6 +308,7 @@ impl<'a> Ctx<'a> {
                 refines: builder.refines.unwrap(),
                 fields: builder.fields,
                 eager_unfold_pred: builder.eager_unfold_pred,
+                const_pointees: builder.field_consts,
             }),
         })
     }
@@ -602,6 +603,7 @@ struct DeclBuilder {
     adopts_signature: bool,
     decreases: Option<Rc<Expr>>,
     eager_unfold_pred: bool,
+    field_consts: Vec<(Rc<str>, u32)>,
     overlay: bool,
     owning: Vec<Rc<Ident>>,
 }
@@ -624,6 +626,7 @@ impl DeclBuilder {
             adopts_signature: false,
             decreases: None,
             eager_unfold_pred: false,
+            field_consts: vec![],
             overlay: false,
             owning: vec![],
         }
@@ -639,6 +642,7 @@ impl DeclBuilder {
             ty,
             mode,
             cursor_from: None,
+            c_mutable: false,
         })
     }
     fn arg_anon(&mut self, ty: Rc<Type>, mode: ParamMode) {
@@ -652,12 +656,25 @@ impl DeclBuilder {
             ty,
             mode,
             cursor_from: None,
+            c_mutable: false,
         })
     }
 
     fn cursor_from(&mut self, seed: Rc<Ident>) {
         if let Some(a) = self.args.last_mut() {
             a.cursor_from = Some(seed);
+        }
+    }
+
+    fn c_mutable(&mut self) {
+        if let Some(a) = self.args.last_mut() {
+            a.c_mutable = true;
+        }
+    }
+
+    fn field_const(&mut self, mask: u32) {
+        if let Some(f) = self.fields.last() {
+            self.field_consts.push((f.val.name().val.clone(), mask));
         }
     }
 

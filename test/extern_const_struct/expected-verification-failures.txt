@@ -1,0 +1,9 @@
+FuncImpl_f
+FuncImpl_f_nullable
+FuncImpl_f_typedef
+FuncImpl_f_embedded
+FuncImpl_f_chain
+FuncImpl_f_self
+FuncImpl_f_opaque_first
+FuncImpl_f_opaque_last
+FuncImpl_f_incomplete

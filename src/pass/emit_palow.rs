@@ -6217,6 +6217,7 @@ fn emit_fn(
     tds: &Typedefs,
     env: &Env,
     decl: &FnDecl,
+    assumed: bool,
     globals: &[Slot],
     decay: bool,
     file_pieces: &HashSet<String>,
@@ -6371,6 +6372,7 @@ fn emit_fn(
                     ty: pt.clone(),
                     mode: ParamMode::Regular,
                     cursor_from: None,
+                    c_mutable: false,
                 },
                 true,
             ));
@@ -6649,6 +6651,10 @@ fn emit_fn(
         .then(|| own_for(pt))
         .flatten();
         let oname = format!("own_{}", base);
+        // With no body and no contract, `const` means only what C says: the
+        // struct is unchanged, but what its pointer fields reach may be written.
+        let shallow =
+            assumed && arg.mode == ParamMode::Const && own_info.is_some() && own_writable(tds, pt);
 
         // A nullable struct pointer owns what its pointer fields reach on the
         // same terms as the struct itself: inside the guard, at the value the
@@ -6802,7 +6808,23 @@ fn emit_fn(
                         }
                         fixed_nullable.push((base.clone(), payload));
                     }
-                    if let Some((_, osty)) = &own_info {
+                    if shallow {
+                        let (sn, osty) = own_info.as_ref().unwrap();
+                        ghosts.push(format!("(#{}: erased ({}))", oname, osty));
+                        wits.push((oname.clone(), osty.clone(), true));
+                        let deep = |o: &str, lens: &str| {
+                            let pts = raw_pts_to(&perm, &v);
+                            format!("unless_null {pname} ({pts} ** {sn}_own {v} 1.0R {o}{lens})")
+                        };
+                        let (o, o1) = (format!("(reveal {})", oname), format!("{}'", oname));
+                        req.push(deep(&o, ""));
+                        fresh.push((
+                            o1.clone(),
+                            osty.clone(),
+                            deep(&o1, &own_lens(tds, pt, &o, &o1)),
+                        ));
+                        owns.insert(v.clone(), (Some(o), Some(o1)));
+                    } else if let Some((_, osty)) = &own_info {
                         ghosts.push(format!("(#{}: erased ({}))", oname, osty));
                         wits.push((oname.clone(), osty.clone(), true));
                         let o = format!("(reveal {})", oname);
@@ -6939,7 +6961,20 @@ fn emit_fn(
                             entry: format!("(reveal {})", oname),
                         }),
                 });
-                if let Some((sn, osty)) = &own_info {
+                if shallow {
+                    let (sn, osty) = own_info.as_ref().unwrap();
+                    ghosts.push(format!("(#{}: erased ({}))", oname, osty));
+                    wits.push((oname.clone(), osty.clone(), true));
+                    let (o, o1) = (format!("(reveal {})", oname), format!("{}'", oname));
+                    req.push(format!("{sn}_own (reveal {vname}) 1.0R {o}"));
+                    let lens = own_lens(tds, pt, &o, &o1);
+                    fresh.push((
+                        o1.clone(),
+                        osty.clone(),
+                        format!("{sn}_own (reveal {vname}) 1.0R {o1}{lens}"),
+                    ));
+                    owns.insert(format!("(reveal {})", vname), (Some(o), Some(o1)));
+                } else if let Some((sn, osty)) = &own_info {
                     ghosts.push(format!("(#{}: erased ({}))", oname, osty));
                     wits.push((oname.clone(), osty.clone(), true));
                     preserved.push(format!(
@@ -9339,6 +9374,7 @@ fn collect_structs(tu: &TranslationUnit, tds: &mut Typedefs, env: &Env) -> Vec<C
             bitfields,
             if ok { None } else { Some(bad) },
             origin,
+            &sd.const_pointees,
         );
         if !tds.structs.contains_key(&name) {
             let offsets = tds.layout_fields.entry(name.clone()).or_default();
@@ -9374,6 +9410,7 @@ fn finish_struct(
     bitfields: Vec<(String, BitField)>,
     failed: Option<String>,
     origin: Option<Origin>,
+    const_pointees: &[(Rc<str>, u32)],
 ) -> Chunk {
     let name = name.to_string();
     let mut fields = Vec::new();
@@ -9498,7 +9535,7 @@ fn finish_struct(
             tag_arms: HashMap::new(),
         },
     );
-    let own = collect_own_items(tds, &tds.structs[&name], &name);
+    let own = collect_own_items(tds, &tds.structs[&name], &name, const_pointees);
     tds.structs.get_mut(&name).unwrap().own = own;
     let elem_refine = struct_elem_refine(tds, env, &name);
     tds.structs.get_mut(&name).unwrap().elem_refine = elem_refine;
@@ -9624,6 +9661,7 @@ fn sized_flex_members(
             bitfields,
             None,
             None,
+            &[],
         );
         if let Some(v) = views {
             chunk.code += &v;
@@ -11541,6 +11579,8 @@ struct OwnItem {
     /// the pointer, which is this sequence and nothing else, so this is where
     /// it can be made true of every value rather than only of parameters.
     inv: Option<String>,
+    /// C lets a callee given a `const` pointer to the struct write it.
+    writable: bool,
 }
 
 impl OwnItem {
@@ -11569,6 +11609,56 @@ impl OwnItem {
             ),
         }
     }
+}
+
+/// Whether C lets a callee given a `const` pointer to `ty` write something
+/// its `_own` holds.
+fn own_writable(tds: &Typedefs, ty: &Type) -> bool {
+    let writable = |sn: &str| {
+        tds.structs
+            .get(sn)
+            .is_none_or(|si| si.own.iter().any(|i| i.writable))
+    };
+    match &peel(tds, ty).val {
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => writable(&n.val),
+        TypeT::TypeRef(TypeRefKind::Union(n)) => tds
+            .unions
+            .get(&*n.val)
+            .and_then(|u| u.own.as_ref())
+            .is_none_or(|o| writable(&o.sn)),
+        _ => true,
+    }
+}
+
+/// `*s` is unchanged, so are the lengths of the extents its `_array` fields, or
+/// those of its embedded structs or `_owning` member, point to: conjuncts
+/// relating the `_own` records `o` and `o1` of a `ty`.
+fn own_lens(tds: &Typedefs, ty: &Type, o: &str, o1: &str) -> String {
+    fn walk(tds: &Typedefs, sn: &str, path: String, out: &mut String, o: &str, o1: &str) {
+        for i in tds.structs.get(sn).map_or(&[][..], |si| &si.own) {
+            let p = format!("{path}.own_{}", i.name);
+            if i.esize.is_some() {
+                *out += &format!(" ** pure (Seq.length ({o1}){p} == Seq.length {o}{p})");
+            } else if i.embedded
+                && let Some(n) = i.pn.strip_prefix("struct_")
+            {
+                walk(tds, n, p, out, o, o1);
+            }
+        }
+    }
+    let sn = match &peel(tds, ty).val {
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => n.val.to_string(),
+        TypeT::TypeRef(TypeRefKind::Union(n)) => {
+            match tds.unions.get(&*n.val).and_then(|u| u.own.as_ref()) {
+                Some(u) => u.sn.clone(),
+                None => return String::new(),
+            }
+        }
+        _ => return String::new(),
+    };
+    let mut out = String::new();
+    walk(tds, &sn, String::new(), &mut out, o, o1);
+    out
 }
 
 /// The pointee of a pointer that carries ownership of what it points at, or
@@ -11607,6 +11697,7 @@ fn own_chain(
     field: Option<String>,
     name: String,
     ty: &Type,
+    consts: u32,
     out: &mut Vec<OwnItem>,
 ) {
     let (Some(pn), Some(fty)) = (palow_name(tds, ty), fstar_type(tds, ty)) else {
@@ -11621,6 +11712,7 @@ fn own_chain(
         field,
         esize: None,
         inv: owned_target_inv(tds, ty),
+        writable: consts & 1 == 0,
     });
     if let Some(to) = owned_pointer(tds, ty) {
         let to = to.clone();
@@ -11630,18 +11722,28 @@ fn own_chain(
             None,
             format!("{}_1", name),
             &to,
+            consts >> 1,
             out,
         );
     }
 }
 
 /// Everything a struct's `_own` predicate covers, in field order.
-fn collect_own_items(tds: &Typedefs, si: &StructInfo, self_name: &str) -> Vec<OwnItem> {
+fn collect_own_items(
+    tds: &Typedefs,
+    si: &StructInfo,
+    self_name: &str,
+    const_pointees: &[(Rc<str>, u32)],
+) -> Vec<OwnItem> {
     let mut out = Vec::new();
     if tds.plain_structs.contains(self_name) {
         return out;
     }
     for f in &si.fields {
+        let consts = const_pointees
+            .iter()
+            .find(|(n, _)| **n == *f.name)
+            .map_or(0, |(_, m)| *m);
         // An `_array` field owns an extent. Its length is not in the
         // predicate -- see `OwnItem::esize` -- so the sequence is simply as
         // long as it is, and a struct that knows better says so in a
@@ -11664,6 +11766,7 @@ fn collect_own_items(tds: &Typedefs, si: &StructInfo, self_name: &str) -> Vec<Ow
                 field: Some(f.name.clone()),
                 esize: Some(es),
                 inv: f.inv.clone(),
+                writable: consts & 1 == 0,
             });
             continue;
         }
@@ -11689,6 +11792,7 @@ fn collect_own_items(tds: &Typedefs, si: &StructInfo, self_name: &str) -> Vec<Ow
                 field: Some(f.name.clone()),
                 esize: None,
                 inv: None,
+                writable: nested.own.iter().any(|i| i.writable),
             });
             continue;
         }
@@ -11709,6 +11813,7 @@ fn collect_own_items(tds: &Typedefs, si: &StructInfo, self_name: &str) -> Vec<Ow
             Some(f.name.clone()),
             f.name.clone(),
             &to,
+            consts,
             &mut out,
         );
     }
@@ -15909,7 +16014,16 @@ pub fn emit_palow(
             .map(|g| globals[g].clone())
             .collect();
         let decay = decayed.contains(&*fndecl.name.val.to_string());
-        let sig = match emit_fn(&tds, &env, fndecl, &granted, decay, &file_pieces) {
+        let assumed = defn.is_none() && fndecl.requires.is_empty() && fndecl.ensures.is_empty();
+        // C's `const` on a pointer typedef (`const SP s`) leaves `*s` writable.
+        let mut c_decl = fndecl.clone();
+        for a in &mut c_decl.args {
+            if assumed && a.c_mutable && a.mode == ParamMode::Const {
+                a.mode = ParamMode::Regular;
+            }
+        }
+        let fndecl = &c_decl;
+        let sig = match emit_fn(&tds, &env, fndecl, assumed, &granted, decay, &file_pieces) {
             Ok(s) => s,
             Err(why) => {
                 items.push(FnItem {
