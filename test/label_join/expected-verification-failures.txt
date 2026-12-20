@@ -1,0 +1,8 @@
+FuncImpl_cleanup_forgets
+Func_nested_forgets
+Func_clause_bad
+Func_scope_bad
+Func_scope_code_bad
+FuncImpl_lost_bad
+Func_nested_scope_bad
+Func_nested_decl_bad
