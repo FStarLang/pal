@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+callee.c:10: `Func_bump`: its body is not translated: a dereference of a struct field, whose target the contract does not grant (naming `*u->a.p` in the contract grants it)
