@@ -33,3 +33,13 @@ ghost fn refined_unfold
 {
   unfold (refined_pts pts r x q v);
 }
+
+ghost fn name_value
+  (#a: Type0)
+  (pts: a -> slprop)
+  (#v: erased a)
+  requires pts v
+  ensures  exists* (joined: a). pts joined ** pure (joined == reveal v)
+{
+  ()
+}

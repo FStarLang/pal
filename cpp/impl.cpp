@@ -4172,6 +4172,14 @@ public:
             stmts.push(mk_stmt_err(dloc.clone()));
             continue;
           }
+          // C calls the cleanup function when the variable leaves its scope;
+          // dropping that call would hide what it writes.
+          if (vd->hasAttr<CleanupAttr>()) {
+            ctx.report_diag(dloc.clone(), true,
+                            "the cleanup attribute is not supported"_rs);
+            stmts.push(mk_stmt_err(dloc.clone()));
+            continue;
+          }
           auto id = ctx.mk_ident(toStr(vd->getName()), dloc.clone());
           auto qt = vd->getType();
           if (auto *vat =
