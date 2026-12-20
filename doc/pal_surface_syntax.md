@@ -456,7 +456,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position.
+- `_pure` — function has no effects; callable in spec position if its body is one expression (`return`, `if`, locals assigned once) that reads no mutable memory and calls only `_pure` functions, or, with no body (a prototype or `_pal_admit`), if every parameter is a scalar or a struct with no pointer in it, nested structs and array fields included (a union is refused); PAL then trusts its result to depend on its arguments only (no reads of globals, or of memory through an integer). Otherwise it is an ordinary function, and PAL warns at its definition.
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.

@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+pure_fn_not_term.c:6: no specification can call it: `f` is not an F* definition: a loop in a pure function

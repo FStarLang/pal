@@ -549,6 +549,32 @@ fn main() {
             }
         }
     }
+    // A `_pure` C function that is not an F* term is an ordinary `fn`, which
+    // no specification can call: say so where it is.
+    for module in modules
+        .iter()
+        .filter(|m| m.module_name.starts_with("Func_"))
+    {
+        let (Some(code), Some(o)) = (&module.code, &module.origin) else {
+            continue;
+        };
+        for why in code.lines().filter_map(|l| l.strip_prefix("(* `")) {
+            if why.contains("` is not an F* definition: ") {
+                diags.report(Diagnostic {
+                    loc: Location {
+                        file_name: o.file.clone(),
+                        range: o.range,
+                    },
+                    level: DiagnosticLevel::Warning,
+                    msg: format!(
+                        "`{}`: no specification can call it: `{}",
+                        module.module_name,
+                        why.split(" @at ").next().unwrap().trim_end_matches(" *)")
+                    ),
+                });
+            }
+        }
+    }
     if let Some(outdir) = &cli.outdir {
         let outdir = Path::new(&outdir).to_path_buf();
         std::fs::create_dir_all(&outdir).unwrap();
