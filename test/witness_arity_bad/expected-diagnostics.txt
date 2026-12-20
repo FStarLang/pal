@@ -1,0 +1,2 @@
+witness_arity_bad.c:14: a `$witness` of 2 components before a call to `in_range`, which takes 3 ghost arguments: `lo`, `hi`, `c`
+witness_arity_bad.c:23: a `$witness` of 2 components before a call to `in_range`, which takes 3 ghost arguments: `lo`, `hi`, `c`

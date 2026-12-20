@@ -1930,7 +1930,7 @@ pub fn weakenings(module: &PalowModule) -> Vec<(String, Option<Location>)> {
 /// the contract.
 const LOC_TAG: &str = " @at ";
 
-fn loc_tag(e: &Expr) -> String {
+fn loc_tag<T>(e: &Ast<T>) -> String {
     let l = e.loc.location();
     format!(
         "{}{}:{}:{}:{}:{}",
@@ -3165,6 +3165,8 @@ struct FnSurface {
     /// supplies the latter, and implicits apply positionally.
     implicits: Vec<String>,
     ghost_args: Vec<String>,
+    /// See `precondition_ticks`.
+    ticks: (Vec<String>, Vec<String>),
     /// The mutable globals the contract hands in and back out. The body treats
     /// each as a slot it did not allocate.
     globals: Vec<Slot>,
@@ -8850,6 +8852,7 @@ fn emit_fn(
             .iter()
             .map(|g| format!("var_{}", g.name.val))
             .collect(),
+        ticks: precondition_ticks(preserved.iter().chain(&req)),
         globals: globals.to_vec(),
         uses: spec.uses.take(),
         // A contract that was dropped granted nothing, so nothing may be
@@ -15997,8 +16000,9 @@ pub fn emit_palow(
                     }),
                 fp: sig.fp.is_some(),
                 fp_wits: sig.fp_wits,
-                implicits: sig.implicits.clone(),
+                implicits: sig.implicits.iter().chain(&sig.ticks.0).cloned().collect(),
                 ghost_args: sig.ghost_args.clone(),
+                pure_ticks: sig.ticks.1.clone(),
                 params: fndecl
                     .args
                     .iter()
@@ -17025,6 +17029,8 @@ struct Callee {
     /// `_ghost_arg`s; see `Sig::implicits`.
     implicits: Vec<String>,
     ghost_args: Vec<String>,
+    /// What a `$witness` supplies when there are no `ghost_args`.
+    pure_ticks: Vec<String>,
     /// The parameters' C names, by position. An array argument's implicits
     /// are found among `implicits` by the names they are derived from.
     params: Vec<String>,
@@ -24791,6 +24797,7 @@ impl<'a> Body<'a> {
         let null_inputs = c.null_inputs.clone();
         let refined_pointees = c.refined_pointees.clone();
         let (implicits, ghost_args) = (c.implicits.clone(), c.ghost_args.clone());
+        let pure_ticks = c.pure_ticks.clone();
         let params = c.params.clone();
         // The hint belongs to the statement's outermost call, which is entered
         // first; the calls in its arguments see none.
@@ -24815,10 +24822,35 @@ impl<'a> Body<'a> {
         } else {
             self.fp_witness.take()
         };
+        let ghost_args = if ghost_args.is_empty() {
+            pure_ticks
+        } else {
+            ghost_args
+        };
         if witness.is_some() && ghost_args.is_empty() {
             return Err(format!(
                 "a `$witness` before a call to `{}`, which has no ghost arguments",
                 name.val
+            ));
+        }
+        // The witness is split by the callee's count: a tuple of another length
+        // would be ill-typed.
+        if let Some(m) = witness.as_deref().and_then(witness_arity)
+            && ghost_args.len() > 1
+            && m != ghost_args.len()
+        {
+            let names: Vec<String> = ghost_args
+                .iter()
+                .map(|g| format!("`{}`", g.strip_prefix("var_").unwrap_or(g)))
+                .collect();
+            return Err(format!(
+                "a `$witness` of {} components before a call to `{}`, which takes {} ghost \
+                 arguments: {}{}",
+                m,
+                name.val,
+                ghost_args.len(),
+                names.join(", "),
+                loc_tag(name)
             ));
         }
         let mut out = format!("func_{}", name.val);
@@ -36673,6 +36705,85 @@ fn witness_hint(code: &InlinePulseCode) -> bool {
         code.tokens.first(),
         Some(InlinePulseToken::WitnessAntiquot(_))
     )
+}
+
+/// How many components a `$witness` written out as a tuple has.
+fn witness_arity(w: &str) -> Option<usize> {
+    let mut t = unparen(w);
+    if let Some(r) = t.strip_prefix("hide ") {
+        t = unparen(r);
+    }
+    let cs: Vec<char> = t.chars().collect();
+    let (mut depth, mut n, mut i) = (0, 1, 0);
+    while i < cs.len() {
+        match cs[i] {
+            // Skip the contents of string and char literals.
+            '"' => {
+                i += 1;
+                while i < cs.len() && cs[i] != '"' {
+                    i += if cs[i] == '\\' { 2 } else { 1 };
+                }
+            }
+            '\'' if cs.get(i + 2) == Some(&'\'') => i += 2,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => n += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (n > 1).then_some(n)
+}
+
+/// The ticked names (`` $`x ``) of the precondition `clauses`, sorted as
+/// Pulse binds them after the declared implicits, and those that occur only
+/// inside a `pure`, which nothing a caller hands over determines.
+fn precondition_ticks<'a>(clauses: impl Iterator<Item = &'a String>) -> (Vec<String>, Vec<String>) {
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'';
+    let (mut all, mut outside) = (BTreeSet::new(), HashSet::new());
+    for clause in clauses {
+        let s = clause.as_bytes();
+        // The depths of the enclosing `pure (`s.
+        let (mut depth, mut pures) = (0, Vec::new());
+        let mut i = 0;
+        while i < s.len() {
+            let after_ident = i > 0 && ident(s[i - 1]);
+            match s[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    if pures.last() == Some(&depth) {
+                        pures.pop();
+                    }
+                    depth -= 1;
+                }
+                b'\'' if !after_ident && s.get(i + 1).is_some_and(|&b| ident(b)) => {
+                    let end = (i + 1..s.len()).find(|&k| !ident(s[k])).unwrap_or(s.len());
+                    let name = clause[i..end].to_string();
+                    if pures.is_empty() {
+                        outside.insert(name.clone());
+                    }
+                    all.insert(name);
+                    i = end;
+                    continue;
+                }
+                b'p' if !after_ident
+                    && clause[i..]
+                        .strip_prefix("pure")
+                        .is_some_and(|r| r.trim_start().starts_with('(')) =>
+                {
+                    pures.push(depth + 1)
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    let pure = all
+        .iter()
+        .filter(|t| !outside.contains(*t))
+        .cloned()
+        .collect();
+    (all.into_iter().collect(), pure)
 }
 
 /// Whether this ghost statement is one Palow *reads* instead of emitting.
