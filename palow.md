@@ -1214,7 +1214,9 @@ machinery only for fields something actually focuses; replace the `n`
 predicates with one `{sn}_pts_to_except a p x i` indexed by field; or give
 layer 2 a generic aggregate description and prove focus once, generically, in
 the model. Only the last removes the quadratic from the *text* as well as from
-the proof.
+the proof. A struct of more than eight fields now has the proof half of it:
+each field's focus is an instance of one lemma (`Pulse.Lib.C.Palow.Focus`),
+while its holes still spell out every other field.
 
 None of this touches the scalar layer. The first measurement's claim that
 byte-level reasoning is cheap was right about scalars and wrong to generalise:
@@ -1281,7 +1283,7 @@ in it. The fix is the same one the focus machinery needs: stop stating `n`
 things about `n` fields in a single proof. Emitting a small per-field ghost
 function for the claim, so that each field's alignment is derived and consumed
 inside its own verification condition and never enters the caller's context,
-should remove it, and is the obvious next step.
+removes most of it; a struct of more than eight fields is now carved that way.
 
 The annotation overhead is small and, as designed, lands exactly where C says
 it should. Four clauses across three shims — `xmalloc_generic`'s block
@@ -1300,8 +1302,7 @@ mechanical extra argument to `array_pts_to` in six test files, plus
  - Whether the one-module-per-declaration scheme is paying for itself. It is
    now the dominant cost on both sides for every test that is not
    aggregate-heavy, and it is a choice, not a consequence of either model.
- - The cost of the three remedies for the focus quadratic, which needs at
-   least the first of them implemented to compare against.
+ - The cost of the first two remedies for the focus quadratic.
 
 ## Implementation status
 
