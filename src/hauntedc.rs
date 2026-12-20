@@ -1251,6 +1251,7 @@ fn relex_inline_code<'a>(diagnostics: &mut Diagnostics, code: &'a InlineCode) ->
         CodeToken {
             before,
             text: Ast { loc, val: token },
+            ..
         },
     ) in code.tokens.iter().enumerate()
     {
@@ -1956,16 +1957,19 @@ pub fn process_inline_pulse(
     let raw_tokens = parse_result.output().cloned().unwrap_or_default();
 
     // Post-process: convert RawTokens to InlinePulseTokens
-    let result = raw_tokens
+    let result: Vec<InlinePulseToken> = raw_tokens
         .into_iter()
         .map(|raw| match raw {
             RawToken::Verbatim(span) => {
                 let mut ct = code.tokens[span.start].clone();
                 // If the relexer merged tokens (e.g., EqEq+Gt → EqEqGt),
                 // the span covers multiple original tokens; reconstruct text.
-                if span.end > span.start + 1 {
+                if span.end > span.start + 1 || ct.pulse.is_some() {
                     let merged: String = (span.start..span.end)
-                        .map(|i| code.tokens[i].text.val.as_ref())
+                        .map(|i| {
+                            let t = &code.tokens[i];
+                            t.pulse.as_deref().unwrap_or(&t.text.val)
+                        })
                         .collect();
                     ct.text = Ast {
                         val: Rc::from(merged.as_str()),
@@ -2013,6 +2017,7 @@ pub fn process_inline_pulse(
                         val: Rc::from(format!("$arg({})", k.trim()).as_str()),
                         loc: ct.text.loc.clone(),
                     },
+                    pulse: None,
                 })
             }
             RawToken::TypeAntiquot {
@@ -2159,10 +2164,40 @@ pub fn process_inline_pulse(
                         val: Rc::from(result_text.as_str()),
                         loc: ct.text.loc.clone(),
                     },
+                    pulse: None,
                 })
             }
         })
         .collect();
+
+    // An F* comment left open here would take in what is joined after it.
+    let text: String = result
+        .iter()
+        .map(|t| match t {
+            InlinePulseToken::Verbatim(ct) if !ct.text.val.starts_with(['"', '\'']) => {
+                format!("{}{}", ct.before, ct.text.val)
+            }
+            _ => " ".to_string(),
+        })
+        .collect();
+    let mut depth = 0;
+    for (i, _) in text.char_indices() {
+        if text[i..].starts_with("(*") {
+            depth += 1;
+        } else if text[i..].starts_with("*)") && !text[..i].ends_with('(') {
+            depth -= 1;
+            if depth < 0 {
+                break;
+            }
+        }
+    }
+    if depth != 0 {
+        diagnostics.report(Diagnostic {
+            loc: fallback_loc.location().clone(),
+            level: DiagnosticLevel::Error,
+            msg: "inline Pulse whose F* comments `(*` and `*)` do not balance".to_string(),
+        });
+    }
 
     InlinePulseCode { tokens: result }
 }

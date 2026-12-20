@@ -729,13 +729,14 @@ impl InlineCodeBuilder {
     fn new() -> InlineCodeBuilder {
         InlineCodeBuilder(InlineCode { tokens: vec![] })
     }
-    fn push_token(&mut self, before: &'static str, loc: Rc<SourceInfo>, tok: &str) {
+    fn push_token(&mut self, before: &'static str, loc: Rc<SourceInfo>, tok: &str, pulse: &str) {
         self.0.tokens.push(CodeToken {
             before: before,
             text: Ast {
                 val: Rc::from(tok),
                 loc: loc,
             },
+            pulse: (pulse != tok).then(|| Rc::from(pulse)),
         })
     }
     fn insert_into_map(self, idx: u32, snippets: &mut SnippetMap) {

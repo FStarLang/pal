@@ -206,6 +206,8 @@ public:
     auto &sm = compilerInst.getSourceManager();
     auto &langOpts = compilerInst.getLangOpts();
     if (Args) {
+      bool capture =
+          MacroNameTok.getIdentifierInfo()->getName() == "__capture_args";
       InlineCodeBuilder toks = InlineCodeBuilder::new_();
       unsigned numArgs = Args->getNumMacroArguments();
       for (unsigned i = 0; i < numArgs; ++i) {
@@ -245,7 +247,37 @@ public:
           Ref<rust::Str> before = tok.isAtStartOfLine()   ? "\n"_rs
                                   : tok.hasLeadingSpace() ? " "_rs
                                                           : ""_rs;
-          toks.push_token(before, std::move(loc), toStr(spelling));
+          // As Pulse text, <stdbool.h>'s `true`, `false` and `bool` and
+          // pal.h's `assert` are not C macros, and `/\` ending a line is not
+          // `/` followed by a line splice.
+          std::string pulse = spelling;
+          for (SourceLocation l = tok.getLocation(); capture && l.isMacroID();
+               l = sm.getImmediateMacroCallerLoc(l)) {
+            if (!sm.isMacroBodyExpansion(l))
+              continue;
+            StringRef name = Lexer::getImmediateMacroName(l, sm, langOpts);
+            if (((name == "true" || name == "false" || name == "bool") &&
+                 llvm::sys::path::filename(sm.getFilename(
+                     sm.getImmediateSpellingLoc(l))) == "stdbool.h") ||
+                (name == "assert" && spelling == "__pal_c_assert")) {
+              pulse = name.str();
+              break;
+            }
+          }
+          if (capture && spelling == "/") {
+            char const *p =
+                sm.getCharacterData(sm.getSpellingLoc(tok.getLocation())) +
+                tok.getLength();
+            if (*p == '\\') {
+              do
+                ++p;
+              while (*p == ' ' || *p == '\t');
+              if (*p == '\n' || *p == '\r')
+                pulse += "\\";
+            }
+          }
+          toks.push_token(before, std::move(loc), toStr(spelling),
+                          toStr(pulse));
         }
       }
       unsigned ctr = compilerInst.getPreprocessor().getCounterValue();

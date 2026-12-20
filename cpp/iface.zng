@@ -262,7 +262,7 @@ mod crate::clang {
     type InlineCodeBuilder {
         #heap_allocated;
         fn new() -> InlineCodeBuilder;
-        fn push_token(&mut self, &str, Rc<SourceInfo>, &str);
+        fn push_token(&mut self, &str, Rc<SourceInfo>, &str, &str);
         fn insert_into_map(self, u32, &mut SnippetMap);
     }
 

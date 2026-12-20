@@ -698,6 +698,8 @@ pub struct TypeDefn {
 pub struct CodeToken {
     pub before: &'static str,
     pub text: Ast<Rc<str>>,
+    /// The token as Pulse text, where that differs from C (`true`, not `1`).
+    pub pulse: Option<Rc<str>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]

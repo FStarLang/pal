@@ -427,7 +427,7 @@ hint before the first is used, and `$arg` out of range or outside a hint
 
 ### Antiquotation
 
-Inside an `_inline_pulse(...)` body — and the spec macros built on it — text is emitted to Pulse **verbatim**; antiquotations are the `$`-prefixed forms PAL rewrites into C-level entities (`exists*`, `**`, `pure`, module names, etc. pass through untouched).
+Inside an `_inline_pulse(...)` body — and the spec macros built on it — text is emitted to Pulse **verbatim** after C macro expansion, except that `true`, `false` and `bool` from `<stdbool.h>` and pal.h's `assert` are left as written; antiquotations are the `$`-prefixed forms PAL rewrites into C-level entities (`exists*`, `**`, `pure`, module names, etc. pass through untouched).
 
 | form | emits |
 |------|-------|

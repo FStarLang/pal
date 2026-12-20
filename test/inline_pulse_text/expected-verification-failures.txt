@@ -1,0 +1,5 @@
+FuncImpl_invariant_bad
+FuncImpl_inv_comment_bad
+FuncImpl_inv_char_bad
+Func_twice_comment_bad
+Func_twice_bad
