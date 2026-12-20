@@ -461,7 +461,7 @@ dropped (`test/ghost_in_expr_refused`).
 
 ### Antiquotation
 
-Inside an `_inline_pulse(...)` body — and the spec macros built on it — text is emitted to Pulse **verbatim**; antiquotations are the `$`-prefixed forms PAL rewrites into C-level entities (`exists*`, `**`, `pure`, module names, etc. pass through untouched).
+Inside an `_inline_pulse(...)` body — and the spec macros built on it — text is emitted to Pulse **verbatim** after C macro expansion, except that `true`, `false` and `bool` from `<stdbool.h>` and pal.h's `assert` are left as written. PAL refuses a fragment whose comments or parentheses do not balance as F* reads them, or that uses `//` or a ``` ``name`` ```. Antiquotations are the `$`-prefixed forms PAL rewrites into C-level entities (`exists*`, `**`, `pure`, module names, etc. pass through untouched).
 
 | form | emits |
 |------|-------|

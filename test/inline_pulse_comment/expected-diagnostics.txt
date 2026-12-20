@@ -1,0 +1,14 @@
+# Expected translation diagnostic substrings
+inline_pulse_comment.c:6: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:23: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:36: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:48: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:63: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:77: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:89: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:97: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:105: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:112: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:119: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:120: inline Pulse whose parentheses or comments do not balance as F* reads them
+inline_pulse_comment.c:121: inline Pulse whose parentheses or comments do not balance as F* reads them
