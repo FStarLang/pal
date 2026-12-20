@@ -6761,7 +6761,7 @@ fn emit_fn(
                         "unless_null {} ({}_pts_to_uninit {})",
                         pname, pn, pname
                     ));
-                    if !storable_struct(tds, pt) {
+                    if !out_slot(tds, pt) {
                         outs.push(OwnedParam {
                             base: base.clone(),
                             vty: vty.clone(),
@@ -6862,7 +6862,7 @@ fn emit_fn(
             // uninitialised points-to.
             ParamMode::Out if extent(tds, &arg.ty) == Some(Extent::One) => {
                 req.push(format!("{}_pts_to_uninit {}", pn, pname));
-                if !storable_struct(tds, pt) {
+                if !out_slot(tds, pt) {
                     outs.push(OwnedParam {
                         base: base.clone(),
                         vty: vty.clone(),
@@ -13833,6 +13833,14 @@ fn storable_struct(tds: &Typedefs, ty: &Type) -> bool {
     }
 }
 
+/// Whether a single-object `_out` pointee is tracked as a slot of its own.
+fn out_slot(tds: &Typedefs, pt: &Type) -> bool {
+    match &peel(tds, pt).val {
+        TypeT::TypeRef(TypeRefKind::Union(n)) => !is_overlay(tds, &n.val),
+        _ => storable_struct(tds, pt),
+    }
+}
+
 fn const_fn_ptr(g: &str) -> String {
     format!(
         "(of_fn_div (pre_of Funcptr_{g}.func_{g}__fp) \
@@ -17396,6 +17404,13 @@ struct Body<'a> {
     loop_mark: Option<usize>,
     /// Locals carried as storage, not initialized values, by this loop.
     loop_storage: Vec<usize>,
+    /// This loop's locals unwritten only on its first arrival (see `loop_`),
+    /// and their ghost flag.
+    loop_first: Option<(String, Vec<usize>)>,
+    /// The same, for the loop `frame` is stating the invariant of.
+    first_plan: Option<(String, Vec<usize>)>,
+    /// The flags of all enclosing such loops, freed by a `return`.
+    first_flags: Vec<String>,
     /// Ghost mirrors of the locals an enclosing loop's `_ensures` talks about,
     /// keyed by the local's name. Pulse's `while` takes an `ensures` that is a
     /// *prop* over the enclosing scope, and every local a loop invariant binds
@@ -27565,6 +27580,22 @@ impl<'a> Body<'a> {
             {
                 continue;
             }
+            if let Some((flag, first)) = &self.first_plan
+                && first.contains(&i)
+            {
+                let b = format!("inv_{}", touch);
+                binders.push(format!("({}: {})", b, s.fstar_ty));
+                owns.push(format!(
+                    "cond {}_v ({}) ({}_pts_to_uninit {})",
+                    flag,
+                    s.pts_to(&b),
+                    s.palow_ty,
+                    s.addr
+                ));
+                bound.push(s.name.clone());
+                locals.insert(s.name.clone(), b);
+                continue;
+            }
             let explicitly_owned = stated.contains(&s.name) || stated.contains(touch);
             if only_spliced && !explicitly_owned {
                 if !s.init {
@@ -28070,6 +28101,48 @@ impl<'a> Body<'a> {
         ensures: &Exprs,
         body: &Stmts,
     ) -> Result<(), String> {
+        // Locals unwritten on entry that every iteration writes, in a loop
+        // that cannot be left before an iteration is over.
+        let once = match &strip_casts(cond).val {
+            ExprT::IntLit(n, _) => n.to_string() != "0",
+            // A desugared `do`/`while`, whose `cont` is `true` on entry.
+            ExprT::Var(c) => c.val.starts_with("__do_cont_"),
+            _ => false,
+        };
+        // A loop contract or an ownership clause frames the loop itself.
+        let first = if once
+            && requires.is_empty()
+            && ensures.is_empty()
+            && !frame_clauses(self.tds, inv)
+                .iter()
+                .any(|e| is_slprop_clause(self.tds, e))
+        {
+            (0..self.slots.len())
+                .filter(|&i| {
+                    let s = &self.slots[i];
+                    !s.init
+                        && written_each_iteration(body, &s.name)
+                        && self
+                            .env
+                            .local_type(&s.name)
+                            .is_some_and(|ty| zero_value(self.tds, &ty).is_ok())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.loop_with(cond, inv, requires, ensures, body, first)
+    }
+
+    fn loop_with(
+        &mut self,
+        cond: &Expr,
+        inv: &Exprs,
+        requires: &Exprs,
+        ensures: &Exprs,
+        body: &Stmts,
+        first: Vec<usize>,
+    ) -> Result<(), String> {
         let breaks = has_break(body);
 
         // A loop's `_requires` is the part of its invariant a `break` does not
@@ -28099,14 +28172,42 @@ impl<'a> Body<'a> {
             val: StmtT::Call(Rc::new(cond.clone())),
             loc: cond.loc.clone(),
         }));
+        // The invariant holds a local of `first` as `cond w (value) (storage)`,
+        // the flag `w` being set by every way out of an iteration.
+        let written = if first.is_empty() {
+            None
+        } else {
+            let flag = self.fresh("written");
+            self.lines.push(format!(
+                "let {} = Pulse.Lib.GhostReference.alloc false;",
+                flag
+            ));
+            for &i in &first {
+                let ty = self.env.local_type(&self.slots[i].name).ok_or("a local")?;
+                let (p, q) = self.first_states(i, &zero_value(self.tds, &ty)?);
+                self.lines
+                    .push(format!("intro_cond_false ({}) ({});", p, q));
+            }
+            self.first_plan = Some((flag.clone(), first.clone()));
+            Some(flag)
+        };
         let (binders, mut owns, mut props, storage, groups) = if contract {
             self.frame_ext(inv, &[requires, ensures], "a loop", Some(&iteration))?
         } else {
             let (b, o, p, st) = self.frame(inv, "a loop", Some(&iteration))?;
             (b, o, p, st, Vec::new())
         };
+        self.first_plan = None;
         let mut binders = binders;
         let bound = std::mem::take(&mut self.frame_slots);
+        if let Some(w) = &written {
+            binders.push(format!("({}_v: bool)", w));
+            owns.push(format!("Pulse.Lib.GhostReference.pts_to {} {}_v", w, w));
+            // A `do`/`while`'s guard holds until the flag is set.
+            if let ExprT::Var(c) = &strip_casts(cond).val {
+                props.push(format!("({}_v == false ==> inv_{} == true)", w, c.val));
+            }
+        }
         let flag = if contract {
             let flag = self.fresh("broke");
             self.lines.push(format!(
@@ -28209,6 +28310,11 @@ impl<'a> Body<'a> {
         let outer_flag = std::mem::replace(&mut self.break_flag, flag.clone());
         let was_mark = self.loop_mark.replace(self.slots.len());
         let outer_storage = std::mem::replace(&mut self.loop_storage, storage);
+        let outer_first = std::mem::replace(
+            &mut self.loop_first,
+            written.clone().map(|w| (w, first.clone())),
+        );
+        self.first_flags.extend(written.clone());
         let inits: Vec<bool> = self.slots.iter().map(|s| s.init).collect();
         // A declaration inside the body is in scope for the rest of the body
         // and nowhere else, so the environment is extended as the statements
@@ -28218,6 +28324,20 @@ impl<'a> Body<'a> {
         let outer_prescattered = self.prescattered.clone();
         let mark = self.slots.len();
         let r = (|| -> Result<(), String> {
+            for &i in &first {
+                let (w, v) = (self.fresh("written"), self.fresh("value"));
+                let (p, q) = self.first_states(i, &v);
+                let s = &self.slots[i];
+                let forget = format!("{}_forget {}", s.palow_ty, s.addr);
+                self.lines.push(format!(
+                    "with {} {}. assert (cond {} ({}) ({}));",
+                    w, v, w, p, q
+                ));
+                self.lines.push(format!(
+                    "cond_forget {} ({}) ({}) (fun _ -> {});",
+                    w, p, q, forget
+                ));
+            }
             let folded = fold_exits(body);
             // Where the body ends in an `if` one arm of which leaves, the
             // start of its lines and whether `then` is the arm that falls
@@ -28246,6 +28366,7 @@ impl<'a> Body<'a> {
             // jump; the closing brace is not reached.
             if !exits(&folded) {
                 self.forget_loop_storage()?;
+                self.close_first();
             }
             if SPLIT_INVARIANTS.load(std::sync::atomic::Ordering::Relaxed)
                 && !contract
@@ -28270,7 +28391,7 @@ impl<'a> Body<'a> {
             if let Some((start, arms)) = tail_if {
                 sink_release(&mut self.lines, start, released, arms);
             }
-            for &i in &self.loop_storage {
+            for &i in self.loop_storage.iter().chain(&first) {
                 self.slots[i].init = false;
                 self.slots[i].holds_fn.clear();
                 self.slots[i].holds_block.clear();
@@ -28287,6 +28408,10 @@ impl<'a> Body<'a> {
         self.break_flag = outer_flag;
         self.loop_mark = was_mark;
         self.loop_storage = outer_storage;
+        self.loop_first = outer_first;
+        if written.is_some() {
+            self.first_flags.pop();
+        }
         let body_lines = std::mem::replace(&mut self.lines, outer);
         r?;
         if self.slots.iter().map(|s| s.init).ne(inits) {
@@ -28347,7 +28472,12 @@ impl<'a> Body<'a> {
                 }
                 self.mirror_reads = false;
             }
-            if ens.is_empty() {
+            if let Some(w) = &written {
+                self.lines.push(format!(
+                    "  ensures (Pulse.Lib.GhostReference.op_Bang {} == true)",
+                    w
+                ));
+            } else if ens.is_empty() {
                 self.lines.push("  ensures true".to_string());
             } else {
                 self.lines
@@ -28365,6 +28495,22 @@ impl<'a> Body<'a> {
             self.lines
                 .push(format!("Pulse.Lib.GhostReference.free {};", gm));
         }
+        if let Some(w) = &written {
+            let flag = self.fresh("written");
+            for &i in &first {
+                let v = self.fresh("value");
+                let (p, q) = self.first_states(i, &v);
+                self.lines.push(format!(
+                    "with {} {}. assert (Pulse.Lib.GhostReference.pts_to {} {} ** cond {} ({}) ({}));",
+                    flag, v, w, flag, flag, p, q
+                ));
+                self.lines
+                    .push(format!("elim_cond_true {} ({}) ({});", flag, p, q));
+                self.slots[i].init = true;
+            }
+            self.lines
+                .push(format!("Pulse.Lib.GhostReference.free {};", w));
+        }
         if let Some(flag) = &flag {
             self.lines
                 .push(format!("Pulse.Lib.GhostReference.free {};", flag));
@@ -28381,6 +28527,30 @@ impl<'a> Body<'a> {
             self.lines.push(format!("assert ({});", p));
         }
         Ok(())
+    }
+
+    /// A `loop_first` local's two states: holding `v`, and storage.
+    fn first_states(&self, i: usize, v: &str) -> (String, String) {
+        let s = &self.slots[i];
+        (
+            s.pts_to(v),
+            format!("{}_pts_to_uninit {}", s.palow_ty, s.addr),
+        )
+    }
+
+    /// A way out of an iteration, which has written the `loop_first` locals.
+    fn close_first(&mut self) {
+        let Some((flag, first)) = self.loop_first.clone() else {
+            return;
+        };
+        self.lines
+            .push(format!("Pulse.Lib.GhostReference.write {} true;", flag));
+        for &i in &first {
+            let v = self.fresh("value");
+            let (p, q) = self.first_states(i, &v);
+            self.lines.push(format!("with {}. assert ({});", v, p));
+            self.lines.push(format!("intro_cond_true ({}) ({});", p, q));
+        }
     }
 
     fn forget_loop_storage(&mut self) -> Result<(), String> {
@@ -29809,6 +29979,7 @@ impl<'a> Body<'a> {
                 self.lines.extend(close);
                 self.release_from(self.loop_mark.unwrap_or(self.slots.len()));
                 self.forget_loop_storage()?;
+                self.close_first();
                 if matches!(s.val, StmtT::Break)
                     && let Some(flag) = &self.break_flag
                 {
@@ -31514,6 +31685,12 @@ impl<'a> Body<'a> {
     }
 
     fn release_from(&mut self, mark: usize) {
+        if mark == 0 {
+            for w in self.first_flags.clone() {
+                self.lines
+                    .push(format!("Pulse.Lib.GhostReference.free {};", w));
+            }
+        }
         // Leaving the function: anything still held has to go, including a
         // validity seeded for a use that did not consume it -- storing a
         // decayed function in a slot, say.
@@ -35732,6 +35909,9 @@ fn emit_body(
         mut_lend: false,
         loop_mark: None,
         loop_storage: Vec::new(),
+        loop_first: None,
+        first_plan: None,
+        first_flags: Vec::new(),
         mirrors: HashMap::new(),
         mirror_reads: false,
         break_flag: None,
@@ -35843,7 +36023,7 @@ fn emit_body(
                 && let TypeT::Pointer(pt, _) = &peel(tds, &a.ty).val
                 && let Some(pn) = palow_name(tds, pt)
                 && let Some(fty) = fstar_type(tds, pt)
-                && storable_struct(tds, pt)
+                && out_slot(tds, pt)
             {
                 b.slots.push(Slot {
                     name: format!("*{}", n),
@@ -36118,6 +36298,50 @@ fn exits(stmts: &Stmts) -> bool {
         } => exits(then_branch) && exits(else_branch),
         _ => false,
     })
+}
+
+/// Whether `x = e` comes before every way out of an iteration of a loop body:
+/// its end, `break` and `continue`.
+fn written_each_iteration(body: &Stmts, x: &str) -> bool {
+    // Where `ss` falls through, whether `x` is written; `None` if it does not.
+    fn go(ss: &Stmts, x: &str, mut w: bool, ok: &mut bool) -> Option<bool> {
+        for s in ss.iter() {
+            let arms: Vec<&Stmts> = match &s.val {
+                StmtT::Assign(l, _) if lvalue_name(l).as_deref() == Some(x) => {
+                    w = true;
+                    continue;
+                }
+                StmtT::Break | StmtT::Continue => {
+                    *ok &= w;
+                    return None;
+                }
+                StmtT::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => vec![then_branch, else_branch],
+                StmtT::Match {
+                    branches,
+                    default_branch,
+                    ..
+                } => branches
+                    .iter()
+                    .map(|b| &*b.body)
+                    .chain([&**default_branch])
+                    .collect(),
+                _ => continue,
+            };
+            let ends: Vec<bool> = arms.into_iter().filter_map(|a| go(a, x, w, ok)).collect();
+            if ends.is_empty() {
+                return None;
+            }
+            w = ends.iter().all(|e| *e);
+        }
+        Some(w)
+    }
+    let mut ok = true;
+    let end = go(body, x, false, &mut ok);
+    ok && end != Some(false)
 }
 
 /// A loop body's statements with each `if` one of whose arms always leaves

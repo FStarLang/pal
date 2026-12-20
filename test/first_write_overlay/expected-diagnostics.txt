@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+`Func_overlay_whole`: its body is not translated: a dereference of `u`, whose ownership the contract does not state

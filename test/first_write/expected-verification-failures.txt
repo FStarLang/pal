@@ -1,0 +1,2 @@
+FuncImpl_zero_claim_bad
+Func_wrong_member_bad

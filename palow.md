@@ -6759,7 +6759,7 @@ Limitations:
     - A struct `_out` is the slot `*p`. Once it is written, a loop that
       touches it restates it in the invariant like any other slot, and the
       author's clauses read it as `p->x`. A loop that writes it for the
-      first time is refused, as for a local.
+      first time is refused, as for a local the loop may leave unwritten.
     - An `_out` array is restated in the invariant by its `option` view,
       with its length tied to the caller's. A clause that reads a cell,
       such as `a[j] == 0`, also claims that the cell holds a value: the
