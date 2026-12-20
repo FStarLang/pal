@@ -5228,6 +5228,23 @@ impl<'a> Spec<'a> {
                                 return Ok(l);
                             }
                         }
+                        // `(T *)(uintptr_t)p` is `p`, as the front end reads it
+                        // in a body.
+                        if matches!(peel(self.tds, to).val, TypeT::Pointer(..))
+                            && let ExprT::Cast(p, int) = &strip_vattr(inner).val
+                            && match &peel(self.tds, int).val {
+                                TypeT::Int { width, .. } => {
+                                    u64::from(*width) >= 8 * self.tds.ptr_bytes
+                                }
+                                TypeT::SizeT => true,
+                                _ => false,
+                            }
+                            && self
+                                .ty_of(p)
+                                .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::Pointer(..)))
+                        {
+                            return self.value(p, w);
+                        }
                         // C's conversions to and from `_Bool`, which is how
                         // a predicate written over integers reaches a `bool`
                         // and back. Neither can lose information, so neither
@@ -31797,7 +31814,8 @@ fn convert_scalar(from: &Type, to: &Type, v: &str, ptr_bytes: u64) -> Result<Str
         // is the honest translation -- "address A holds an object of type T"
         // is a fact about a linker script, not about the C.
         //
-        // A program that does mean the round trip writes it through
+        // Other than `(T *)(uintptr_t)p`, which bodies and contracts read as
+        // `p`, a program that does mean the round trip writes it through
         // `uintptr_to_ptr`, which charges for a usable pointer with `exposed`
         // and `in_footprint`. That cannot be reached from a cast alone.
         (TypeT::Int { .. } | TypeT::SizeT, TypeT::Pointer(..))
