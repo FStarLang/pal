@@ -221,7 +221,7 @@ fn compatible_signature(a: &CSymbol, b: &CSymbol) -> bool {
     false
 }
 
-fn normalize_type(
+pub(crate) fn normalize_type(
     ty: &Rc<Type>,
     aliases: &HashMap<Rc<str>, Rc<Type>>,
     seen: &mut Bound,

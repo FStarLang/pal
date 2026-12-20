@@ -5,6 +5,7 @@ use crate::{
     diag::{Diagnostic, DiagnosticLevel, Diagnostics},
     env::Env,
     ir::*,
+    pass::linkage::normalize_type,
 };
 
 fn report(diags: &mut Diagnostics, msg: String, loc: &SourceInfo) {
@@ -115,6 +116,26 @@ fn contract(decl: &FnDecl) -> Contract {
     }
 }
 
+/// The kinds of the pointers in a type, outermost first.
+fn pointer_kinds(ty: &Type, out: &mut Vec<PointerKind>) {
+    match &ty.val {
+        TypeT::Pointer(inner, kind) => {
+            out.push(kind.clone());
+            pointer_kinds(inner, out);
+        }
+        TypeT::FixedArray(inner, _)
+        | TypeT::FlexArray(inner)
+        | TypeT::Plain(inner)
+        | TypeT::Nullable(inner)
+        | TypeT::Overread(inner)
+        | TypeT::Refine(inner, _)
+        | TypeT::RefineAlways(inner, _)
+        | TypeT::RefineUninit(inner, _)
+        | TypeT::RefineValue(inner, ..) => pointer_kinds(inner, out),
+        _ => {}
+    }
+}
+
 /// Whether two declarations annotate the same places of their types the same
 /// way, up to the names of their parameters.
 fn types_agree(earlier: &FnDecl, later: &FnDecl) -> bool {
@@ -137,15 +158,51 @@ fn types_agree(earlier: &FnDecl, later: &FnDecl) -> bool {
 /// annotations if both state at least those, and their specifications too if
 /// both state them.
 fn contracts_agree(earlier: &FnDecl, later: &FnDecl) -> bool {
+    // Two declarations the definition adopts from are merged position by
+    // position in Phase 2, which also compares their types.
+    let types =
+        || (earlier.adopts_signature && later.adopts_signature) || types_agree(earlier, later);
     match contract(earlier).min(contract(later)) {
         Contract::Bare => true,
-        Contract::Types => types_agree(earlier, later),
+        Contract::Types => types(),
         Contract::Specs => {
             let renames = param_renames(earlier, later);
             rename_specs(&earlier.requires, &renames) == later.requires
                 && rename_specs(&earlier.ensures, &renames) == later.ensures
-                && types_agree(earlier, later)
+                && types()
         }
+    }
+}
+
+/// Whether two spec clauses are the same up to the typedefs their types are
+/// named through, and to how a zero compared with `==` is cast (`NULL` is
+/// `(void *)0`).
+fn same_spec(a: &Expr, b: &Expr, typedefs: &HashMap<Rc<str>, Rc<Type>>) -> bool {
+    let same = |x: &Expr, y: &Expr| same_spec(x, y, typedefs);
+    let same_ty = |t: &Rc<Type>, u: &Rc<Type>| {
+        normalize_type(t, typedefs, &mut HashSet::new())
+            == normalize_type(u, typedefs, &mut HashSet::new())
+    };
+    match (&a.val, &b.val) {
+        (ExprT::BinOp(BinOp::Eq, a1, a2), ExprT::BinOp(BinOp::Eq, b1, b2)) => {
+            let operand = |x: &Expr, y: &Expr| same(x, y) || (is_zero(x) && is_zero(y));
+            operand(a1, b1) && operand(a2, b2)
+        }
+        (ExprT::BinOp(op, a1, a2), ExprT::BinOp(op2, b1, b2)) => {
+            op == op2 && same(a1, b1) && same(a2, b2)
+        }
+        (ExprT::UnOp(op, x), ExprT::UnOp(op2, y)) => op == op2 && same(x, y),
+        (ExprT::Cast(x, t), ExprT::Cast(y, u)) => same_ty(t, u) && same(x, y),
+        (ExprT::SizeOf(t), ExprT::SizeOf(u)) => same_ty(t, u),
+        _ => a == b,
+    }
+}
+
+fn is_zero(e: &Expr) -> bool {
+    match &e.val {
+        ExprT::IntLit(n, _) => **n == num_bigint::BigInt::ZERO,
+        ExprT::Cast(x, _) => is_zero(x),
+        _ => false,
     }
 }
 
@@ -359,6 +416,29 @@ pub(crate) fn rename_type_in_place(ty: &mut Type, renames: &HashMap<Rc<str>, Rc<
 }
 
 pub fn merge(diags: &mut Diagnostics, tu: &mut TranslationUnit) {
+    // Phase 1 keeps one declaration of each function, so first record what
+    // Phase 2 needs of all of them: those whose signature the definition
+    // adopts, and the files of those without `_requires`/`_ensures`.
+    let mut adopted: HashMap<Rc<str>, Vec<FnDecl>> = HashMap::new();
+    let mut unspecified_in: HashMap<Rc<str>, Vec<Rc<str>>> = HashMap::new();
+    for decl in &tu.decls {
+        if let DeclT::FnDecl(d) = &decl.val {
+            if d.adopts_signature {
+                adopted
+                    .entry(d.name.val.clone())
+                    .or_default()
+                    .push(d.clone());
+            }
+            if d.requires.is_empty() && d.ensures.is_empty() {
+                let file = d.name.loc.location().file_name.clone();
+                unspecified_in
+                    .entry(d.name.val.clone())
+                    .or_default()
+                    .push(file);
+            }
+        }
+    }
+
     // === Phase 1: Deduplicate identical declarations from shared headers ===
     // For each declaration kind+name, keep the most complete content at the
     // earliest (first) position. This preserves the source ordering so that later
@@ -511,15 +591,24 @@ pub fn merge(diags: &mut Diagnostics, tu: &mut TranslationUnit) {
     // definition is checked against a predicate mentioning names it does not
     // bind.
     let mut arg_type_renames: Vec<(usize, HashMap<Rc<str>, Rc<Ident>>)> = Vec::new();
-    // Parameter and return types a definition adopts from the declaration an
-    // alias gave it (`FnDecl::adopts_signature`).
-    let mut signature_copies: Vec<(usize, Vec<Rc<Type>>, Rc<Type>)> = Vec::new();
+    // Parameter types and modes and the return type a definition adopts
+    // (`FnDecl::adopts_signature`).
+    let mut signature_copies: Vec<(usize, Vec<(Rc<Type>, ParamMode)>, Rc<Type>)> = Vec::new();
 
     // Build an Env for type comparison (need typedef resolution)
     let mut env = Env::new();
     for decl in tu.decls.iter() {
         env.push_decl(decl);
     }
+
+    let typedefs: HashMap<Rc<str>, Rc<Type>> = tu
+        .decls
+        .iter()
+        .filter_map(|d| match &d.val {
+            DeclT::Typedef(td) => Some((td.name.val.clone(), td.body.clone())),
+            _ => None,
+        })
+        .collect();
 
     // Match each FnDecl to its FnDefn
     for (i, decl) in tu.decls.iter().enumerate() {
@@ -533,20 +622,80 @@ pub fn merge(diags: &mut Diagnostics, tu: &mut TranslationUnit) {
 
                     let renames = param_renames(fn_decl, &defn.decl);
 
-                    // Validate types match. A declaration made for an alias's
-                    // contract instead lends its (annotated) types to the
-                    // definition: clang already checked that the C types agree.
-                    if fn_decl.adopts_signature {
-                        let args = fn_decl
-                            .args
-                            .iter()
-                            .map(|a| {
-                                let mut ty = (*a.ty).clone();
-                                rename_type_in_place(&mut ty, &renames);
-                                Rc::new(ty)
-                            })
-                            .collect();
-                        signature_copies.push((defn_idx, args, fn_decl.ret_type.clone()));
+                    // Validate types match. Declarations made for an alias's
+                    // contract, or after the definition, instead lend it their
+                    // annotated types and `_out`/`_consumes` modes: clang already
+                    // checked that the C types agree. Those that lend something
+                    // at one parameter must agree on it; a plain one neither
+                    // objects nor erases it.
+                    if let Some(adopted) = adopted.get(&fn_decl.name.val) {
+                        // At each parameter (`None`: the result), the type
+                        // that declarations lend, in the definition's names.
+                        // Each also with its typedefs expanded, which is what
+                        // decides whether it carries anything there.
+                        let lent = |at: Option<usize>| -> Vec<(Type, Type)> {
+                            adopted
+                                .iter()
+                                .filter_map(|d| {
+                                    let ty = match at {
+                                        Some(i) => &d.args.get(i)?.ty,
+                                        None => &d.ret_type,
+                                    };
+                                    let renames = param_renames(d, &defn.decl);
+                                    let mut ty = (**ty).clone();
+                                    rename_type_in_place(&mut ty, &renames);
+                                    let expanded = normalize_type(
+                                        &Rc::new(ty.clone()),
+                                        &typedefs,
+                                        &mut HashSet::new(),
+                                    );
+                                    let mut kinds = Vec::new();
+                                    pointer_kinds(&expanded, &mut kinds);
+                                    (has_type_annotation(&expanded)
+                                        || kinds.iter().any(|k| *k != PointerKind::Unknown))
+                                    .then(|| (ty, (*expanded).clone()))
+                                })
+                                .collect()
+                        };
+                        let same = |a: &Type, b: &Type| {
+                            let (mut x, mut y) = (Vec::new(), Vec::new());
+                            pointer_kinds(a, &mut x);
+                            pointer_kinds(b, &mut y);
+                            annotations_agree(a, b) && x == y
+                        };
+                        let adopt = |at: Option<usize>, own: &Rc<Type>| {
+                            let lent = lent(at);
+                            let agree = lent.iter().all(|a| lent.iter().all(|b| same(&a.1, &b.1)));
+                            (
+                                lent.into_iter()
+                                    .next()
+                                    .map_or(own.clone(), |l| Rc::new(l.0)),
+                                agree,
+                            )
+                        };
+                        let (ret_type, mut agree) = adopt(None, &defn.decl.ret_type);
+                        let mut args = Vec::new();
+                        for (i, arg) in defn.decl.args.iter().enumerate() {
+                            let modes: Vec<ParamMode> = adopted
+                                .iter()
+                                .filter_map(|d| d.args.get(i).map(|a| a.mode))
+                                .filter(|m| matches!(m, ParamMode::Out | ParamMode::Consumed))
+                                .collect();
+                            let (ty, same_ty) = adopt(Some(i), &arg.ty);
+                            agree &= same_ty && modes.iter().all(|m| *m == modes[0]);
+                            args.push((ty, modes.first().copied().unwrap_or(arg.mode)));
+                        }
+                        if !agree {
+                            report(
+                                diags,
+                                format!(
+                                    "multiple declarations of {} have differing specifications",
+                                    fn_decl.name.val
+                                ),
+                                &fn_decl.name.loc,
+                            );
+                        }
+                        signature_copies.push((defn_idx, args, ret_type));
                     } else if !types_match(&env, fn_decl, &defn.decl) {
                         report(
                             diags,
@@ -568,27 +717,40 @@ pub fn merge(diags: &mut Diagnostics, tu: &mut TranslationUnit) {
                     let defn_has_specs =
                         !defn.decl.requires.is_empty() || !defn.decl.ensures.is_empty();
 
-                    if defn_has_specs && !decl_has_specs {
-                        // Specs on the definition but not on the declaration — error
-                        report(
-                            diags,
-                            format!(
+                    let defn_file = &defn.decl.name.loc.location().file_name;
+                    if defn_has_specs
+                        && !decl_has_specs
+                        && unspecified_in
+                            .get(&fn_decl.name.val)
+                            .is_some_and(|files| files.iter().any(|file| file != defn_file))
+                    {
+                        // The definition's specs are the function's, but a file
+                        // translated separately may see only a declaration in
+                        // another file, a header say.
+                        diags.report(Diagnostic {
+                            loc: defn.decl.name.loc.location().clone(),
+                            level: DiagnosticLevel::Warning,
+                            msg: format!(
                                 "definition of {} has specifications, but its declaration does not; \
-                             specifications should be on the declaration",
+                                 callers that see only the declaration, as in a file translated \
+                                 separately, are not checked against them; specifications \
+                                 should be on the declaration",
                                 fn_decl.name.val
                             ),
-                            &defn.decl.name.loc,
-                        );
-                        continue;
+                        });
                     }
 
                     if decl_has_specs && defn_has_specs {
                         // Both have specs — they must match, up to
-                        // declaration/definition parameter renaming.
+                        // declaration/definition parameter renaming and spelling.
                         let renamed_requires = rename_specs(&fn_decl.requires, &renames);
                         let renamed_ensures = rename_specs(&fn_decl.ensures, &renames);
-                        if renamed_requires != defn.decl.requires
-                            || renamed_ensures != defn.decl.ensures
+                        let same = |a: &Exprs, b: &Exprs| {
+                            a.len() == b.len()
+                                && a.iter().zip(b).all(|(x, y)| same_spec(x, y, &typedefs))
+                        };
+                        if !same(&renamed_requires, &defn.decl.requires)
+                            || !same(&renamed_ensures, &defn.decl.ensures)
                         {
                             report(
                                 diags,
@@ -683,8 +845,9 @@ pub fn merge(diags: &mut Diagnostics, tu: &mut TranslationUnit) {
 
     for (defn_idx, args, ret_type) in signature_copies {
         if let DeclT::FnDefn(ref mut defn) = tu.decls[defn_idx].val {
-            for (arg, ty) in defn.decl.args.iter_mut().zip(args) {
+            for (arg, (ty, mode)) in defn.decl.args.iter_mut().zip(args) {
                 arg.ty = ty;
+                arg.mode = mode;
             }
             defn.decl.ret_type = ret_type;
         }
