@@ -308,6 +308,7 @@ impl<'a> Ctx<'a> {
                 refines: builder.refines.unwrap(),
                 fields: builder.fields,
                 eager_unfold_pred: builder.eager_unfold_pred,
+                owning: builder.owning,
             }),
         })
     }

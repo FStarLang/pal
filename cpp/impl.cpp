@@ -887,10 +887,13 @@ public:
       }
       for (auto f : decl->fields()) {
         addRecordField(builder, f, liftStructs, /*inUnion=*/false);
-        if (hasAnnotation(f, "pal-owning"))
+        if (hasAnnotation(f, "pal-owning") && hasAnnotation(f, "pal-nullable"))
+          builder.set_owning(ctx.mk_ident(toStr(fieldNameStr(f)),
+                                          getRange(f->getSourceRange())));
+        else if (hasAnnotation(f, "pal-owning"))
           reportUnsupported(f->getSourceRange(), getRange(f->getSourceRange()),
                             "`_owning` is only for a member of an `_overlay` "
-                            "union",
+                            "union or a `_nullable` field",
                             "");
       }
       recordTypeLayout(kLayoutStruct, toStringRef(ident_name(ident)),

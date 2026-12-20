@@ -65,7 +65,9 @@ __attribute__((annotate("pal-pure"))) _Bool pal_c_assert_enabled(void);
 /* Marks the member of an `_overlay` union whose pointer fields own what they
    point at. The union's ownership is that member's, read from the union's
    bytes, so it survives a store through any member that leaves the bytes of
-   those pointers alone. See palow.md, "Ownership through an overlay". */
+   those pointers alone. See palow.md, "Ownership through an overlay". On a
+   `_nullable` struct field, it makes the field own the object it points at
+   while it is not null. */
 #define _owning __attribute__((annotate("pal-owning")))
 /* Marks a platform wrapper around `memset(p, 0, n)` -- zero_memory,
    RtlZeroMemory, bzero -- so that calls of the form `f(ptr, sizeof(*ptr))`

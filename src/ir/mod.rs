@@ -519,6 +519,8 @@ pub struct StructDefn {
     pub refines: Rc<Type>,
     pub fields: Vec<Field>,
     pub eager_unfold_pred: bool,
+    /// The `_owning _nullable` fields: they own their pointee while not null.
+    pub owning: Vec<Rc<Ident>>,
 }
 
 impl StructDefn {
