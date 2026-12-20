@@ -17163,6 +17163,8 @@ struct Body<'a> {
     /// Whether we are translating the arm of an `if`, where a slot introduced
     /// now would not outlive the arm.
     in_branch: bool,
+    /// Whether we are translating an arm of a conditional expression.
+    in_cond: bool,
     /// Whether the statements emitted so far on this path end in a call that
     /// does not return, so nothing after them runs.
     diverged: bool,
@@ -17826,7 +17828,7 @@ impl<'a> Body<'a> {
         {
             let (base, idx) = (base.clone(), idx.clone());
             let mark = self.lines.len();
-            let Ok(f) = self.focus_elem(&base, Some(&idx), false) else {
+            let Ok(f) = self.focus_elem(&base, Some(&idx), false, false) else {
                 self.lines.truncate(mark);
                 return;
             };
@@ -19020,7 +19022,7 @@ impl<'a> Body<'a> {
                     });
                 }
                 let mark = self.pending_close.len();
-                let f = self.focus_elem(base, Some(idx), false)?;
+                let f = self.focus_elem(base, Some(idx), false, false)?;
                 self.lines.extend(f.open_read.iter().cloned());
                 self.close_before(mark, f.close_write);
                 Ok(f.at)
@@ -19457,7 +19459,7 @@ impl<'a> Body<'a> {
                     close_write,
                 })
             }
-            ExprT::Index(base, idx) => self.focus_elem(base, Some(idx), writing),
+            ExprT::Index(base, idx) => self.focus_elem(base, Some(idx), writing, false),
             _ => Err(format!("a place that is {}", expr_kind_of(&e.val))),
         }
     }
@@ -20923,7 +20925,7 @@ impl<'a> Body<'a> {
             && (self.arrays.contains_key(&v.val.to_string()) || self.walk_owner(&v.val).is_some())
         {
             let inner = inner.clone();
-            let f = self.focus_elem(&inner, None, false)?;
+            let f = self.focus_elem(&inner, None, false, false)?;
             // The element has to be *opened* as well as focused: a block whose
             // elements may be uninitialised is owned at the `maybe` view, and
             // a field of one cannot be reached until the element has been
@@ -20950,7 +20952,7 @@ impl<'a> Body<'a> {
             && self.is_array_place(arr)
         {
             let mark = self.lines.len();
-            let f = self.focus_elem(arr, Some(idx), false)?;
+            let f = self.focus_elem(arr, Some(idx), false, true)?;
             // An element `$unfold-uninit` already opened stays open: the
             // focus is standing, so taking it again would be taking the
             // ownership twice. There is no way to ask for the address without
@@ -21174,7 +21176,7 @@ impl<'a> Body<'a> {
             ));
             return Ok(t);
         }
-        let f = self.focus_elem(p, None, false)?;
+        let f = self.focus_elem(p, None, false, false)?;
         self.lines.extend(f.open_read.iter().cloned());
         let t = self.fresh("elem");
         self.lines
@@ -21874,12 +21876,14 @@ impl<'a> Body<'a> {
         })
     }
 
-    /// Open one element of an array for a single access.
+    /// Open one element of an array for a single access. `part`: the access
+    /// is to a part of the element, such as a field.
     fn focus_elem(
         &mut self,
         base: &Expr,
         idx: Option<&Expr>,
         writing: bool,
+        part: bool,
     ) -> Result<Focus, String> {
         // `array_focus` demands `i < Seq.length xs`. A constant index of an
         // array whose extent is in its type carries that bound with it;
@@ -21993,6 +21997,15 @@ impl<'a> Body<'a> {
                 format!("{}_to_elem {};", pn, at),
                 format!("array_unfocus{} {} {};", at_sfx, repr, common),
             ];
+            // The element written back is built from the old one, so the new
+            // contents mention the old twice; name them. Not in an arm that is
+            // joined, which would lose the name.
+            if part && (!self.in_branch || self.tail_branch) && !self.in_cond {
+                close_write.push(format!(
+                    "array_checkpoint {} {} {} {}_alignof;",
+                    repr, arr, esize, pn
+                ));
+            }
             close_read.extend(cl_read);
             close_write.extend(cl_write);
             return Ok(Focus {
@@ -23535,10 +23548,12 @@ impl<'a> Body<'a> {
         let outer = std::mem::take(&mut self.lines);
         let active = self.active.clone();
         let union_values = self.union_values.clone();
+        let outer_in_cond = std::mem::replace(&mut self.in_cond, true);
         let v = self.rvalue(e);
         let close = std::mem::take(&mut self.pending_close);
         self.lines.extend(close);
         self.close_own();
+        self.in_cond = outer_in_cond;
         // The arm may not run, so what it learns about live members does not
         // hold after the join; only what held before it and still does.
         self.active.retain(|a, m| active.get(a) == Some(m));
@@ -24896,6 +24911,32 @@ impl<'a> Body<'a> {
                 }
                 continue;
             }
+            // `&x[k]` of a local array or array field `x` (not a row of a 2-D
+            // one) for an `_array` parameter is `x` itself at `k == 0`, and
+            // otherwise lends the callee `x` from `k` on.
+            let lend_mark = self.pending_close.len();
+            let mut lend_from = None;
+            let decayed;
+            let a = if arr_args.get(i) == Some(&true)
+                && outs.get(i) != Some(&true)
+                && arrayptr_args.get(i) != Some(&true)
+                && let ExprT::Cast(_, to) = &strip_vattr(a).val
+                && let ExprT::Ref(place) = &strip_casts(a).val
+                && let ExprT::Index(x, k) = &strip_vattr(place).val
+                && matches!(strip_vattr(x).val, ExprT::Var(_) | ExprT::Member(..))
+                && let Ok(xty) = self.ty_of(x)
+                && let TypeT::FixedArray(elem, _) = &peel(self.tds, &xty).val
+                && let (Some(pn), Some(esize)) =
+                    (palow_name(self.tds, elem), palow_sizeof(self.tds, elem))
+            {
+                if const_index(&strip_vattr(k).val) != Some(0) {
+                    lend_from = Some((self.byte_offset(esize, k)?, pn, esize));
+                }
+                decayed = ExprT::Cast(x.clone(), to.clone()).with_loc(a.loc.clone());
+                &decayed
+            } else {
+                a
+            };
             // A literal's address carries no writable ownership. A const
             // array parameter can receive a fractional read-only share of the
             // static storage; a mutable array parameter still gets the old
@@ -25017,7 +25058,7 @@ impl<'a> Body<'a> {
             {
                 let writing = consts.get(i) != Some(&true);
                 let mark = self.pending_close.len();
-                let fo = self.focus_elem(strip_casts(a), None, writing)?;
+                let fo = self.focus_elem(strip_casts(a), None, writing, false)?;
                 self.lines.extend(if writing {
                     fo.open_write.iter().cloned()
                 } else {
@@ -25135,6 +25176,19 @@ impl<'a> Body<'a> {
                 self.lines.push(format!("{} {};", lend, common));
                 self.pending_close.push(format!("{} {};", back, common));
                 retype_from = Some(ap.pn.clone());
+                q
+            } else if let Some((off, pn, esize)) = lend_from {
+                self.lines.push(format!(
+                    "array_fits {}_repr {} {}sz {}_alignof;",
+                    pn, v, esize, pn
+                ));
+                let q = self.fresh("lent");
+                self.lines.push(format!("let {} = ({} +! {});", q, v, off));
+                let common = format!("{}_repr {} {}sz {}_alignof {}", pn, v, esize, pn, q);
+                self.lines.push(format!("array_lend_at {};", common));
+                // Given back before `x` is closed.
+                self.close_before(lend_mark, [format!("array_return_at {};", common)]);
+                retype_from = Some(pn);
                 q
             } else {
                 if arr_args.get(i) == Some(&true)
@@ -27361,7 +27415,7 @@ impl<'a> Body<'a> {
                 || matches!(&inner.val, ExprT::Var(v) if self.arrays.contains_key(&*v.val.to_string()))
             {
                 {
-                    let f = self.focus_elem(inner, None, true)?;
+                    let f = self.focus_elem(inner, None, true, false)?;
                     self.lines.extend(f.open_write.iter().cloned());
                     self.lines
                         .push(format!("{} {} {};", f.write_fn, f.at, value));
@@ -35660,6 +35714,7 @@ fn emit_body(
         signed_ok: sig.contract,
         has_contract: !defn.decl.ensures.is_empty(),
         in_branch: false,
+        in_cond: false,
         keep_reads: false,
         ghost_names: {
             let mut out = HashSet::new();
