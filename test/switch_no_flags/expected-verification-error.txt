@@ -1,0 +1,3 @@
+Int32.v var_x == 2 ==>
+Failed to prove pure property: ‘false’
+var_a) <= 100

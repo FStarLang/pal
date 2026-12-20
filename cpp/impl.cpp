@@ -3732,6 +3732,9 @@ public:
           currentGroup = &groups.back();
           Stmt *caseBody = child;
           while (auto *innerCs = dyn_cast<CaseStmt>(caseBody)) {
+            if (innerCs->caseStmtIsGNURange())
+              reportUnsupported(innerCs->getSourceRange(), childLoc,
+                                "unsupported case range", "");
             currentGroup->caseValues.push_back(innerCs->getLHS());
             caseBody = innerCs->getSubStmt();
           }
@@ -3772,18 +3775,24 @@ public:
 
       // A switch whose cases all end in a direct break has no fall-through.
       // Emit it as one match and omit the terminal breaks.
+      // A case may also leave the switch by `return` or `goto`.
       bool hasOnlyTerminalBreaks = !groups.empty();
+      bool someCaseLeaves = false;
       std::vector<SwitchGroup *> cases;
       SwitchGroup *defaultGroup = nullptr;
       for (auto &group : groups) {
         bool hasTerminalBreak =
             !group.body.empty() && isa<BreakStmt>(group.body.back());
-        if (!hasTerminalBreak) {
+        bool leaves =
+            !group.body.empty() && (isa<ReturnStmt>(group.body.back()) ||
+                                    isa<GotoStmt>(group.body.back()));
+        if (!hasTerminalBreak && !leaves) {
           hasOnlyTerminalBreaks = false;
           break;
         }
+        someCaseLeaves |= leaves;
 
-        size_t bodySize = group.body.size() - 1;
+        size_t bodySize = group.body.size() - (hasTerminalBreak ? 1 : 0);
         if (group.isDefault) {
           defaultGroup = &group;
         } else {
@@ -3801,7 +3810,8 @@ public:
 
       auto makeBody = [&](SwitchGroup &group) {
         auto bodyStmts = Vec<Rc<ir::Stmt>>::new_();
-        size_t bodySize = group.body.size() - 1;
+        size_t bodySize =
+            group.body.size() - (isa<BreakStmt>(group.body.back()) ? 1 : 0);
         for (size_t i = 0; i < bodySize; i++)
           trStmt(bodyStmts, group.body[i]);
         return bodyStmts;
@@ -3809,7 +3819,8 @@ public:
 
       // One case group is one choice, not a sequence of partial updates.
       // Keep both arms together so their output initialization can join.
-      if (hasOnlyTerminalBreaks && cases.size() == 1 && switchEnss.empty()) {
+      if (hasOnlyTerminalBreaks && !someCaseLeaves && cases.size() == 1 &&
+          switchEnss.empty()) {
         auto cond = mk_bool_lit(loc.clone(), false);
         for (auto *caseValue : cases.front()->caseValues) {
           auto eq = mk_rvalue_binop(loc.clone(), ir::BinOp::Eq(),
@@ -3822,6 +3833,52 @@ public:
             defaultGroup ? makeBody(*defaultGroup) : Vec<Rc<ir::Stmt>>::new_();
         stmts.push(mk_if(loc.clone(), std::move(cond), makeBody(*cases.front()),
                          std::move(defaultBody), Vec<Rc<ir::Expr>>::new_()));
+        return {};
+      }
+
+      // Without an `_ensures`, one `if` per case on the scrutinee alone, and
+      // `default` on a flag the cases set. Flags that every case's condition
+      // reads would make each condition, and Pulse's join, grow with every
+      // case.
+      if (hasOnlyTerminalBreaks && !someCaseLeaves && cases.size() > 1 &&
+          switchEnss.empty()) {
+        auto hitId = ctx.mk_ident(
+            toStr("__switch_hit_" + std::to_string(switchIndex)), loc.clone());
+        if (defaultGroup) {
+          stmts.push(mk_var_decl(loc.clone(), hitId.clone(),
+                                 mk_bool_type(loc.clone())));
+          stmts.push(mk_assign(loc.clone(),
+                               mk_lvalue_var(loc.clone(), hitId.clone()),
+                               mk_bool_lit(loc.clone(), false)));
+        }
+        for (auto *group : cases) {
+          auto cond = mk_bool_lit(loc.clone(), false);
+          for (auto *caseValue : group->caseValues) {
+            auto eq =
+                mk_rvalue_binop(loc.clone(), ir::BinOp::Eq(),
+                                mk_lvalue_var(loc.clone(), scrutId.clone()),
+                                trRValue(caseValue->IgnoreParenImpCasts()));
+            cond = mk_rvalue_binop(loc.clone(), ir::BinOp::LogOr(),
+                                   std::move(cond), std::move(eq));
+          }
+          auto body = makeBody(*group);
+          if (defaultGroup)
+            body.push(mk_assign(loc.clone(),
+                                mk_lvalue_var(loc.clone(), hitId.clone()),
+                                mk_bool_lit(loc.clone(), true)));
+          stmts.push(mk_if(loc.clone(), std::move(cond), std::move(body),
+                           Vec<Rc<ir::Stmt>>::new_(),
+                           Vec<Rc<ir::Expr>>::new_()));
+        }
+        if (defaultGroup)
+          stmts.push(mk_if(
+              loc.clone(),
+              mk_rvalue_unop(
+                  loc.clone(), ir::UnOp::Not(),
+                  mk_rvalue_lvalue(loc.clone(),
+                                   mk_lvalue_var(loc.clone(), hitId.clone()))),
+              makeBody(*defaultGroup), Vec<Rc<ir::Stmt>>::new_(),
+              Vec<Rc<ir::Expr>>::new_()));
         return {};
       }
 
@@ -3900,9 +3957,11 @@ public:
       // `_ensures` joins the arms that reach its end), so such a case gets
       // none: the cases and code after it are copied into the arms that
       // reach its end, as for any `if` that may leave without an `_ensures`.
+      bool ensChecked = false;
       auto caseEnss = [&](Vec<Rc<ir::Stmt>> &caseStmts) {
         auto enss = Vec<Rc<ir::Expr>>::new_();
         if (!switchEnss.empty() && !stmts_may_exit(caseStmts)) {
+          ensChecked = true;
           auto combined = switchEnss.front().clone();
           for (size_t i = 1; i < switchEnss.size(); i++) {
             combined =
@@ -3921,6 +3980,7 @@ public:
       };
 
       for (auto &group : groups) {
+        ensChecked = false;
         auto childLoc = getRange(group.label->getSourceRange());
         if (!group.isDefault) {
           // Build match condition: scrut == v1 || scrut == v2 || ...
@@ -3994,6 +4054,15 @@ public:
         }
       }
 
+      // Every path to the end of the switch passes the last group. When its
+      // `if` does not carry the clause, an empty `if` checks it there.
+      if (!switchEnss.empty() && !ensChecked) {
+        auto none = Vec<Rc<ir::Stmt>>::new_();
+        auto enss = caseEnss(none);
+        stmts.push(mk_if(loc.clone(), mk_bool_lit(loc.clone(), true),
+                         Vec<Rc<ir::Stmt>>::new_(), Vec<Rc<ir::Stmt>>::new_(),
+                         std::move(enss)));
+      }
       delete switchBreakId;
       switchBreakId = savedSwitchBreak;
       return {};

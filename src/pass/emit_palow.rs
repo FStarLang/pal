@@ -5811,6 +5811,19 @@ fn emit_let_decl(tds: &Typedefs, env: &Env, ld: &LetDecl) -> Result<String, Stri
     if params.is_empty() {
         params.push("()".to_string());
     }
+    // A `_let` has no entry state: `_old(v)` would be read as `v`.
+    let names: HashSet<String> = ld
+        .params
+        .iter()
+        .filter_map(|a| Some(a.name.as_ref()?.val.to_string()))
+        .collect();
+    if std::iter::once(&ld.body)
+        .chain(ld.requires.iter())
+        .chain(ld.ensures.iter())
+        .any(|e| old_local(e, &names, false))
+    {
+        return Err("`_old` of a parameter".to_string());
+    }
     // An slprop-valued `_let` is a name for a piece of ownership. Its body is
     // hand-written Pulse -- the model has no other way to spell one -- so this
     // is a pass-through, exactly like a `_type`.
@@ -15503,8 +15516,11 @@ pub fn emit_palow(
             if let Some(f) = fstar_type(&tds, &ld.ret_type) {
                 tds.impure_lets.insert(ld.name.val.to_string(), f);
             }
+            // As for a `_let`: `_old(v)` would be read at the argument's
+            // current value.
             if let [a] = &ld.params[..]
                 && let Some(n) = &a.name
+                && !old_local(&ld.body, &HashSet::from([n.val.to_string()]), false)
             {
                 tds.impure_bodies.insert(
                     ld.name.val.to_string(),
@@ -27493,6 +27509,17 @@ impl<'a> Body<'a> {
             .chain(extras.iter().flat_map(|x| x.iter()))
             .cloned()
             .collect();
+        // A local has no value on entry: the binders below would read
+        // `_old(t)` as `t`'s current value.
+        let locals: HashSet<String> = self
+            .slots
+            .iter()
+            .filter(|s| !self.params.contains(&s.name))
+            .map(|s| s.name.clone())
+            .collect();
+        if named.iter().any(|e| old_local(e, &locals, false)) {
+            return Err("`_old` of something other than a parameter no local shadows".to_string());
+        }
         let mut binders: Vec<String> = Vec::new();
         let mut owns: Vec<String> = Vec::new();
         let mut bound: Vec<String> = Vec::new();
@@ -29751,7 +29778,37 @@ impl<'a> Body<'a> {
                 // the frame at the join has to be written out. `switch` is the
                 // one statement PAL already asks the source to annotate, and
                 // that annotation is what goes in the `pure` part.
-                let join = self.frame_slprop(ensures, "a `switch`", "      ")?;
+                // With cases that leave, the slots no case writes keep their
+                // values, and the join is reached only by cases that do not
+                // return.
+                if may_exit(default_branch) || branches.iter().any(|b| may_exit(&b.body)) {
+                    let mut t = Touched::default();
+                    for b in branches.iter() {
+                        touch_stmts(&b.body, &mut t);
+                    }
+                    touch_stmts(default_branch, &mut t);
+                    self.join_written = Some(t.written);
+                }
+                let join = self.frame_slprop(ensures, "a `switch`", "      ");
+                self.join_written = None;
+                let mut join = join?;
+                let is = |p: &String| format!("{} == {}", scrut, p);
+                let gone: Vec<String> = arms
+                    .iter()
+                    .filter(|(_, a)| a.returned)
+                    .map(|(p, _)| match p.as_str() {
+                        "_" => arms
+                            .iter()
+                            .filter(|(q, _)| q != "_")
+                            .map(|(q, _)| is(q))
+                            .collect::<Vec<_>>()
+                            .join(r" \/ "),
+                        _ => format!("~({})", is(p)),
+                    })
+                    .collect();
+                if !gone.is_empty() {
+                    join = format!("{} ** pure (({}))", join, gone.join(r") /\ ("));
+                }
 
                 self.lines.push("{".to_string());
                 self.lines.push(indent(&format!("match ({}) {{", scrut)));
@@ -30932,6 +30989,18 @@ impl<'a> Body<'a> {
                     ensures,
                     ..
                 } if !ensures.is_empty() && (may_exit(then_branch) || may_exit(else_branch)) => {
+                    let outer = std::mem::replace(&mut self.early_exit, true);
+                    self.env.push_stmt(s);
+                    let r = self.stmt(s);
+                    self.early_exit = outer;
+                    r?;
+                }
+                // The same for a `switch` with an `_ensures` some of whose cases leave.
+                StmtT::Match {
+                    branches,
+                    default_branch,
+                    ..
+                } if may_exit(default_branch) || branches.iter().any(|b| may_exit(&b.body)) => {
                     let outer = std::mem::replace(&mut self.early_exit, true);
                     self.env.push_stmt(s);
                     let r = self.stmt(s);
@@ -32836,6 +32905,36 @@ fn compares_only(e: &Expr, v: &str) -> bool {
             .iter()
             .all(|x| is_v(x) || !old_mentions(x, &names, true)),
         _ => !old_mentions(e, &names, true),
+    }
+}
+
+/// Whether an `_old` in `e` reads one of `locals` (`under` one already). An
+/// index is read where the clause is, as in `_old(p[i])`.
+fn old_local(e: &Expr, locals: &HashSet<String>, under: bool) -> bool {
+    let m = |a: &Expr| old_local(a, locals, under);
+    match &e.val {
+        ExprT::Var(id) => under && locals.contains(&*id.val),
+        ExprT::Old(a) => old_local(a, locals, true),
+        ExprT::Index(a, i) => m(a) || old_local(i, locals, false),
+        ExprT::UnOp(_, a)
+        | ExprT::Cast(a, _)
+        | ExprT::Deref(a)
+        | ExprT::Member(a, _)
+        | ExprT::VAttr(_, a) => m(a),
+        ExprT::Forall(x, _, _, a) | ExprT::Exists(x, _, _, a) => {
+            let mut inner = locals.clone();
+            inner.remove(&*x.val);
+            old_local(a, &inner, under)
+        }
+        ExprT::BinOp(_, a, b) => m(a) || m(b),
+        ExprT::Cond(a, b, c) => m(a) || m(b) || m(c),
+        ExprT::FnCall(_, args) => args.iter().any(|a| m(a)),
+        ExprT::InlinePulse(code, _) => code.tokens.iter().any(|t| match t {
+            InlinePulseToken::RValueAntiquot { expr, .. }
+            | InlinePulseToken::LValueAntiquot { expr, .. } => m(expr),
+            _ => false,
+        }),
+        _ => false,
     }
 }
 
