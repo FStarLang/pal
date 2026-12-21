@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+`Func_out_ptr_field`: its body is not translated: an `_out` argument that is not unwritten storage here

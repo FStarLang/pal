@@ -24825,7 +24825,8 @@ impl<'a> Body<'a> {
         let mut implicit_args: Vec<(String, String)> = Vec::new();
         // Read scalar arguments before lending fields: `f(&s->a, s->n)`
         // must read `n` while the enclosing object is still whole. So must
-        // a pointer field, `f(&s->a, s->p)`.
+        // a pointer field, `f(&s->a, s->p)`, unless it is passed to an `_out`
+        // or `_consumes` parameter, whose checks and accounting follow.
         let lends = args.iter().any(|a| {
             matches!(&strip_vattr(a).val, ExprT::Ref(p) if matches!(strip_vattr(p).val, ExprT::Member(..)))
         });
@@ -24842,6 +24843,8 @@ impl<'a> Body<'a> {
                 )
             }) || (lends
                 && arr_args.get(i) != Some(&true)
+                && outs.get(i) != Some(&true)
+                && consumes.get(i) != Some(&true)
                 && matches!(strip_casts(a).val, ExprT::Member(..))
                 && self
                     .ty_of(strip_casts(a))
