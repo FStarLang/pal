@@ -36749,6 +36749,21 @@ fn precondition_ticks<'a>(clauses: impl Iterator<Item = &'a String>) -> (Vec<Str
         while i < s.len() {
             let after_ident = i > 0 && ident(s[i - 1]);
             match s[i] {
+                // Skip string and char literals (`'a'`, `'\''`), which are
+                // not ticked names.
+                b'"' => {
+                    i += 1;
+                    while i < s.len() && s[i] != b'"' {
+                        i += if s[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if !after_ident && s.get(i + 1) == Some(&b'\\') => {
+                    i += 2;
+                    while i < s.len() && s[i] != b'\'' {
+                        i += if s[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if !after_ident && s.get(i + 2) == Some(&b'\'') => i += 2,
                 b'(' => depth += 1,
                 b')' => {
                     if pures.last() == Some(&depth) {
