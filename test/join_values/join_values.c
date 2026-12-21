@@ -275,6 +275,47 @@ uint32_t if_deep_own(struct req *r, bool f)
     return x;
 }
 
+/* A pointee no case writes keeps its value across a `switch` join. */
+int32_t switch_pointee(int32_t *p, int32_t x)
+    _requires(*p == 0)
+    _ensures(*p == 0)
+{
+    int32_t r = 0;
+    switch (x)
+        _ensures(_live(r) && r >= 0)
+    {
+    case 1: r = *p; break;
+    default: r = 2; break;
+    }
+    return r;
+}
+
+/* A local whose address a local pointer holds can change through it: the
+   `switch` join binds it afresh, and the `_ensures` says what it holds. */
+int32_t switch_addressed(int32_t *p, int32_t x)
+    _ensures(return == 5 || return == 7)
+{
+    int32_t k = 7;
+    p = &k;
+    int32_t r = 0;
+    switch (x)
+        _ensures(_live(r) && r >= 0 && (k == 5 || k == 7))
+    {
+    case 1: *p = 5; break;
+    default: r = 2; break;
+    }
+    return k;
+}
+
+/* The operand of `sizeof` is not evaluated, so `*p` is not written. */
+int32_t sizeof_unevaluated(int32_t *p)
+    _requires(*p == 0)
+    _ensures(*p == 0)
+{
+    size_t n = sizeof(&(int32_t){ *p = 1 });
+    return (int32_t)(n - n);
+}
+
 /* Must fail: each function writes what it claims unchanged, directly,
    through a pointer that stands for it, or through `memcpy` or `wr`, which
    take their pointers without ownership and are assumed to write nothing:
@@ -289,6 +330,20 @@ int32_t if_pointee_written_bad(int32_t *p, int32_t x)
     {
         *p = 1;
         r = 1;
+    }
+    return r;
+}
+
+int32_t switch_pointee_written_bad(int32_t *p, int32_t x)
+    _requires(*p == 0)
+    _ensures(*p == 0)
+{
+    int32_t r = 0;
+    switch (x)
+        _ensures(_live(r) && r >= 0)
+    {
+    case 1: *p = 1; break;
+    default: r = 2; break;
     }
     return r;
 }
@@ -402,8 +457,8 @@ int32_t if_then_external_bad(int32_t *p, int32_t x)
     return r;
 }
 
-/* Must fail: the model writes what C does not, in a `_ghost_stmt` or in a
-   compound literal inside `sizeof`, which PAL evaluates. */
+/* Must fail: `sizeof` does not evaluate its operand, so `*p` stays 0; and
+   the model writes what C does not in a `_ghost_stmt`. */
 int32_t if_sizeof_write_bad(int32_t *p, int32_t x)
     _requires(*p == 0)
     _ensures(*p == 1)

@@ -1,5 +1,6 @@
 Func_if_pointee_written_bad
 Func_if_alias_written_bad
+Func_switch_pointee_written_bad
 FuncImpl_switch_alias_written_bad
 FuncImpl_if_memcpy_bad
 FuncImpl_if_struct_memcpy_bad

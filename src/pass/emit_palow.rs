@@ -14493,9 +14493,7 @@ struct Touched {
     reaching: bool,
     /// Whether the body calls through a function pointer.
     indirect_calls: bool,
-    /// Whether the body has a `_ghost_stmt`, or a hoisted compound literal
-    /// whose initializer writes: PAL evaluates one even inside `sizeof` or
-    /// `_Alignof`, where C does not.
+    /// Whether the body has a `_ghost_stmt`, whose writes C does not make.
     model_writes: bool,
 }
 
@@ -15181,11 +15179,6 @@ fn touch_stmts(ss: &Stmts, t: &mut Touched) {
                 if lvalue_name(a).is_some_and(|n| t.aliases.contains_key(&n))
                     && matches!(&strip_vattr(b).val, ExprT::Ref(..)) => {}
             StmtT::Assign(a, b) => {
-                if lvalue_name(a).is_some_and(|n| n.starts_with("__pal_compound_")) {
-                    let mut w = Touched::default();
-                    touch_expr(b, &mut w);
-                    t.model_writes |= !w.written.is_empty() || !w.through.is_empty();
-                }
                 touch_write(a, t);
                 touch_expr(a, t);
                 touch_expr(b, t);
@@ -29864,8 +29857,8 @@ impl<'a> Body<'a> {
                 // one statement PAL already asks the source to annotate, and
                 // that annotation is what goes in the `pure` part.
                 // A local no case may change keeps its value; Pulse checks
-                // that it does. One whose address the body takes, or an array,
-                // may be changed through any local pointer.
+                // that it does. One whose address the function takes, or an
+                // array, may be changed through any local pointer.
                 let mut cases: Vec<&Stmts> = branches.iter().map(|b| &*b.body).collect();
                 cases.push(default_branch);
                 let (t, opaque) = self.join_touched(&cases);
@@ -29875,7 +29868,7 @@ impl<'a> Body<'a> {
                     .any(|s| s.palow_ty == "ptr" && t.through.contains(&s.name));
                 let mut changed: HashSet<String> = t.written.union(&t.through).cloned().collect();
                 for s in &self.slots {
-                    if pointers && s.array.is_some() {
+                    if pointers && (s.array.is_some() || self.addressed_locals.contains(&s.name)) {
                         changed.insert(s.name.clone());
                     }
                 }
