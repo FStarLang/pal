@@ -7,3 +7,6 @@ FuncImpl_f_self
 FuncImpl_f_opaque_first
 FuncImpl_f_opaque_last
 FuncImpl_f_incomplete
+FuncImpl_f_admit
+FuncImpl_f_mixed
+FuncImpl_f_redirect

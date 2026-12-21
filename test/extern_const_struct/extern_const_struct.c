@@ -20,6 +20,8 @@ struct AF { _array int *a; int n; };
 struct EF { struct AF in; int k; };
 struct H { long opaque; };
 union _overlay UF { _owning struct AF af; struct H h; };
+struct M { const int *c; int *w; const int *const *cc; };
+struct MR { const int **pc; int *w; };
 struct Early { int *p; };
 struct Later { int *p; };
 struct L;
@@ -58,6 +60,10 @@ struct L { int *p; };
 void late(const struct Late *s);
 struct Late { const int *p; int n; };
 void use_ops(const struct ops *o);
+void look_m(const struct M *m);
+void look_mr(const struct MR *m);
+/* Not checked, and writes what C's `const` does not protect. */
+_pal_admit void touch_admit(const struct S *s) { *s->p = 0; }
 
 /* Must fail: the issue's reproducer. */
 int f(struct S *s)
@@ -104,6 +110,33 @@ void f_chain(struct PP *s)
     _assert(a == b);
 }
 
+/* Must fail: the body of an `_pal_admit` function is not checked either. */
+int f_admit(struct S *s)
+    _requires(*s->p == 1)
+    _ensures(return == 1)
+{
+    touch_admit(s);
+    return *s->p;
+}
+
+/* Must fail: `*m->w` may be written, even though `*m->c` may not. */
+int f_mixed(struct M *m)
+    _requires(*m->w == 1)
+    _ensures(return == 1)
+{
+    look_m(m);
+    return *m->w;
+}
+
+/* Must fail: `**m->pc` is `const`, but `*m->pc` may be pointed elsewhere. */
+void f_redirect(struct MR *m)
+{
+    int a = **m->pc;
+    look_mr(m);
+    int b = **m->pc;
+    _assert(a == b);
+}
+
 /* Must fail: `**n->pp` is a `struct node`, in `_own`, and not `const`. */
 void f_self(struct node *n)
 {
@@ -140,9 +173,11 @@ int f_incomplete(struct L *l)
     return *l->p;
 }
 
-/* The struct itself is unchanged. Reading `*s->p` afterwards relies on what is
- * still assumed of such a function: it hands back, unfreed and not resized
- * (e.g. by `realloc`), what `_own` holds. */
+/* The struct itself is unchanged, assuming the callee does not cast `const`
+ * away to write it (C allows that, as `*s` is not defined `const`). Reading
+ * `*s->p` afterwards relies on what is also still assumed of such a function:
+ * it hands back, unfreed and not resized (e.g. by `realloc`), what `_own`
+ * holds. */
 int keeps_struct(struct S *s)
     _requires(s->n == 3)
     _ensures(return == 3)
@@ -177,6 +212,28 @@ int cf2(struct CV *o)
 {
     look_cv(o);
     return o->v->x;
+}
+
+/* ... also next to what may be written. */
+int mixed(struct M *m)
+    _requires(*m->c == 1)
+    _ensures(return == 1)
+{
+    int a = **m->cc;
+    look_m(m);
+    int b = **m->cc;
+    _assert(a == b);
+    return *m->c;
+}
+
+/* `const SP` asks for `*s` as a `struct S *` would, and gives it back. */
+int typedef_ok(struct S *s)
+    _ensures(return == 4)
+{
+    touch_sp(s);
+    s->n = 4;
+    *s->p = 5;
+    return s->n;
 }
 
 /* A borrower can still pass it on, as with `asctime(const struct tm *)`. */

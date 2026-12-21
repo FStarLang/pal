@@ -937,4 +937,7 @@ pub struct TranslationUnit {
     pub little_endian: bool,
     /// `_Alignof(max_align_t)` on the target, in bytes.
     pub max_align: u64,
+    /// Functions whose body `--only-function` left out: it is checked in a
+    /// run of its own, against the contract its declaration gets there.
+    pub excluded_bodies: std::collections::BTreeSet<Rc<str>>,
 }

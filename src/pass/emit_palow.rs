@@ -6821,7 +6821,7 @@ fn emit_fn(
                         fresh.push((
                             o1.clone(),
                             osty.clone(),
-                            deep(&o1, &own_lens(tds, pt, &o, &o1)),
+                            deep(&o1, &own_kept(tds, pt, &o, &o1)),
                         ));
                         owns.insert(v.clone(), (Some(o), Some(o1)));
                     } else if let Some((_, osty)) = &own_info {
@@ -6967,7 +6967,7 @@ fn emit_fn(
                     wits.push((oname.clone(), osty.clone(), true));
                     let (o, o1) = (format!("(reveal {})", oname), format!("{}'", oname));
                     req.push(format!("{sn}_own (reveal {vname}) 1.0R {o}"));
-                    let lens = own_lens(tds, pt, &o, &o1);
+                    let lens = own_kept(tds, pt, &o, &o1);
                     fresh.push((
                         o1.clone(),
                         osty.clone(),
@@ -11631,18 +11631,27 @@ fn own_writable(tds: &Typedefs, ty: &Type) -> bool {
 }
 
 /// `*s` is unchanged, so are the lengths of the extents its `_array` fields, or
-/// those of its embedded structs or `_owning` member, point to: conjuncts
-/// relating the `_own` records `o` and `o1` of a `ty`.
-fn own_lens(tds: &Typedefs, ty: &Type, o: &str, o1: &str) -> String {
+/// those of its embedded structs or `_owning` member, point to, and so is what
+/// `_own` reaches only through pointers to `const`: conjuncts relating the
+/// `_own` records `o` and `o1` of a `ty`.
+fn own_kept(tds: &Typedefs, ty: &Type, o: &str, o1: &str) -> String {
     fn walk(tds: &Typedefs, sn: &str, path: String, out: &mut String, o: &str, o1: &str) {
+        // Whether every link of the current chain so far is `const`: a later
+        // link reached through a writable one may be pointed elsewhere.
+        let mut kept = false;
         for i in tds.structs.get(sn).map_or(&[][..], |si| &si.own) {
             let p = format!("{path}.own_{}", i.name);
-            if i.esize.is_some() {
+            if i.embedded {
+                if let Some(n) = i.pn.strip_prefix("struct_") {
+                    walk(tds, n, p, out, o, o1);
+                }
+                continue;
+            }
+            kept = !i.writable && (i.field.is_some() || kept);
+            if kept {
+                *out += &format!(" ** pure (({o1}){p} == {o}{p})");
+            } else if i.esize.is_some() {
                 *out += &format!(" ** pure (Seq.length ({o1}){p} == Seq.length {o}{p})");
-            } else if i.embedded
-                && let Some(n) = i.pn.strip_prefix("struct_")
-            {
-                walk(tds, n, p, out, o, o1);
             }
         }
     }
@@ -16014,7 +16023,12 @@ pub fn emit_palow(
             .map(|g| globals[g].clone())
             .collect();
         let decay = decayed.contains(&*fndecl.name.val.to_string());
-        let assumed = defn.is_none() && fndecl.requires.is_empty() && fndecl.ensures.is_empty();
+        // A body `--only-function` leaves out is checked in its own run, against
+        // the contract it would have here with the body.
+        let assumed = defn.is_none()
+            && !tu.excluded_bodies.contains(&fndecl.name.val)
+            && fndecl.requires.is_empty()
+            && fndecl.ensures.is_empty();
         // C's `const` on a pointer typedef (`const SP s`) leaves `*s` writable.
         let mut c_decl = fndecl.clone();
         for a in &mut c_decl.args {
