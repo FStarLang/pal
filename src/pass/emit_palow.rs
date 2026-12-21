@@ -29720,17 +29720,31 @@ impl<'a> Body<'a> {
                     freed_after.extend(self.consumed_freed.drain());
                 }
 
-                // Every arm has to leave the same state behind, or there is no
-                // join. The `default` arm is the one C always has, so it is
-                // the reference.
-                let (_, last) = arms.last().unwrap();
+                // Every arm that reaches the join has to leave the same state
+                // behind, or there is no join. A case that returned or
+                // diverged has no state to join, as for an `if`. The last
+                // such arm is the reference; if no arm reaches the join, all
+                // of them are compared, as an `if` whose arms both leave does.
+                let live: Vec<&BranchResult> = {
+                    let l: Vec<&BranchResult> = arms
+                        .iter()
+                        .map(|(_, a)| a)
+                        .filter(|a| !(a.returned || a.diverged))
+                        .collect();
+                    if l.is_empty() {
+                        arms.iter().map(|(_, a)| a).collect()
+                    } else {
+                        l
+                    }
+                };
+                let last = *live.last().unwrap();
                 let inits = last.inits.clone();
                 let scattered = last.scattered.clone();
                 let nested = last.nested_scatter.clone();
                 let pre = last.prescattered.clone();
                 let last_extra = last.extra_slots.clone();
                 let outs = last.out_params.clone();
-                if arms.iter().any(|(_, a)| {
+                if live.iter().any(|a| {
                     a.inits != inits
                         || a.scattered != scattered
                         || a.nested_scatter != nested
@@ -29748,13 +29762,11 @@ impl<'a> Body<'a> {
                 self.asserted_uninit = last.asserted_uninit.clone();
                 self.asserted_pieces = last.asserted_pieces.clone();
                 self.asserted_pieces.retain(|key, val| {
-                    arms.iter()
-                        .all(|(_, arm)| arm.asserted_pieces.get(key) == Some(val))
+                    live.iter()
+                        .all(|arm| arm.asserted_pieces.get(key) == Some(val))
                 });
-                self.asserted_uninit.retain(|key| {
-                    arms.iter()
-                        .all(|(_, arm)| arm.asserted_uninit.contains(key))
-                });
+                self.asserted_uninit
+                    .retain(|key| live.iter().all(|arm| arm.asserted_uninit.contains(key)));
                 self.nested_scatter = nested;
                 self.prescattered = pre;
                 for (slot, (init, scattered)) in
@@ -29764,12 +29776,16 @@ impl<'a> Body<'a> {
                     slot.scattered = scattered;
                 }
                 // As for an `if`: a slot only still holds a known function
-                // after the join if every case left the same one in it.
+                // after the join if every case that reaches it left the same
+                // one in it.
                 let holds = last.holds.clone();
                 for (i, slot) in self.slots.iter_mut().enumerate() {
-                    if arms.iter().any(|(_, a)| a.holds.get(i) != holds.get(i)) {
+                    if live.iter().any(|a| a.holds.get(i) != holds.get(i)) {
                         slot.holds_fn.clear();
                         slot.holds_block.clear();
+                    } else if let Some((f, b)) = holds.get(i) {
+                        slot.holds_fn = f.clone();
+                        slot.holds_block = b.clone();
                     }
                 }
                 self.slots.extend(last_extra);
@@ -29828,10 +29844,8 @@ impl<'a> Body<'a> {
                 // whatever follows the `switch`.
                 let label = self.fresh("match_join");
                 self.lines.push(format!("label {}:;", label));
-                self.union_values.retain(|a, v| {
-                    arms.iter()
-                        .all(|(_, arm)| arm.union_values.get(a) == Some(v))
-                });
+                self.union_values
+                    .retain(|a, v| live.iter().all(|arm| arm.union_values.get(a) == Some(v)));
                 Ok(())
             }
             StmtT::Assert(e) => {

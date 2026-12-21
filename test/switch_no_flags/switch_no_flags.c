@@ -191,3 +191,49 @@ void old_bound_ok(_array int32_t *d)
     size_t k = 0;
     _assert(_forall(size_t k, _old(k < d._length) ==> d[k] == _old(d[k])));
 }
+
+/* A case that returns is not part of the join: `r` is initialised only by
+   the cases that reach it. */
+int32_t uninit_leave_ok(int32_t k)
+    _ensures(return >= -1)
+{
+    int32_t r;
+    switch (k)
+        _ensures(_live(r) && r >= 0)
+    {
+    case 1: return -1;
+    default: r = 0; break;
+    }
+    return r;
+}
+
+/* An error-path case writes the out-parameter and returns; the others write
+   it at the join. */
+int32_t out_leave_ok(int32_t k, _out int32_t *out)
+    _ensures(*out >= -1 && return >= 0)
+{
+    int32_t r;
+    switch (k)
+        _ensures(_live(r) && r >= 0)
+    {
+    case 1: *out = -1; return 0;
+    case 2: r = 2; break;
+    default: r = 1; break;
+    }
+    *out = r;
+    return r;
+}
+
+/* Must fail: the returning case does not run, but the others may set 0. */
+int32_t uninit_leave_bad(int32_t k)
+    _ensures(return != 0)
+{
+    int32_t r;
+    switch (k)
+        _ensures(_live(r) && r >= 0)
+    {
+    case 1: return -1;
+    default: r = 0; break;
+    }
+    return r;
+}
