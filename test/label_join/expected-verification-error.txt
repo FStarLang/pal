@@ -3,3 +3,5 @@ Failed to prove: ~(FStar.Int32.v _inv_err
 ‘-5 == 0’
 ‘5 == 0’
 _dec == Int32.v var_x + 1
+Seq.upd const_array_0 0 7l
+Failed to prove: Union_U_i? _inv_v

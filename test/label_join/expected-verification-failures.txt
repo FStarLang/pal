@@ -6,3 +6,5 @@ Func_scope_code_bad
 FuncImpl_lost_bad
 Func_nested_scope_bad
 Func_nested_decl_bad
+Func_mid_arr_bad
+Func_mid_union_bad

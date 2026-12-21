@@ -554,7 +554,8 @@ static int32_t (*const P_INC)(int32_t) = inc;
 static int32_t (*const P_DEC)(int32_t) = dec;
 
 /* On the path x == 2, which reaches `out` through the copied label `mid`,
-   `fp` holds `dec`. */
+   `fp` holds `dec`. The validity of `fp` is seeded, so `out` is copied too;
+   `mid_arr_bad` and `mid_union_bad` are the same shape with a join. */
 int32_t lost_bad(int32_t x)
     _requires(x > -50 && x < 50)
     _ensures(return == x + 1)
@@ -568,4 +569,79 @@ mid:
     if (x == 5) { err = 5; goto out; }
 out: _ensures(err >= 0)
     return fp(x);
+}
+
+/* A path through the copied label `mid` reaches the joined `out` and is
+   checked against its clause there. */
+int32_t mid_arr(int32_t x)
+    _requires(x > -50 && x < 50)
+    _ensures(return == 0)
+{
+    int32_t a[2] = {0, 0};
+    int32_t err = 0;
+    if (x == 1) { err = 1; goto out; }
+    if (x == 2) { a[0] = 0; err = 2; goto mid; }
+    err = 3;
+mid:
+    if (x == 5) { err = 5; goto out; }
+out: _ensures(err >= 0 && a[0] == 0)
+    return a[0];
+}
+
+/* On the path x == 2, through `mid`, a[0] is 1 at the `goto out`. */
+int32_t mid_arr_bad(int32_t x)
+    _requires(x > -50 && x < 50)
+    _ensures(return == 0)
+{
+    int32_t a[2] = {0, 0};
+    int32_t err = 0;
+    if (x == 1) { err = 1; goto out; }
+    if (x == 2) { a[0] = 7; err = 2; goto mid; }
+    err = 3;
+mid:
+    if (x == 5) { err = 5; goto out; }
+out: _ensures(err >= 0 && a[0] == 0)
+    return a[0];
+}
+
+/* On the path x == 2, through `mid`, `u` is the active member of `v`, so
+   which member is active is not known after `out`. */
+int32_t mid_union_bad(int32_t x)
+    _requires(x > -50 && x < 50)
+{
+    union U v;
+    v.i = 0;
+    int32_t err = 0;
+    if (x == 1) { err = 1; goto out; }
+    if (x == 2) { v.u = 1; err = 2; goto mid; }
+    err = 3;
+mid:
+    if (x == 5) { err = 5; goto out; }
+out: _ensures(err >= 0)
+    return v.i;
+}
+
+struct N { int32_t n; };
+
+/* A field named like a local of the scope a `goto` leaves is not that
+   local: `s->n` in the clause is no reason to copy or to reject. */
+int32_t field_named(struct N *s, int32_t a)
+    _requires(s->n == 0)
+    _ensures(return >= 0)
+{
+    int32_t r = 0;
+    if (a == 1) { int32_t n = 7; r = n; goto out; }
+out: _ensures(s->n == 0 && r >= 0)
+    return r;
+}
+
+int32_t field_named_join(struct N *s, int32_t a)
+    _requires(s->n == 0)
+    _ensures(return >= 0)
+{
+    int32_t r = 0;
+    if (a == 1) { int32_t n = 7; r = n; goto out; }
+    if (a == 2) { int32_t n = 8; r = n; goto out; }
+out: _ensures(s->n == 0 && r >= 0)
+    return r;
 }

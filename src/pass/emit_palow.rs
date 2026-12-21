@@ -31210,18 +31210,16 @@ impl<'a> Body<'a> {
                         }
                         *self = saved;
                     }
-                    let text: String = cont
-                        .iter()
-                        .map(|s| format!("{}\n", s.val))
-                        .chain(ensures.iter().map(|e| format!("{}\n", e.val)))
-                        .collect();
+                    let text: String = cont.iter().map(|s| format!("{}\n", s.val)).collect();
                     let mut inner = Vec::new();
                     nested_decl_names(body, false, &mut inner);
                     inner.sort();
                     inner.dedup();
                     let shadowed = inner
                         .into_iter()
-                        .filter(|n| mentions_ident(&text, n))
+                        .filter(|n| {
+                            mentions_ident(&text, n) || ensures.iter().any(|e| clause_names(e, n))
+                        })
                         .map(|n| {
                             let k = self.slots.iter().filter(|s| s.name == n).count();
                             (n, k)
@@ -31333,21 +31331,24 @@ impl<'a> Body<'a> {
         // A local of the block's own scope is in scope at the label, but the
         // clause and the code after it, and after each enclosing label, are
         // read where the block has ended.
-        let text: String = self
+        let scopes: Vec<(&[Rc<Stmt>], &Rc<Exprs>)> = self
             .gotos
             .iter()
             .map(|g| (&g.1[..], &g.2))
             .chain([(cont, ensures)])
-            .flat_map(|(c, e)| {
-                c.iter()
-                    .map(|s| format!("{}\n", s.val))
-                    .chain(e.iter().map(|e| format!("{}\n", e.val)))
-            })
+            .collect();
+        let text: String = scopes
+            .iter()
+            .flat_map(|(c, _)| c.iter().map(|s| format!("{}\n", s.val)))
             .collect();
         let mut declared = Vec::new();
         scope_decl_names(body, &mut declared);
-        if declared.iter().any(|n| mentions_ident(&text, n))
-            || self.owned.iter().any(|o| self.consumed.contains(&o.base))
+        if declared.iter().any(|n| {
+            mentions_ident(&text, n)
+                || scopes
+                    .iter()
+                    .any(|(_, es)| es.iter().any(|e| clause_names(e, n)))
+        }) || self.owned.iter().any(|o| self.consumed.contains(&o.base))
             || self.spliced_own
             || ensures.iter().any(|e| refine_states_own(self.tds, e))
             || self.guarded.iter().any(|p| {
@@ -33693,6 +33694,19 @@ fn scope_decl_names(body: &Stmts, out: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// Whether the clause `e` reads the variable `n`. A field named `n` does not
+/// count; a spliced Pulse fragment may name it in its text, so there the
+/// search is textual.
+fn clause_names(e: &Expr, n: &str) -> bool {
+    let text = e.to_string();
+    if text.contains("_inline_pulse(") {
+        return mentions_ident(&text, n);
+    }
+    let mut t = Touched::default();
+    touch_expr(e, &mut t);
+    t.vars.contains(n)
 }
 
 fn mentions_ident(t: &str, id: &str) -> bool {
