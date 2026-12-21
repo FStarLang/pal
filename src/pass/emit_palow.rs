@@ -19881,6 +19881,25 @@ impl<'a> Body<'a> {
         if self.mut_lend {
             base_close_read = base_close_write.clone();
         }
+        // Focusing a member without writing it whole -- to reach an element
+        // of an array member, or a field of one -- needs the union to hold a
+        // value. Storage never written holds none, and only a whole-member
+        // store or a struct arm filled field by field starts it.
+        if !writing
+            && (self
+                .slots
+                .iter()
+                .any(|s| s.addr == a && !s.init && s.union_arm.is_none())
+                || self
+                    .blocks
+                    .iter()
+                    .any(|b| b.tmp == a && b.checked && !b.freed && !b.init))
+        {
+            return Err(format!(
+                "an access inside union member `{}` of a union that holds no value yet; store the whole union first",
+                f.val
+            ));
+        }
         if !writing
             && (self.active.get(&a).map(String::as_str) != Some(&*f.val.to_string())
                 || !base_close_read.is_empty())

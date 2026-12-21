@@ -244,3 +244,16 @@ void wrong_member_bad(_out union U *u)
 {
     u->w = 0;
 }
+
+union B {
+    uint8_t b[4];
+    uint32_t w;
+};
+
+/* An array member of an `_out` union: stored whole, then by element. */
+void set_elem_after_whole(_out union B *u)
+    _ensures(u->b._active && u->b[0] == 2)
+{
+    *u = (union B){ .b = { 1, 0, 0, 0 } };
+    u->b[0] = 2;
+}
