@@ -420,10 +420,15 @@ hint before the first is used, and `$arg` out of range or outside a hint
 
 Inside an expression, `(_ghost_stmt(S), e)` runs `S` where C evaluates the
 comma: in an operand of `&&`, `||` or `?:`, only when that operand is
-evaluated (in the right operand of GNU `a ?: b`, always), and in a loop
-condition each time it is evaluated (`test/ghost_in_expr`). Outside operands
-C does not evaluate, a `_ghost_stmt` or `_assert` that cannot run where it
-stands is refused, not dropped (`test/ghost_in_expr_refused`).
+evaluated, and in a loop condition each time it is evaluated
+(`test/ghost_in_expr`). Like a statement-level step, it grants the body
+access to the objects it names. Only a plain step can stand there: PAL
+refuses a `$witness`, `pal_at_call`, `pal_next_if`, `$activate` or
+`$unfold`/`$fold`/`$scattered`/`$gathered`/`$released` step inside an
+expression, and a step in the right operand of GNU `a ?: b`, which PAL would
+run even when `a` is nonzero. Outside operands C does not evaluate, a
+`_ghost_stmt` or `_assert` that cannot run where it stands is refused, not
+dropped (`test/ghost_in_expr_refused`).
 
 ## Pulse interop
 

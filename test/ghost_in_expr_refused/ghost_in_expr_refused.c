@@ -40,3 +40,21 @@ int32_t at_call(int32_t x)
   int32_t r = (_ghost_stmt(assert emp), id(x));
   return r;
 }
+
+/* GNU `a ?: b` would run a step in `b` even when `a` is nonzero. */
+int32_t elvis(int32_t x)
+{
+  return x ?: (_ghost_stmt(assert pure (Int32.v $(x) == 0)), 1);
+}
+
+/* Only a plain step stands inside an expression: the forms that act on the
+ * next statement have none there. */
+int32_t witness(int32_t (*fp)(int32_t))
+{
+  return (_ghost_stmt($witness (hide (41ul, 42ul))), fp(41));
+}
+
+int32_t next_if(int32_t x)
+{
+  return (_ghost_stmt(pal_next_if requires emp ensures emp), x > 0 ? 1 : 0);
+}

@@ -3,3 +3,4 @@ Failed to prove pure property: ‘Int32.v var_x > 5’
 Failed to prove pure property: ‘0 == 1’
 _pn == 2’
 Failed to prove pure property: ‘1 == 2’
+Failed to prove pure property: ‘Int32.v var_x > 0’

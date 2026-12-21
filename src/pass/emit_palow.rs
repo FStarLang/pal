@@ -14486,6 +14486,8 @@ struct Touched {
     addressed: HashSet<String>,
     /// The names the body declares a local under, in any block.
     declared: HashSet<String>,
+    /// The ghost steps that stand inside an expression, `(_ghost_stmt(S), e)`.
+    ghost_steps: Vec<Rc<InlinePulseCode>>,
 }
 
 /// A clause that only claims storage, `_live(x) && _live(y)`.
@@ -14643,8 +14645,12 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         | ExprT::CallocFlex(_, x)
         | ExprT::MemsetZero(_, x)
         | ExprT::MemsetFill(_, x, _)
-        | ExprT::Free(x)
-        | ExprT::GhostSeq(_, x) => go(x),
+        | ExprT::Free(x) => go(x),
+        ExprT::GhostSeq(code, x) => {
+            spliced_addresses(code, &mut t.addressed);
+            t.ghost_steps.push(code.clone());
+            touch_expr(x, t)
+        }
         ExprT::Live(x) => {
             if let ExprT::Var(v) = &strip_vattr(x).val {
                 t.lived.insert(v.val.to_string());
@@ -14920,15 +14926,7 @@ fn ghost_stmt_text(body: &Stmts) -> String {
     fn go(body: &Stmts, out: &mut String) {
         for s in body.iter() {
             match &s.val {
-                StmtT::GhostStmt(c) if !ghost_interpreted(c) => {
-                    for tok in &c.tokens {
-                        if let InlinePulseToken::Verbatim(ct) = tok {
-                            out.push_str(ct.before);
-                            out.push_str(&ct.text.val);
-                        }
-                    }
-                    out.push('\n');
-                }
+                StmtT::GhostStmt(c) if !ghost_interpreted(c) => code_text(c, out),
                 StmtT::If {
                     then_branch,
                     else_branch,
@@ -14954,7 +14952,29 @@ fn ghost_stmt_text(body: &Stmts) -> String {
     }
     let mut text = String::new();
     go(body, &mut text);
+    for c in expr_ghost_steps(body) {
+        if !ghost_interpreted(&c) {
+            code_text(&c, &mut text);
+        }
+    }
     text
+}
+
+fn code_text(c: &InlinePulseCode, out: &mut String) {
+    for tok in &c.tokens {
+        if let InlinePulseToken::Verbatim(ct) = tok {
+            out.push_str(ct.before);
+            out.push_str(&ct.text.val);
+        }
+    }
+    out.push('\n');
+}
+
+/// The ghost steps a body runs inside its expressions.
+fn expr_ghost_steps(body: &Stmts) -> Vec<Rc<InlinePulseCode>> {
+    let mut t = Touched::default();
+    touch_stmts(body, &mut t);
+    t.ghost_steps
 }
 
 /// The field offsets (`struct_T_offsetof_f`) that `text` names in a clause
@@ -15031,6 +15051,11 @@ fn ghost_stmt_names(body: &Stmts, out: &mut HashSet<String>) {
         }
     }
     go(body, out);
+    for c in expr_ghost_steps(body) {
+        if !ghost_interpreted(&c) {
+            code(&c, out);
+        }
+    }
 }
 
 fn spliced_addresses(code: &InlinePulseCode, out: &mut HashSet<String>) {
@@ -23619,9 +23644,30 @@ impl<'a> Body<'a> {
             }
             // Emitted where C evaluates it: in an arm of `&&`, `||` or `?:`,
             // inside that arm.
+            // Only an author step: the forms the emitter reads rather than
+            // emits act on the statement that follows, which an expression
+            // does not have.
             ExprT::GhostSeq(code, x) => {
-                let t = self.inline_pulse(code)?;
-                self.lines.push(format!("{};", t.trim()));
+                if !author_step(code) {
+                    return Err(
+                        "a `$witness`, `pal_at_call`, `pal_next_if`, `$activate` or \
+                         `$unfold`/`$fold`/`$scattered`/`$gathered`/`$released` step inside \
+                         an expression (only a plain ghost step can stand there)"
+                            .into(),
+                    );
+                }
+                let was = std::mem::replace(&mut self.keep_reads, true);
+                let t = self.inline_pulse(code);
+                self.keep_reads = was;
+                let hint = flatten_fragment(t?.trim())?;
+                if hint.starts_with("pal_next_if ") {
+                    return Err(
+                        "a `pal_next_if` step inside an expression (only a plain ghost step \
+                         can stand there)"
+                            .into(),
+                    );
+                }
+                self.lines.push(format!("{};", hint));
                 self.rvalue(x)
             }
             ExprT::Var(v) => {
@@ -36709,6 +36755,18 @@ fn witness_hint(code: &InlinePulseCode) -> bool {
 /// the model they belong to.
 fn ghost_handled(code: &InlinePulseCode) -> bool {
     witness_hint(code) || matches!(aux_fn_kind(code), Some(AuxFnKind::UnfoldUninit))
+}
+
+/// Whether a ghost step is plain author Pulse, emitted as written: none of
+/// the forms the emitter reads or that act on the next statement.
+fn author_step(code: &InlinePulseCode) -> bool {
+    !witness_hint(code)
+        && !at_call_hint(code)
+        && aux_fn_kind(code).is_none()
+        && !matches!(
+            code.tokens.first(),
+            Some(InlinePulseToken::Verbatim(ct)) if &*ct.text.val == "pal_next_if"
+        )
 }
 
 /// Whether the emitter reads this ghost statement structurally rather than

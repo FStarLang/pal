@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 /* `(_ghost_stmt(...), e)` runs the step where C evaluates it: in an operand
- * of `&&` or `?:`, only once the operands before it have decided (#630). */
+ * of `&&`, `||` or `?:`, only once the operands before it have decided (#630). */
 
 _include_pulse(G,
   let token (x: Int32.t) : slprop = pure (Int32.v x > 0)
@@ -20,6 +20,11 @@ bool spend(int32_t x)
 bool in_and(int32_t x)
 {
   return x > 0 && (_ghost_stmt(G.mint $(x)), spend(x));
+}
+
+bool in_or(int32_t x)
+{
+  return x <= 0 || (_ghost_stmt(G.mint $(x)), spend(x));
 }
 
 bool in_cond(int32_t x)
@@ -56,9 +61,19 @@ int32_t in_do_while(void)
 /* A field reached by a byte offset behind a step is still the field. */
 struct two { int32_t a; int32_t b; };
 
-int32_t byte_field(struct two *q)
+int32_t byte_field(struct two *q, int32_t x)
+  _requires(x > 0)
+  _ensures(_inline_pulse(G.token $(x)))
 {
-  return (_ghost_stmt(assert emp), *(int32_t *)((char *)q + 4));
+  return (_ghost_stmt(G.mint $(x)), *(int32_t *)((char *)q + 4));
+}
+
+/* A step inside an expression grants access to what it names, as the
+ * statement form does. */
+int32_t granted(_plain int32_t *q)
+{
+  int32_t v = (_ghost_stmt(assume (exists* v. int32_t_pts_to $(q) 1.0R v)), *q);
+  return (_ghost_stmt(drop_ (exists* v. int32_t_pts_to $(q) 1.0R v)), v);
 }
 
 /* Must fail: the steps are checked, not dropped. */
@@ -67,23 +82,42 @@ bool in_and_bad(int32_t x)
   return x > 0 && (_ghost_stmt(assert pure (Int32.v $(x) > 5)), true);
 }
 
+bool in_or_bad(int32_t x)
+{
+  return x > 0 || (_ghost_stmt(assert pure (Int32.v $(x) > 0)), true);
+}
+
 int32_t folded_bad(int32_t x)
 {
   return (_ghost_stmt(assert pure (Int32.v $(x) > 5)), 1) ? x : 0;
 }
 
-/* Must fail: a use of an alias behind a step is checked like any other. */
+/* A use of an alias behind a step is checked like any other: it holds
+ * here, and must fail after `swap`. */
 struct slab { uint32_t seq; uint32_t state; };
 struct holder { struct slab *s; };
 
 void swap(struct holder *a, struct holder *b);
 
-uint32_t alias_use_bad(struct holder *h, struct holder *g)
+uint32_t alias_use(struct holder *h, int32_t x)
+  _requires(x > 0)
+  _ensures(_inline_pulse(G.token $(x)))
+{
+  uint32_t *q = &h->s->seq;
+  h->s->seq = 7;
+  uint32_t v = (_ghost_stmt(G.mint $(x)), *q);
+  _assert(v == 7);
+  return v;
+}
+
+uint32_t alias_use_bad(struct holder *h, struct holder *g, int32_t x)
+  _requires(x > 0)
+  _ensures(_inline_pulse(G.token $(x)))
 {
   uint32_t *q = &h->s->seq;
   swap(h, g);
   h->s->seq = 7;
-  uint32_t v = (_ghost_stmt(assert emp), *q);
+  uint32_t v = (_ghost_stmt(G.mint $(x)), *q);
   _assert(v == 7);
   return v;
 }

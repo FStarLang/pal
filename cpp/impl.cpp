@@ -2842,7 +2842,10 @@ public:
       // once.
       // TODO: The current encoding will evaluate `b` unconditionally; can be
       // fix by translating to an if-statement?
-      if (bco->getFalseExpr()->HasSideEffects(*astCtx)) {
+      // A `_ghost_stmt` or `_assert` there has no effect clang can see, but
+      // would run even when `a` is nonzero.
+      if (bco->getFalseExpr()->HasSideEffects(*astCtx) ||
+          hasPalStatement(bco->getFalseExpr())) {
         reportUnsupported(e->getSourceRange(), loc,
                           "GNU ?: with an effectful right operand", "");
         return mk_rvalue_err(std::move(loc),
