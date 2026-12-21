@@ -1,2 +1,3 @@
 # Expected translation diagnostic substrings
 callee.c:10: `Func_bump`: its body is not translated: a dereference of a struct field, whose target the contract does not grant (naming `*u->a.p` in the contract grants it)
+bless.c:12: `Func_call`: its body is not translated: a call to `bless`, which may change `*u` but whose contract does not carry the ownership of its live member (naming `*u->a.p` in its contract carries it)

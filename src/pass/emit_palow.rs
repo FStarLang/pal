@@ -16234,6 +16234,15 @@ pub fn emit_palow(
                     .map(|a| is_nullable(&tds, &a.ty))
                     .collect(),
                 spliced_own: sig.spliced_own,
+                union_owns: fndecl
+                    .args
+                    .iter()
+                    .map(|a| {
+                        a.name
+                            .as_ref()
+                            .is_some_and(|n| sig.union_owns.contains(&*n.val))
+                    })
+                    .collect(),
                 refined_pointees: fndecl
                     .args
                     .iter()
@@ -17251,6 +17260,8 @@ struct Callee {
     null_inputs: Vec<Option<String>>,
     /// Which parameters point at a refined struct; see `refined_pointee`.
     refined_pointees: Vec<bool>,
+    /// Which parameters' contract states a tagged union's `_own`.
+    union_owns: Vec<bool>,
     /// What the call hands the caller, when the return type grants a block.
     /// The caller has to start tracking it or the ownership the `ensures` just
     /// granted would be left over.
@@ -18671,10 +18682,15 @@ impl<'a> Body<'a> {
         // lets `close_own` fold it back at the value then in memory, which
         // holds as long as `n` is not a field `i`'s ownership reads.
         let place = self.unalias_place(lhs);
+        // A tagged union's ownership is keyed on its whole value, so the same
+        // holds for `u->m.n` and `u->m.i.n`, `m` its live member: it is
+        // unfolded down to `m` and folded back at the value after the write.
         if let ExprT::Member(base, f) = &strip_vattr(&place).val
             && let Some(path) = self.own_path(base)
-            && !path.fields.is_empty()
-            && path.union.is_none()
+            && match &path.union {
+                None => !path.fields.is_empty(),
+                Some((u, _)) => !self.tds.unions[u].overlay,
+            }
         {
             if !self
                 .own_items_of(path.struct_name())
@@ -25038,6 +25054,49 @@ impl<'a> Body<'a> {
         let callee_spliced = c.spliced_own;
         let null_inputs = c.null_inputs.clone();
         let refined_pointees = c.refined_pointees.clone();
+        // A tagged union's ownership is keyed on its whole value, which a
+        // callee that may write the union changes. Unless the callee's
+        // contract carries that ownership too, it could not be had back.
+        for (i, a) in args.iter().enumerate() {
+            if outs.get(i) == Some(&true)
+                || consts.get(i) == Some(&true)
+                || c.union_owns.get(i) == Some(&true)
+            {
+                continue;
+            }
+            let mut x = strip_vattr(a);
+            if let ExprT::Ref(r) = &x.val
+                && let ExprT::Deref(y) = &strip_vattr(r).val
+            {
+                x = strip_vattr(y);
+            }
+            let ExprT::Var(v) = &x.val else {
+                continue;
+            };
+            if !self.union_owns.contains(&*v.val) || !self.owned_here(&v.val) {
+                continue;
+            }
+            let hint = self
+                .ty_of(x)
+                .ok()
+                .and_then(|t| union_own_target(self.tds, &t))
+                .and_then(|u| {
+                    self.tds.unions[&u].arms_own.iter().find_map(|(m, sn)| {
+                        let f = self.tds.structs.get(sn)?.own.iter().find(|i| !i.embedded)?;
+                        let q = c.params.get(i)?;
+                        Some(format!(
+                            " (naming `*{}->{}.{}` in its contract carries it)",
+                            q, m, f.name
+                        ))
+                    })
+                })
+                .unwrap_or_default();
+            return Err(format!(
+                "a call to `{}`, which may change `*{}` but whose contract does not carry the \
+                 ownership of its live member{}",
+                name.val, v.val, hint
+            ));
+        }
         let (implicits, ghost_args) = (c.implicits.clone(), c.ghost_args.clone());
         let params = c.params.clone();
         // The hint belongs to the statement's outermost call, which is entered
