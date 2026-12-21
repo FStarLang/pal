@@ -618,23 +618,8 @@ public:
             false, ignored, false, getRange(vd->getSourceRange()));
       } else if (auto *rd = dyn_cast<RecordDecl>(d);
                  rd && rd->isCompleteDefinition()) {
-        if (rd->getIdentifier()) {
-          const auto &layout = astCtx->getASTRecordLayout(rd);
-          std::string signature =
-              std::to_string(layout.getSize().getQuantity()) + ":" +
-              std::to_string(layout.getAlignment().getQuantity());
-          for (auto *field : rd->fields()) {
-            signature +=
-                "|" + fieldNameStr(field) + ":" +
-                linkageType(field->getType()) + ":" +
-                std::to_string(layout.getFieldOffset(field->getFieldIndex()));
-            if (field->isBitField())
-              signature += ":" + std::to_string(field->getBitWidthValue());
-          }
-          ctx.add_c_symbol(toStr(rd->getName()), rd->isUnion() ? 3 : 2,
-                           toStr(signature), false, false, false, ignored,
-                           false, getRange(rd->getSourceRange()));
-        }
+        if (rd->getIdentifier())
+          addRecordSymbol(rd->getName().str(), rd, ignored);
         if (!ignored)
           collectLinkage(rd);
       } else if (auto *td = dyn_cast<TypedefNameDecl>(d)) {
@@ -655,8 +640,43 @@ public:
     }
   }
 
+  // A record's linkage signature is its layout and members, so that two
+  // translation units naming different records alike are rejected rather
+  // than merged.
+  void addRecordSymbol(const std::string &name, RecordDecl *rd, bool ignored) {
+    const auto &layout = astCtx->getASTRecordLayout(rd);
+    std::string signature = std::to_string(layout.getSize().getQuantity()) +
+                            ":" +
+                            std::to_string(layout.getAlignment().getQuantity());
+    for (auto *field : rd->fields()) {
+      signature +=
+          "|" + fieldNameStr(field) + ":" + linkageType(field->getType()) +
+          ":" + std::to_string(layout.getFieldOffset(field->getFieldIndex()));
+      if (field->isBitField())
+        signature += ":" + std::to_string(field->getBitWidthValue());
+    }
+    ctx.add_c_symbol(toStr(name), rd->isUnion() ? 3 : 2, toStr(signature),
+                     false, false, false, ignored, false,
+                     getRange(rd->getSourceRange()));
+  }
+
   void HandleTranslationUnit(ASTContext &Context) override {
     collectLinkage(Context.getTranslationUnitDecl());
+    // Anonymous and block-scope records are translated under generated
+    // names, which are unique only within this translation unit; another
+    // unit may use the same name for a different record. Record them too,
+    // in a fixed order so the diagnostics are too.
+    std::vector<std::pair<std::string, RecordDecl *>> generated;
+    for (auto &[key, name] : structNames) {
+      auto *rd = key->getDefinition();
+      if (rd && !rd->isInvalidDecl() &&
+          (!rd->getIdentifier() || rd->getName() != name))
+        generated.emplace_back(name, rd);
+    }
+    std::sort(generated.begin(), generated.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (auto &[name, rd] : generated)
+      addRecordSymbol(name, rd, isIgnored(rd));
   }
 
   virtual bool HandleTopLevelDecl(DeclGroupRef DG) override {

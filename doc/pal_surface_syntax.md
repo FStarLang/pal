@@ -44,7 +44,11 @@ identity cannot be established are rejected rather than assigned guessed names.
 Before name-based merging, PAL checks canonical C declarations, selected
 compilation-command contexts, target/record layouts and translated type/object
 representations. It rejects incompatible declarations and conflicting external
-definitions instead of selecting a body by input order. Equal inline definitions
+definitions instead of selecting a body by input order. Records translated
+under a generated name (anonymous records such as `S_anon_range`, and
+block-scope records such as `f__item`) are checked like tagged ones: a record
+of another input with that name and a different layout or members, say a
+`packed` `struct S_anon_range`, is rejected rather than merged. Equal inline definitions
 from the same source range may merge. Compatible prototypes and existing global
 `_pure`/`_opaque_to_smt` annotation merging remain supported. Shared external
 objects select a compatible original declaration's representation deterministically,
