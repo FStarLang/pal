@@ -77,6 +77,14 @@ void scaled_bad(struct outer *o)
     _assert(p == o);
 }
 
+/* The same scaled subtraction with `offsetof`, which verified before #642. */
+void scaled_offsetof_bad(struct outer *o)
+{
+    struct outer *p = (struct outer *)((int32_t *)&o->node -
+                                       offsetof(struct outer, node));
+    _assert(p == o);
+}
+
 /* The subtrahend is an address, not an offset. */
 void non_null_base_bad(struct outer *o)
 {

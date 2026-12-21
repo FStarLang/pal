@@ -1,4 +1,5 @@
 Func_contract_round_trip_bad
 Func_outer_cast_bad
 Func_scaled_bad
+Func_scaled_offsetof_bad
 Func_non_null_base_bad

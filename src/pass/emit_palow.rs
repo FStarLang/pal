@@ -1668,6 +1668,8 @@ struct Typedefs<'a> {
     /// The width of a pointer -- and so of `size_t` and `ptrdiff_t` -- in
     /// bytes, as clang reports it for the target.
     ptr_bytes: u64,
+    /// See [`TranslationUnit::uses_address_spaces`].
+    uses_address_spaces: bool,
 }
 
 impl<'a> Typedefs<'a> {
@@ -1700,6 +1702,7 @@ impl<'a> Typedefs<'a> {
         }
         Typedefs {
             ptr_bytes: tu.pointer_size,
+            uses_address_spaces: tu.uses_address_spaces,
             typedefs: m,
             structs: HashMap::new(),
             unions: HashMap::new(),
@@ -5243,6 +5246,13 @@ impl<'a> Spec<'a> {
                                 .ty_of(p)
                                 .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::Pointer(..)))
                         {
+                            // The front end refuses a round trip into another
+                            // address space, which a contract cannot see.
+                            if self.tds.uses_address_spaces {
+                                return Err("a pointer round trip through an integer in a file \
+                                     that uses address spaces"
+                                    .into());
+                            }
                             return self.value(p, w);
                         }
                         // C's conversions to and from `_Bool`, which is how

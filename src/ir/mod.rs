@@ -931,4 +931,7 @@ pub struct TranslationUnit {
     pub little_endian: bool,
     /// `_Alignof(max_align_t)` on the target, in bytes.
     pub max_align: u64,
+    /// Whether a type in the unit has a non-default address space. Contracts
+    /// do not see address spaces, so they refuse what depends on them.
+    pub uses_address_spaces: bool,
 }

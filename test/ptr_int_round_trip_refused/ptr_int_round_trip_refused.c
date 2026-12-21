@@ -1,6 +1,7 @@
 // Test: a round trip through an integer narrower than an address (#641), a
 // `CONTAINING_RECORD` offset in one (#642), and a round trip into another
-// address space are refused, and an array operand is refused as before. A `_BitInt(33)` is stored in 64 bits but keeps 33
+// address space (in code and in contracts) are refused, and an array operand
+// is refused as before. A `_BitInt(33)` is stored in 64 bits but keeps 33
 // (guarded for C compilers without `_BitInt`); `node` is at offset 256, which
 // `uint8_t` truncates to 0; address space 257 is %fs-relative on x86-64.
 
@@ -24,6 +25,15 @@ void narrow_offset_bad(struct far *f)
     struct far *p = (struct far *)((char *)&f->node -
                                    (uint8_t)&((struct far *)0)->node);
     _assert(p == f);
+}
+
+typedef int __attribute__((address_space(257))) *fsp;
+
+/* A contract does not see address spaces, so it refuses the round trip in a
+   file that uses them. */
+void fs_segment_contract_bad(int *p, fsp q)
+    _requires((fsp)(uintptr_t)p == q)
+{
 }
 
 int fs_segment_bad(int *p)

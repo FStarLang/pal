@@ -982,6 +982,8 @@ public:
                           FunctionProtoTypeLoc protoLoc = {}) {
     t = t.IgnoreParens();
     auto loc = getRange(range);
+    if (t.getAddressSpace() != LangAS::Default)
+      ctx.set_uses_address_spaces();
 
     // By name *and* type: a program may declare its own `size_t`, such as a
     // block-scope `typedef uint8_t size_t;`, which is not the target's.
