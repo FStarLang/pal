@@ -3238,6 +3238,19 @@ public:
   /// `hoistRValueMembers`. The call itself then drops them.
   std::set<const Expr *> hoistedVarargs;
 
+  // The operand of `sizeof` or `_Alignof` (a VLA operand is refused) and
+  // the associations `_Generic` does not select are not evaluated, so
+  // nothing in them may be hoisted ahead of the statement and run.
+  static Expr *skipUnevaluated(Expr *e) {
+    if (isa<UnaryExprOrTypeTraitExpr>(e))
+      return nullptr;
+    if (auto *g = dyn_cast<GenericSelectionExpr>(e))
+      return g->isResultDependent()
+                 ? nullptr
+                 : skipUnevaluated(g->getResultExpr()->IgnoreParens());
+    return e;
+  }
+
   /// Bind a structure-valued call that a member projection reads from to a
   /// uniquely named local, ahead of the statement that contains it.
   ///
@@ -3252,11 +3265,13 @@ public:
   ///
   /// Only unconditionally evaluated positions are hoisted: moving a call out
   /// of a `?:` arm or the right operand of `&&`/`||` would evaluate it when C
-  /// would not.
+  /// would not, and so would moving it out of an unevaluated operand.
   void hoistRValueMembers(Vec<Rc<ir::Stmt>> &stmts, Expr *e) {
     if (!e)
       return;
     e = e->IgnoreParens();
+    if (!(e = skipUnevaluated(e)))
+      return;
     if (auto *co = dyn_cast<ConditionalOperator>(e)) {
       hoistRValueMembers(stmts, co->getCond());
       return;
@@ -3326,6 +3341,8 @@ public:
     if (!e)
       return;
     e = e->IgnoreParens();
+    if (!(e = skipUnevaluated(e)))
+      return;
     if (auto *co = dyn_cast<ConditionalOperator>(e)) {
       hoistAddressedCompoundLiterals(stmts, co->getCond());
       return;
@@ -4380,6 +4397,14 @@ public:
           } else if (vd->isStaticLocal()) {
             ctx.report_diag(dloc.clone(), true,
                             "block-scope static storage is not supported"_rs);
+            stmts.push(mk_stmt_err(dloc.clone()));
+            continue;
+          }
+          // C calls the cleanup function when the variable leaves its scope;
+          // dropping that call would hide what it writes.
+          if (vd->hasAttr<CleanupAttr>()) {
+            ctx.report_diag(dloc.clone(), true,
+                            "the cleanup attribute is not supported"_rs);
             stmts.push(mk_stmt_err(dloc.clone()));
             continue;
           }

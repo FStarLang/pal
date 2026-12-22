@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+the cleanup attribute is not supported

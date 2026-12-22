@@ -50,3 +50,11 @@ ghost fn refined_unfold
   requires refined_pts pts r x q v
   ensures  pts x q v
   ensures  pure (r v)
+
+(* A fresh name for the value in a points-to, equal to it. *)
+ghost fn name_value
+  (#a: Type0)
+  (pts: a -> slprop)
+  (#v: erased a)
+  requires pts v
+  ensures  exists* (joined: a). pts joined ** pure (joined == reveal v)
