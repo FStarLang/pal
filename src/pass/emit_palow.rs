@@ -1589,6 +1589,9 @@ struct UnionInfo {
     /// For an overlay union with an `_owning` member, the deep ownership that
     /// member's pointers carry. See `UnionOwn`.
     own: Option<UnionOwn>,
+    /// For a tagged union, the members whose struct has an `_own`, and that
+    /// struct's C name.
+    arms_own: Vec<(String, String)>,
 }
 
 /// The deep ownership of an overlay union, held through its one `_owning`
@@ -3127,6 +3130,8 @@ struct FnSurface {
     /// asking Pulse for ownership its own signature no longer states, so the
     /// access is refused and counted instead.
     granted: HashSet<String>,
+    /// Parameters whose contract states a tagged union's `_own`.
+    union_owns: HashSet<String>,
     /// Granted parameters whose spliced contract states their bytes
     /// (`..._pts_to $(P)` on a `_plain` P) and no deep ownership: a load of a
     /// pointer their `_owning` union member owns is a plain load through
@@ -3924,16 +3929,13 @@ impl<'a> Spec<'a> {
                 return Ok(format!("(({}).own_{})", owner, f));
             }
             // The `_owning` arm of an overlay union: the union's ownership is
-            // that arm's struct's.
+            // that arm's struct's. A tagged union's record has a field per arm.
             if let ExprT::Member(parent, arm) = &strip_vattr(base).val
                 && let Ok(ty) = self.ty_of(parent)
                 && let TypeT::TypeRef(TypeRefKind::Union(n)) = &peel(self.tds, &ty).val
-                && self
-                    .tds
-                    .unions
-                    .get(&*n.val)
-                    .and_then(|u| u.own.as_ref())
-                    .is_some_and(|o| o.arm == *arm.val)
+                && let Some(ui) = self.tds.unions.get(&*n.val)
+                && (ui.own.as_ref().is_some_and(|o| o.arm == *arm.val)
+                    || ui.arms_own.iter().any(|(m, _)| *m == *arm.val))
                 && let Some((pre, post)) = self.owns.get(&self.value(parent, w)?)
             {
                 let chosen = match w {
@@ -3941,7 +3943,8 @@ impl<'a> Spec<'a> {
                     When::Pre | When::Old => pre,
                 };
                 return match chosen {
-                    Some(o) => Ok(format!("(({}).own_{})", o, f)),
+                    Some(o) if ui.overlay => Ok(format!("(({}).own_{})", o, f)),
+                    Some(o) => Ok(format!("((({}).own_{}).own_{})", o, arm.val, f)),
                     None => Err(format!("`.{}` has no value here", f)),
                 };
             }
@@ -6216,6 +6219,112 @@ fn frame_clauses(tds: &Typedefs, clauses: &Exprs) -> Exprs {
     out
 }
 
+/// The tagged union with owning members whose `_own` a parameter of type `ty`
+/// can carry.
+fn union_own_target(tds: &Typedefs, ty: &Rc<Type>) -> Option<String> {
+    let pt = pointee(tds, ty)?;
+    if extent(tds, ty) != Some(Extent::One) || is_plain(tds, pt) {
+        return None;
+    }
+    let TypeT::TypeRef(TypeRefKind::Union(n)) = &peel(tds, pt).val else {
+        return None;
+    };
+    tds.unions
+        .get(&*n.val)
+        .filter(|ui| !ui.arms_own.is_empty())?;
+    Some(n.val.to_string())
+}
+
+/// `p`, `m` and `f` for `p->m.f`, where `f` is a pointer that the `_own` of
+/// member `m` holds, in the tagged union `union_of` gives for `p` (by name and
+/// as an expression).
+fn union_arm_ptr<'e>(
+    tds: &Typedefs,
+    e: &'e Expr,
+    union_of: &dyn Fn(&str, &Expr) -> Option<String>,
+) -> Option<(&'e str, &'e str, &'e str)> {
+    let ExprT::Member(arm, f) = &strip_vattr(e).val else {
+        return None;
+    };
+    let ExprT::Member(u, m) = &strip_vattr(arm).val else {
+        return None;
+    };
+    let ExprT::Deref(r) = &strip_vattr(u).val else {
+        return None;
+    };
+    let ExprT::Var(v) = &strip_vattr(r).val else {
+        return None;
+    };
+    let ui = tds.unions.get(&union_of(&v.val, r)?)?;
+    let (_, sn) = ui.arms_own.iter().find(|(a, _)| *a == *m.val)?;
+    let si = tds.structs.get(sn)?;
+    si.own
+        .iter()
+        .any(|i| i.name == *f.val && !i.embedded)
+        .then_some((&*v.val, &*m.val, &*f.val))
+}
+
+/// The parameters, by function, whose contract states the deep ownership of
+/// the tagged union they point at: those whose contract reaches through a
+/// member's owned pointer. Only the contract decides, so that every run asks
+/// callers for the same, with or without the body.
+fn union_own_params(tu: &TranslationUnit, tds: &Typedefs) -> HashMap<String, HashSet<String>> {
+    let mut uses: HashMap<String, HashSet<String>> = HashMap::new();
+    for decl in &tu.decls {
+        let d = match &decl.val {
+            DeclT::FnDefn(d) => &d.decl,
+            DeclT::FnDecl(d) => d,
+            _ => continue,
+        };
+        let unions: HashMap<String, String> = d
+            .args
+            .iter()
+            .filter(|a| a.mode != ParamMode::Out)
+            .filter_map(|a| {
+                Some((
+                    a.name.as_ref()?.val.to_string(),
+                    union_own_target(tds, &a.ty)?,
+                ))
+            })
+            .collect();
+        let found = uses.entry(d.name.val.to_string()).or_default();
+        let mut stack: Vec<&Rc<Expr>> = d.requires.iter().chain(d.ensures.iter()).collect();
+        while let Some(e) = stack.pop() {
+            match &e.val {
+                // `&*x`, `&x->f` and `&x->f[i]` read nothing behind `x`.
+                ExprT::Ref(x) => {
+                    let mut x = x;
+                    loop {
+                        match &strip_vattr(x).val {
+                            ExprT::Member(b, _) => x = b,
+                            ExprT::Index(b, i) => {
+                                stack.push(i);
+                                x = b;
+                            }
+                            _ => break,
+                        }
+                    }
+                    match &strip_vattr(x).val {
+                        ExprT::Deref(y) => stack.push(y),
+                        _ => stack.push(x),
+                    }
+                    continue;
+                }
+                ExprT::Deref(x)
+                    if let Some((p, _, _)) =
+                        union_arm_ptr(tds, x, &|p, _| unions.get(p).cloned()) =>
+                {
+                    found.insert(p.to_string());
+                }
+                ExprT::Old(x) | ExprT::Live(x) => stack.push(x),
+                _ => {}
+            }
+            stack.extend(expr_operands(e));
+        }
+    }
+    uses
+}
+
 /// Build the Pulse declaration for one C function, or explain why we cannot.
 fn emit_fn(
     tds: &Typedefs,
@@ -6224,6 +6333,7 @@ fn emit_fn(
     globals: &[Slot],
     decay: bool,
     file_pieces: &HashSet<String>,
+    union_owns: &HashSet<String>,
 ) -> Result<FnSurface, String> {
     let name = format!("func_{}", decl.name.val);
 
@@ -6651,7 +6761,14 @@ fn emit_fn(
         let own_info: Option<(String, String)> = (extent(tds, &arg.ty) == Some(Extent::One)
             && !is_plain(tds, pt))
         .then(|| own_for(pt))
-        .flatten();
+        .flatten()
+        .or_else(|| match &peel(tds, pt).val {
+            TypeT::TypeRef(TypeRefKind::Union(n)) if union_owns.contains(&base) => Some((
+                format!("union_{}", n.val),
+                format!("union_{}_own_spec", n.val),
+            )),
+            _ => None,
+        });
         let oname = format!("own_{}", base);
 
         // A nullable struct pointer owns what its pointer fields reach on the
@@ -8822,6 +8939,7 @@ fn emit_fn(
         null_outs,
         granted,
         bytes_only,
+        union_owns: union_owns.clone(),
         spliced_own: contract_ok
             && (!(req_slprops.is_empty() && ens_slprops.is_empty()) || refine_own_spliced.take()),
         contract: contract_ok,
@@ -9771,6 +9889,14 @@ fn collect_union(
     if members.is_empty() {
         return skip("it has no members".to_string());
     }
+    let arms_own = members
+        .iter()
+        .filter(|m| matches!(m.shape, FieldShape::One { .. }))
+        .filter_map(|m| {
+            let sn = embedded_struct(tds, &m.ty)?;
+            (!tds.structs.get(&*sn)?.own.is_empty()).then(|| (m.name.clone(), sn.to_string()))
+        })
+        .collect();
     tds.unions.insert(
         name.clone(),
         UnionInfo {
@@ -9781,11 +9907,12 @@ fn collect_union(
             ints: Vec::new(),
             islands: Vec::new(),
             own: None,
+            arms_own,
         },
     );
     Chunk {
         module: format!("Union_{}", name),
-        code: emit_union(tds, &name),
+        code: emit_union(tds, &name) + &emit_union_own(tds, &name),
         origin: None,
     }
 }
@@ -10219,6 +10346,7 @@ fn collect_island(
             ints: Vec::new(),
             islands: Vec::new(),
             own: None,
+            arms_own: Vec::new(),
         },
     );
     let mut code = emit_overlay_union(tds, &name);
@@ -10459,6 +10587,7 @@ fn collect_overlay_union(
             ints,
             islands,
             own,
+            arms_own: Vec::new(),
         },
     );
     Chunk {
@@ -11058,6 +11187,56 @@ fn emit_overlay_union(tds: &Typedefs, name: &str) -> String {
          \x20 ensures  emp\n\
          {{\n  unfold {un}_pts_to_uninit a;\n  mem_stack_free a;\n}}\n\n"
     );
+    c
+}
+
+/// A tagged union's deep ownership: its live member's `_own`, if it has one.
+/// The record has a field per member that can own.
+fn emit_union_own(tds: &Typedefs, name: &str) -> String {
+    let ui = &tds.unions[name];
+    if ui.arms_own.is_empty() {
+        return String::new();
+    }
+    let un = format!("union_{}", name);
+    let ctor = |m: &str| format!("Union_{}_{}", name, m);
+    let spec: Vec<String> = ui
+        .arms_own
+        .iter()
+        .map(|(m, sn)| format!("own_{m}: struct_{sn}_own_spec"))
+        .collect();
+    let arms: Vec<String> = ui
+        .members
+        .iter()
+        .map(|m| match ui.arms_own.iter().find(|(a, _)| *a == m.name) {
+            Some((_, sn)) => format!(
+                "  | {} v -> struct_{sn}_own v p ((s).own_{})",
+                ctor(&m.name),
+                m.name
+            ),
+            None => format!("  | {} _ -> emp", ctor(&m.name)),
+        })
+        .collect();
+    let mut c = format!(
+        "noeq type {un}_own_spec = {{ {} }}\n\n\
+         let {un}_own ([@@@mkey] u: {un}) (p: perm) (s: {un}_own_spec) : slprop =\n  \
+         match u with\n{}\n\n",
+        spec.join("; "),
+        arms.join("\n")
+    );
+    for (m, sn) in &ui.arms_own {
+        let k = ctor(m);
+        c += &format!(
+            "ghost fn {un}_own_scatter_{m} (u: {un} {{ {k}? u }}) (#p: perm) (#s: {un}_own_spec)\n\
+             \x20 requires {un}_own u p s\n\
+             \x20 ensures  struct_{sn}_own ({k}?.v u) p ((s).own_{m})\n\
+             {{\n  rewrite ({un}_own u p s) as (struct_{sn}_own ({k}?.v u) p ((s).own_{m}));\n}}\n\n\
+             ghost fn {un}_own_gather_{m} (u: {un} {{ {k}? u }}) (s: {un}_own_spec) (#p: perm) (#w: struct_{sn}_own_spec)\n\
+             \x20 requires struct_{sn}_own ({k}?.v u) p w\n\
+             \x20 ensures  {un}_own u p ({{ s with own_{m} = w }})\n\
+             {{\n  rewrite (struct_{sn}_own ({k}?.v u) p w)\n    \
+             as ({un}_own u p ({{ s with own_{m} = w }}));\n}}\n\n"
+        );
+    }
     c
 }
 
@@ -16001,6 +16180,7 @@ pub fn emit_palow(
         }
     }
 
+    let union_owns = union_own_params(tu, &tds);
     let mut callees: HashMap<String, Callee> = HashMap::new();
     let mut items: Vec<FnItem> = Vec::new();
     let mut divergent_fns: HashSet<String> = HashSet::new();
@@ -16030,7 +16210,11 @@ pub fn emit_palow(
             .map(|g| globals[g].clone())
             .collect();
         let decay = decayed.contains(&*fndecl.name.val.to_string());
-        let sig = match emit_fn(&tds, &env, fndecl, &granted, decay, &file_pieces) {
+        let owns = union_owns
+            .get(&fndecl.name.val.to_string())
+            .cloned()
+            .unwrap_or_default();
+        let sig = match emit_fn(&tds, &env, fndecl, &granted, decay, &file_pieces, &owns) {
             Ok(s) => s,
             Err(why) => {
                 items.push(FnItem {
@@ -16171,6 +16355,15 @@ pub fn emit_palow(
                     .map(|a| is_nullable(&tds, &a.ty))
                     .collect(),
                 spliced_own: sig.spliced_own,
+                union_owns: fndecl
+                    .args
+                    .iter()
+                    .map(|a| {
+                        a.name
+                            .as_ref()
+                            .is_some_and(|n| sig.union_owns.contains(&*n.val))
+                    })
+                    .collect(),
                 refined_pointees: fndecl
                     .args
                     .iter()
@@ -17188,6 +17381,8 @@ struct Callee {
     null_inputs: Vec<Option<String>>,
     /// Which parameters point at a refined struct; see `refined_pointee`.
     refined_pointees: Vec<bool>,
+    /// Which parameters' contract states a tagged union's `_own`.
+    union_owns: Vec<bool>,
     /// What the call hands the caller, when the return type grants a block.
     /// The caller has to start tracking it or the ownership the `ensures` just
     /// granted would be left over.
@@ -17198,9 +17393,9 @@ struct Callee {
 struct OwnPath {
     root: Rc<Expr>,
     root_sn: String,
-    /// For ownership held through an overlay union's `_owning` member, the
-    /// union and the member: `root` is then the union, and `root_sn` the
-    /// member's struct.
+    /// For ownership held through a union member (an overlay union's
+    /// `_owning` one, or a tagged union's live one), the union and the member:
+    /// `root` is then the union, and `root_sn` the member's struct.
     union: Option<(String, String)>,
     fields: Vec<(String, String)>,
 }
@@ -17216,6 +17411,7 @@ struct OwnRoot {
     at: Option<String>,
     sn: String,
     union: Option<(String, String)>,
+    tagged: bool,
     value: String,
 }
 
@@ -17232,6 +17428,7 @@ impl OwnRoot {
     /// when the root is an overlay union.
     fn struct_value(&self, v: &str) -> String {
         match &self.union {
+            Some((u, arm)) if self.tagged => format!("(Union_{}_{}?.v ({}))", u, arm, v),
             Some((u, arm)) => format!("(union_{}_get_{} ({}))", u, arm, v),
             None => v.to_string(),
         }
@@ -17245,6 +17442,9 @@ struct OpenOwn {
     sn: String,
     /// The union's own ownership, scattered into its member's.
     union_level: bool,
+    /// For a tagged union, its record before the scatter, which the gather
+    /// keeps the other members' fields of.
+    spec: Option<String>,
 }
 
 /// Cloneable so that a speculative attempt can be rolled back *in full*
@@ -17368,6 +17568,7 @@ struct Body<'a> {
     granted: &'a HashSet<String>,
     /// See `FnSurface::bytes_only`.
     bytes_only: &'a HashSet<String>,
+    union_owns: &'a HashSet<String>,
     /// See `FnSurface::spliced_own`.
     spliced_own: bool,
     explicit_global_fields: HashSet<(String, String)>,
@@ -18400,8 +18601,10 @@ impl<'a> Body<'a> {
         let TypeT::TypeRef(TypeRefKind::Union(u)) = &peel(self.tds, &ty).val else {
             return None;
         };
-        let own = self.tds.unions.get(&*u.val)?.own.as_ref()?;
-        if own.arm != m || own.sn != sn {
+        let ui = self.tds.unions.get(&*u.val)?;
+        if !ui.arms_own.iter().any(|(a, s)| a == m && s == sn)
+            && ui.own.as_ref().is_none_or(|o| o.arm != m || o.sn != sn)
+        {
             return None;
         }
         let ExprT::Deref(root) = &strip_vattr(base).val else {
@@ -18411,7 +18614,11 @@ impl<'a> Body<'a> {
             return None;
         };
         let p = v.val.to_string();
-        if !self.params.contains(&p) || !self.owned_here(&p) || self.bytes_only.contains(&p) {
+        if !self.params.contains(&p)
+            || !self.owned_here(&p)
+            || self.bytes_only.contains(&p)
+            || (!ui.overlay && !self.union_owns.contains(&p))
+        {
             return None;
         }
         Some(OwnPath {
@@ -18604,10 +18811,15 @@ impl<'a> Body<'a> {
         // lets `close_own` fold it back at the value then in memory, which
         // holds as long as `n` is not a field `i`'s ownership reads.
         let place = self.unalias_place(lhs);
+        // A tagged union's ownership is keyed on its whole value, so the same
+        // holds for `u->m.n` and `u->m.i.n`, `m` its live member: it is
+        // unfolded down to `m` and folded back at the value after the write.
         if let ExprT::Member(base, f) = &strip_vattr(&place).val
             && let Some(path) = self.own_path(base)
-            && !path.fields.is_empty()
-            && path.union.is_none()
+            && match &path.union {
+                None => !path.fields.is_empty(),
+                Some((u, _)) => !self.tds.unions[u].overlay,
+            }
         {
             if !self
                 .own_items_of(path.struct_name())
@@ -18693,7 +18905,9 @@ impl<'a> Body<'a> {
         }
     }
 
-    fn open_own_path(&mut self, path: &OwnPath) -> Result<(), String> {
+    /// Name the root of `path` and open its union's ownership, if any, into
+    /// the member's: all a member lent whole needs.
+    fn open_own_root(&mut self, path: &OwnPath) -> Result<Rc<OwnRoot>, String> {
         let value = match &strip_vattr(&path.root).val {
             ExprT::Var(v) if !self.slots.iter().any(|s| s.name == *v.val) => {
                 Some(format!("var_{}", v.val))
@@ -18735,26 +18949,46 @@ impl<'a> Body<'a> {
                     at,
                     sn: path.root_sn.clone(),
                     union: path.union.clone(),
+                    tagged: path
+                        .union
+                        .as_ref()
+                        .is_some_and(|(u, _)| !self.tds.unions[u].overlay),
                     value,
                 })
             }
         };
-        let mut fields = Vec::new();
-        if let Some((u, _)) = &root.union
+        if let Some((u, arm)) = &root.union
             && !self
                 .own_open
                 .iter()
                 .any(|o| Rc::ptr_eq(&o.root, &root) && o.union_level)
         {
-            self.lines
-                .push(format!("union_{}_own_scatter {};", u, root.value));
+            let spec = root.tagged.then(|| self.fresh("own_spec"));
+            if let Some(s) = &spec {
+                self.lines.push(format!(
+                    "with {}. assert (union_{}_own {} _ {});",
+                    s, u, root.value, s
+                ));
+                self.lines
+                    .push(format!("union_{}_own_scatter_{} {};", u, arm, root.value));
+            } else {
+                self.lines
+                    .push(format!("union_{}_own_scatter {};", u, root.value));
+            }
             self.own_open.push(OpenOwn {
                 root: root.clone(),
                 fields: Vec::new(),
                 sn: u.clone(),
                 union_level: true,
+                spec,
             });
         }
+        Ok(root)
+    }
+
+    fn open_own_path(&mut self, path: &OwnPath) -> Result<(), String> {
+        let root = self.open_own_root(path)?;
+        let mut fields = Vec::new();
         let mut value = root.struct_value(&root.value);
         for (field, sn) in std::iter::once((None, &path.root_sn))
             .chain(path.fields.iter().map(|(f, sn)| (Some(f), sn)))
@@ -18784,6 +19018,7 @@ impl<'a> Body<'a> {
                 fields: fields.clone(),
                 sn: sn.clone(),
                 union_level: false,
+                spec: None,
             });
         }
         Ok(())
@@ -18818,8 +19053,12 @@ impl<'a> Body<'a> {
                 }
             };
             if o.union_level {
-                self.lines
-                    .push(format!("union_{}_own_gather {};", o.sn, value));
+                self.lines.push(match (&o.spec, &o.root.union) {
+                    (Some(s), Some((_, arm))) => {
+                        format!("union_{}_own_gather_{} {} {};", o.sn, arm, value, s)
+                    }
+                    _ => format!("union_{}_own_gather {};", o.sn, value),
+                });
                 continue;
             }
             value = o.root.struct_value(&value);
@@ -19088,8 +19327,16 @@ impl<'a> Body<'a> {
                 // the splice did not grant this, F* rejects the access.
                 _ if self.spliced_own => self.rvalue(inner),
                 other => Err(format!(
-                    "a dereference of {}, whose target the contract does not grant",
-                    expr_kind_of(other)
+                    "a dereference of {}, whose target the contract does not grant{}",
+                    expr_kind_of(other),
+                    union_arm_ptr(self.tds, inner, &|p, v| {
+                        if !self.params.contains(p) || self.guarded.contains(p) {
+                            return None;
+                        }
+                        union_own_target(self.tds, &self.ty_of(v).ok()?)
+                    })
+                    .map(|(p, m, f)| format!(" (naming `*{p}->{m}.{f}` in the contract grants it)"))
+                    .unwrap_or_default()
                 )),
             },
             // `&s.f` is the structure's address plus the field's offset.
@@ -19995,8 +20242,17 @@ impl<'a> Body<'a> {
         if self.mut_lend {
             base_close_read = base_close_write.clone();
         }
+        // A tagged union's ownership is keyed on its value, so a read gives
+        // the union back as the very term it was.
+        let keep = !writing
+            && !self.mut_lend
+            && matches!(&strip_vattr(base).val, ExprT::Deref(r)
+                if matches!(&strip_vattr(r).val, ExprT::Var(v)
+                    if self.union_owns.contains(&*v.val) && self.owned_here(&v.val)));
+        let mut restore = Vec::new();
         if !writing
-            && (self.active.get(&a).map(String::as_str) != Some(&*f.val.to_string())
+            && (keep
+                || self.active.get(&a).map(String::as_str) != Some(&*f.val.to_string())
                 || !base_close_read.is_empty())
         {
             // A contract or a prior aggregate write can establish the tag
@@ -20016,7 +20272,14 @@ impl<'a> Body<'a> {
                 "rewrite ({}_pts_to {} {} {}) as ({}_pts_to {} {} ({} ({}?.v {})));",
                 un, a, vp, vu, un, a, vp, ctor, ctor, vu
             ));
-            self.active.insert(a.clone(), f.val.to_string());
+            if keep {
+                restore.push(format!(
+                    "rewrite ({}_pts_to {} {} ({} ({}?.v {}))) as ({}_pts_to {} {} {});",
+                    un, a, vp, ctor, ctor, vu, un, a, vp, vu
+                ));
+            } else {
+                self.active.insert(a.clone(), f.val.to_string());
+            }
         }
         // Storage that has never been written needs the step that starts from
         // storage rather than from a value -- and once a member has been made
@@ -20031,8 +20294,9 @@ impl<'a> Body<'a> {
             }
         }
         let focus = vec![format!("{}_focus_{} {};", un, f.val, a)];
-        let close = |mut base: Vec<String>| {
+        let close = |restore: Vec<String>, mut base: Vec<String>| {
             let mut v = vec![format!("{}_unfocus_{} {};", un, f.val, a)];
+            v.extend(restore);
             v.append(&mut base);
             v
         };
@@ -20047,8 +20311,8 @@ impl<'a> Body<'a> {
             // Whatever had to be opened to name the union is closed after the
             // union itself is, innermost first. Dropping these was invisible
             // until a union nested in a struct reached here.
-            close_read: close(base_close_read),
-            close_write: close(base_close_write),
+            close_read: close(restore, base_close_read),
+            close_write: close(Vec::new(), base_close_write),
         })
     }
 
@@ -24970,6 +25234,49 @@ impl<'a> Body<'a> {
         let callee_spliced = c.spliced_own;
         let null_inputs = c.null_inputs.clone();
         let refined_pointees = c.refined_pointees.clone();
+        // A tagged union's ownership is keyed on its whole value, which a
+        // callee that may write the union changes. Unless the callee's
+        // contract carries that ownership too, it could not be had back.
+        for (i, a) in args.iter().enumerate() {
+            if outs.get(i) == Some(&true)
+                || consts.get(i) == Some(&true)
+                || c.union_owns.get(i) == Some(&true)
+            {
+                continue;
+            }
+            let mut x = strip_vattr(a);
+            if let ExprT::Ref(r) = &x.val
+                && let ExprT::Deref(y) = &strip_vattr(r).val
+            {
+                x = strip_vattr(y);
+            }
+            let ExprT::Var(v) = &x.val else {
+                continue;
+            };
+            if !self.union_owns.contains(&*v.val) || !self.owned_here(&v.val) {
+                continue;
+            }
+            let hint = self
+                .ty_of(x)
+                .ok()
+                .and_then(|t| union_own_target(self.tds, &t))
+                .and_then(|u| {
+                    self.tds.unions[&u].arms_own.iter().find_map(|(m, sn)| {
+                        let f = self.tds.structs.get(sn)?.own.iter().find(|i| !i.embedded)?;
+                        let q = c.params.get(i)?;
+                        Some(format!(
+                            " (naming `*{}->{}.{}` in its contract carries it)",
+                            q, m, f.name
+                        ))
+                    })
+                })
+                .unwrap_or_default();
+            return Err(format!(
+                "a call to `{}`, which may change `*{}` but whose contract does not carry the \
+                 ownership of its live member{}",
+                name.val, v.val, hint
+            ));
+        }
         let (implicits, ghost_args) = (c.implicits.clone(), c.ghost_args.clone());
         let params = c.params.clone();
         // The hint belongs to the statement's outermost call, which is entered
@@ -25673,6 +25980,20 @@ impl<'a> Body<'a> {
                     .ty_of(inner)
                     .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::FixedArray(..)))
             {
+                // The member's `_own` is in the union's: lend it with the member.
+                if !out
+                    && let Some(sn) = self
+                        .field_ty(base, f)
+                        .ok()
+                        .and_then(|t| embedded_struct(self.tds, &t))
+                    && let Some(path) = self.own_union_root(base, &f.val, &sn)
+                    && path
+                        .union
+                        .as_ref()
+                        .is_some_and(|(u, _)| !self.tds.unions[u].overlay)
+                {
+                    self.open_own_root(&path)?;
+                }
                 self.const_lend = !out && consts.get(i) == Some(&true);
                 self.mut_lend = !out && !self.const_lend;
                 let mark = self.pending_close.len();
@@ -35949,6 +36270,7 @@ fn emit_body(
         outs: &sig.outs,
         granted: &sig.granted,
         bytes_only: &sig.bytes_only,
+        union_owns: &sig.union_owns,
         spliced_own: sig.spliced_own,
         explicit_global_fields: globals_owned_explicitly(&defn.decl.requires)
             .into_iter()
