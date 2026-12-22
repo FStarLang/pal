@@ -1,0 +1,2 @@
+Application of a stateful or atomic computation cannot have a ghost effect
+Failed to prove pure property: ‘3ul == var_v /\ 3ul == var_v’

@@ -17170,9 +17170,13 @@ struct Body<'a> {
     /// as statements of their own. A specification has to be a single
     /// term, so there the loads are substituted in; a ghost *statement*
     /// is a statement among statements, and a load in front of it is an
-    /// ordinary step -- which is the only way to name a local in one,
-    /// since a `ptr_read` cannot appear inside a ghost term.
+    /// ordinary step, since a `ptr_read` cannot appear inside a ghost term.
+    /// A bare `$(x)` of a local is named from its points-to instead.
     keep_reads: bool,
+    /// Whether a local's value is named from its points-to rather than read.
+    ghost_local: bool,
+    /// The locals the current ghost statement has named, by address.
+    ghost_named: HashMap<String, String>,
     /// The C objects this body's ghost statements name.
     ghost_names: HashSet<String>,
     /// Locals whose address was handed to a callee whose contract carries
@@ -23046,6 +23050,13 @@ impl<'a> Body<'a> {
                                 self.mirrors[&n.val.to_string()]
                             )
                         }
+                        // A ghost statement runs nothing, so a local is not read.
+                        (ExprT::Var(_), _) if self.keep_reads => {
+                            self.ghost_local = true;
+                            let v = self.inline(expr);
+                            self.ghost_local = false;
+                            v?
+                        }
                         _ => self.inline(expr)?,
                     };
                     out.push_str(before);
@@ -23643,8 +23654,19 @@ impl<'a> Body<'a> {
                     }
                     let pn = palow_name(self.tds, &ty)
                         .ok_or_else(|| format!("`{}` has an unsupported type", v.val))?;
-                    let t = self.fresh(&v.val);
-                    self.lines.push(format!("let {} = {}_read {};", t, pn, a));
+                    let t = if !self.ghost_local {
+                        let t = self.fresh(&v.val);
+                        self.lines.push(format!("let {} = {}_read {};", t, pn, a));
+                        t
+                    } else if let Some(t) = self.ghost_named.get(&a) {
+                        t.clone()
+                    } else {
+                        let t = self.fresh(&v.val);
+                        self.lines
+                            .push(format!("with {t}. assert ({pn}_pts_to {a} _ {t});"));
+                        self.ghost_named.insert(a.clone(), t.clone());
+                        t
+                    };
                     if pn == "ptr"
                         && let Some(base) = self.snapshot_base(&a)
                     {
@@ -30008,6 +30030,7 @@ impl<'a> Body<'a> {
                 let t = self.inline_pulse(code);
                 self.at_call_hint = false;
                 self.keep_reads = was;
+                self.ghost_named.clear();
                 // Pulse reads indentation, and only the first line of an
                 // emitted fragment gets the statement's indent, so a hint the
                 // author wrote across several lines has to become one line
@@ -35661,6 +35684,8 @@ fn emit_body(
         has_contract: !defn.decl.ensures.is_empty(),
         in_branch: false,
         keep_reads: false,
+        ghost_local: false,
+        ghost_named: HashMap::new(),
         ghost_names: {
             let mut out = HashSet::new();
             ghost_stmt_names(&defn.body, &mut out);
