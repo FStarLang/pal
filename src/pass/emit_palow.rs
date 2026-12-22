@@ -15100,6 +15100,9 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         ExprT::GhostSeq(code, x) => {
             spliced_addresses(code, &mut t.addressed);
             t.ghost_steps.push(code.clone());
+            // A ghost step in an expression may write what only the model
+            // holds, as a `_ghost_stmt` may.
+            t.model_writes = true;
             touch_expr(x, t)
         }
         ExprT::Live(x) => {
