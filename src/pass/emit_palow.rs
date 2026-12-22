@@ -8601,15 +8601,7 @@ fn emit_fn(
     // contract. The caller of `call_div` then has to name the witness, which
     // is exactly the information an indirect call needs and cannot infer:
     // which object the callee is about to be handed.
-    let simple = decay
-        && decl.args.iter().all(|a| {
-            matches!(
-                a.mode,
-                ParamMode::Regular | ParamMode::Const | ParamMode::Consumed
-            )
-        })
-        && contract_ok;
-    let fp = if simple {
+    let fp = if decay && contract_ok {
         let tys: Vec<String> = decl
             .args
             .iter()
@@ -24766,10 +24758,30 @@ impl<'a> Body<'a> {
                 if !self.callees.get(&g).is_some_and(|c| c.fp) {
                     return Err(format!("`{}` has no function-pointer wrapper", g));
                 }
+                let c = &self.callees[&g];
+                let (outs, nullables) = (c.outs.clone(), c.nullables.clone());
                 self.uses.insert(g.clone());
-                let mut vs = Vec::new();
-                for a in args.iter() {
-                    vs.push(self.arg_value(a)?);
+                let mut vs = vec![String::new(); args.len()];
+                // An `_out` argument is storage, handed over as in a direct call,
+                // after the other arguments are read.
+                for out in [false, true] {
+                    for (i, a) in args.iter().enumerate() {
+                        if outs.get(i).copied().unwrap_or(false) != out {
+                            continue;
+                        }
+                        if out && nullables.get(i) == Some(&true) {
+                            return Err(format!(
+                                "a call through a function pointer to `{}`, which has a \
+                                 `_nullable _out` parameter",
+                                g
+                            ));
+                        }
+                        vs[i] = if out {
+                            self.out_arg(a)?
+                        } else {
+                            self.arg_value(a)?
+                        };
+                    }
                 }
                 let tuple = match vs.len() {
                     0 => "()".to_string(),
