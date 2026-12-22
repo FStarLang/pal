@@ -26838,6 +26838,24 @@ impl<'a> Body<'a> {
         Some((name, null_when_true))
     }
 
+    /// `param_null_test` of the first operand of `p != NULL && ...` or
+    /// `p == NULL || ...`, whose arm on the not-null side may open the guard.
+    /// Not for a `_nullable _out`: the other arm is not its null side.
+    fn param_short_circuit_test(&self, cond: &Expr) -> Option<(String, bool)> {
+        let ExprT::BinOp(op @ (BinOp::LogAnd | BinOp::LogOr), l, _) = &strip_vattr(cond).val else {
+            return None;
+        };
+        let mut l: &Expr = l;
+        while let ExprT::BinOp(o, x, _) = &strip_vattr(l).val
+            && o == op
+        {
+            l = x;
+        }
+        self.param_null_test(l).filter(|(p, null_when_true)| {
+            *null_when_true == (*op == BinOp::LogOr) && !self.null_outs.contains_key(p)
+        })
+    }
+
     /// The variable a null test tests, and whether the test is true when
     /// it is null.
     fn null_tested(cond: &Expr) -> Option<(String, bool)> {
@@ -30400,6 +30418,7 @@ impl<'a> Body<'a> {
                         self.rvalue(cond)?
                     }
                 };
+                let pt = pt.or_else(|| self.param_short_circuit_test(cond));
                 let pt_live_then = matches!(pt, Some((_, false)));
                 // Pulse joins an `if` by matching on the condition, and it can
                 // only reduce that match inside an arm if the condition is a
@@ -31063,6 +31082,7 @@ impl<'a> Body<'a> {
                             self.rvalue(cond)?
                         }
                     };
+                    let pt = pt.or_else(|| self.param_short_circuit_test(cond));
                     // Whatever follows the `if` is only reached on the paths
                     // that did not return, so it belongs to the arm that falls
                     // through. Appending it to that arm is what turns an early
@@ -34761,8 +34781,9 @@ type AliasSnaps = HashMap<String, Vec<(Rc<Expr>, Rc<Ident>)>>;
 /// is bound once, so it has the same value at every use, and a use before the
 /// binding reads the slot before it holds anything and is refused.
 ///
-/// A test inside a condition is taken at face value: `if (q != NULL && q->a)`
-/// guards the whole `if`, and is then refused. That costs completeness, never
+/// A use in `e` of `q != NULL && e` or `q == NULL || e` is not asserted. Any
+/// other test inside a condition, `q != NULL && a && b` included, is taken at
+/// face value: it guards the whole statement. That costs completeness, never
 /// soundness.
 fn guard_nullable_aliases(body: &Stmts, nullable: &HashSet<String>) -> Option<Stmts> {
     if nullable.is_empty() {
@@ -34816,6 +34837,18 @@ fn guard_nullable_aliases(body: &Stmts, nullable: &HashSet<String>) -> Option<St
     }
     // The guarded names an expression uses for more than a test.
     fn used(e: &Rc<Expr>, nullable: &HashSet<String>, out: &mut BTreeSet<String>) {
+        // `e` in `q != NULL && e` or `q == NULL || e` runs only where `q` is
+        // not null, so its uses of `q` need no assertion.
+        if let ExprT::BinOp(op @ (BinOp::LogAnd | BinOp::LogOr), l, r) = &strip_casts(e).val
+            && let Some((q, null)) = Body::null_tested(l)
+            && nullable.contains(&q)
+            && null == (*op == BinOp::LogOr)
+        {
+            let mut rest = nullable.clone();
+            rest.remove(&q);
+            cond_used(r, &rest, out);
+            return;
+        }
         let f: Rc<Expr> = ExprT::BoolLit(false).with_loc(e.loc.clone());
         let mut rest = e.clone();
         // One test at a time, found afresh: `replace_subexpr` rebuilds the

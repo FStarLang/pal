@@ -2436,9 +2436,10 @@ Limitations:
    `_assert(q->a == 1)` must not hold of the place while `q` is `NULL`. So an
    access through `q` goes to the place only where `q` is known to be its
    address; whether it is not `NULL` is the caller's to prove, from a test or
-   from the getter's contract. A test inside a larger condition (`q != NULL &&
-   q->a`, or `_assert(q == NULL || q->a == 1)`) is not looked through, and
-   such a statement is refused.
+   from the getter's contract. A use in `e` of `q != NULL && e` or
+   `q == NULL || e` is not asserted, since it runs only where `q` is not
+   `NULL`; a test inside any other larger condition, `q != NULL && a && b`
+   included, is not looked through.
 
    Pointer arithmetic is where the low-level model is *simpler* than the one
    it replaces. `p + 3` is `p +! 3 * sizeof elem`, `p < q` compares addresses,
