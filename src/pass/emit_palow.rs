@@ -372,6 +372,10 @@ fn value_read_guard(tds: &Typedefs, ty: &Type, x: &str) -> Option<String> {
 /// The largest struct that gets a byte-level view. See `has_bytes`.
 const MAX_BYTE_LEVEL_FIELDS: usize = 32;
 
+/// Above this many fields, a struct's field focus and storage carve are proved
+/// one field at a time: one proof over all fields is quadratic or worse.
+const PIECEWISE_FIELDS: usize = 8;
+
 /// How a struct field is owned. A scalar or nested struct field is one
 /// points-to; a fixed-size array field is a whole `array_pts_to`, because in C
 /// `T f[N]` inside a struct is N elements of storage and not a pointer.
@@ -12231,7 +12235,31 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
         invariant
     );
 
-    for f in &si.fields {
+    // In a wide struct each focus is a rewrite by `Focus.focus_equiv` at the
+    // field's index, rather than a fold that matches every other field.
+    let piecewise =
+        si.fields.len() > PIECEWISE_FIELDS && si.inv.is_none() && flex_padding.is_none();
+    if piecewise {
+        let fields: Vec<String> = si
+            .fields
+            .iter()
+            .map(|f| {
+                f.shape.pts_to(
+                    &format!("(a +! {sn}_offsetof_{})", f.name),
+                    &format!("(x).fld_{}", f.name),
+                )
+            })
+            .collect();
+        c += &format!(
+            "let {sn}__fields (a: ptr) (p: perm) (x: {sn}) : list slprop =\n  [{}]\n\n\
+             let {sn}__pts_to_fields (a: ptr) (p: perm) (x: {sn})\n  \
+             : squash ({sn}_pts_to a p x == Pulse.Lib.C.Palow.Focus.stars ({sn}__fields a p x) ({sn}_padding a p))\n  \
+             = _ by (Pulse.Lib.C.Palow.Focus.unfold_refl [`%{sn}_pts_to; `%{sn}__fields])\n\n",
+            fields.join(";\n   ")
+        );
+    }
+
+    for (k, f) in si.fields.iter().enumerate() {
         let fty = field_type(tds, &f.ty).unwrap();
         let at = format!("(a +! {}_offsetof_{})", sn, f.name);
         let rfty = refined_ty(&fty, f.inv.as_ref().filter(|_| !own_kind(tds, &f.ty)));
@@ -12262,6 +12290,42 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
             padding_at("x"),
             invariant
         );
+        if piecewise {
+            let equiv = |name: &str, y: &str, v: &str, part: &str| {
+                format!(
+                    "let {sn}__{name}_{f} (a: ptr) (p: perm) (x: {sn}){y}\n  \
+                     : slprop_equiv ({sn}_pts_to a p {v}) (({part}) ** {sn}_hole_{f} a p x)\n  \
+                     = Pulse.Lib.C.Palow.Focus.focus_equiv ({sn}__fields a p {v}) ({sn}_padding a p) {k} _ _ _\n      \
+                     ({sn}__pts_to_fields a p {v})\n      \
+                     (_ by (Pulse.Lib.C.Palow.Focus.unfold_refl [`%{sn}__fields; `%{sn}_upd_{f}]))\n      \
+                     (_ by (Pulse.Lib.C.Palow.Focus.unfold_refl [`%{sn}__fields; `%{sn}_upd_{f}; `%{sn}_hole_{f}]))\n\n",
+                    f = f.name
+                )
+            };
+            let owned_x = owned(&format!("x.fld_{}", f.name));
+            c += &equiv("focus", "", "x", &owned_x);
+            c += &equiv("unfocus", &format!(" (y: {rfty})"), &upd, &owned("y"));
+            c += &format!(
+                "ghost fn {sn}_focus_{f} (a: ptr) (#p: perm) (#x: {sn})\n\
+                 \x20 requires {sn}_pts_to a p x\n\
+                 \x20 ensures  {owned_x}\n\
+                 \x20 ensures  {sn}_hole_{f} a p x\n\
+                 {{\n  Pulse.Lib.C.Palow.Focus.rewrite_equiv _ _ ({sn}__focus_{f} a p x);\n}}\n\n\
+                 ghost fn {sn}_unfocus_{f} (a: ptr) (#p: perm) (#x: {sn}) (#y: {rfty})\n\
+                 \x20 requires {sn}_hole_{f} a p x\n\
+                 \x20 requires {owned_y}\n\
+                 \x20 ensures  {sn}_pts_to a p {upd}\n\
+                 {{\n  Pulse.Lib.C.Palow.Focus.rewrite_equiv _ _ (slprop_equiv_sym _ _ ({sn}__unfocus_{f} a p x y));\n}}\n\n\
+                 ghost fn {sn}_unfocus_read_{f} (a: ptr) (#p: perm) (#x: {sn})\n\
+                 \x20 requires {sn}_hole_{f} a p x\n\
+                 \x20 requires {owned_x}\n\
+                 \x20 ensures  {sn}_pts_to a p x\n\
+                 {{\n  Pulse.Lib.C.Palow.Focus.rewrite_equiv _ _ (slprop_equiv_sym _ _ ({sn}__focus_{f} a p x));\n}}\n\n",
+                f = f.name,
+                owned_y = owned("y")
+            );
+            continue;
+        }
         c += &format!(
             "ghost fn {sn}_focus_{f} (a: ptr) (#p: perm) (#x: {sn})\n\
              \x20 requires {sn}_pts_to a p x\n\
@@ -13525,6 +13589,40 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
         }
     };
     let field_at = |off: u64| si.fields.iter().find(|f| f.offset == off && f.size > 0);
+    // In a wide struct each piece is carved, and joined back, by a ghost
+    // function of its own, which sees only the bytes not yet carved.
+    let piecewise = si.fields.len() > PIECEWISE_FIELDS;
+    let starts: Vec<u64> = std::iter::once(0).chain(bounds.iter().copied()).collect();
+    let end_of = |off: u64| bounds.iter().copied().find(|b| *b > off).unwrap_or(si.size);
+    let piece = |off: u64| match field_at(off) {
+        Some(f) => f
+            .shape
+            .uninit(&format!("(a +! {sn}_offsetof_{})", f.name))
+            .unwrap(),
+        None => format!(
+            "exists* g. mem_pts_to {} 1.0R g ** pure (len g == {})",
+            at(off),
+            end_of(off) - off
+        ),
+    };
+    for &off in starts.iter().filter(|_| piecewise) {
+        let mut step = format!("  unfold bytes_uninit a {};\n", end_of(off));
+        let mut rest = String::new();
+        if off > 0 {
+            step += &format!("  mem_split a {off}sz;\n  fold bytes_uninit a {off};\n");
+            rest = format!("  ensures  bytes_uninit a {off}\n");
+        }
+        if let Some(f) = field_at(off) {
+            align_at(f, &mut step);
+            claim_at(f, &mut step);
+        }
+        c += &format!(
+            "ghost fn {sn}__claim_at_{off} (a: ptr)\n  requires bytes_uninit a {}\n  \
+             requires pure (aligned a {sn}_alignof)\n{rest}  ensures  {}\n{{\n{step}}}\n\n",
+            end_of(off),
+            piece(off)
+        );
+    }
     let mut alloc = String::new();
     // A zero-size member has no bytes to carve out of the object, so its
     // storage is conjured where it stands.
@@ -13533,14 +13631,20 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
         alloc += &format!("  mem_pts_to_nil {} 1.0R (uninit 0);\n", at(f.offset));
         claim_at(f, &mut alloc);
     }
-    for off in bounds.iter().rev() {
+    if piecewise {
+        alloc += &format!("  bytes_claim_uninit a {};\n", si.size);
+        for off in starts.iter().rev() {
+            alloc += &format!("  {sn}__claim_at_{off} a;\n");
+        }
+    }
+    for off in bounds.iter().rev().filter(|_| !piecewise) {
         alloc += &format!("  mem_split a {}sz;\n", off);
         if let Some(f) = field_at(*off) {
             align_at(f, &mut alloc);
             claim_at(f, &mut alloc);
         }
     }
-    if let Some(f) = field_at(0) {
+    if let Some(f) = field_at(0).filter(|_| !piecewise) {
         align_at(f, &mut alloc);
         claim_at(f, &mut alloc);
     }
@@ -13621,6 +13725,25 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
             );
         }
     };
+    for &off in starts.iter().filter(|_| piecewise) {
+        let (mut req, mut step) = (String::new(), String::new());
+        if off > 0 {
+            req = format!("  requires bytes_uninit a {off}\n");
+            step = format!("  unfold bytes_uninit a {off};\n");
+        }
+        if let Some(f) = field_at(off) {
+            reveal_at(f, &mut step);
+        }
+        if off > 0 {
+            step += &format!("  mem_join a {off}sz;\n");
+        }
+        c += &format!(
+            "ghost fn {sn}__reveal_at_{off} (a: ptr)\n{req}  requires {}\n  ensures  bytes_uninit a {end}\n\
+             {{\n{step}  fold bytes_uninit a {end};\n}}\n\n",
+            piece(off),
+            end = end_of(off)
+        );
+    }
     let mut free = String::new();
     free += &format!("  unfold {}_pts_to_uninit a;\n", sn);
     for f in si.fields.iter().filter(|f| f.size == 0) {
@@ -13628,14 +13751,20 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
         free += &format!("  drop_mem_pts_to_nil {};\n", at(f.offset));
     }
     free += &format!("  unfold {}_padding a 1.0R;\n", sn);
-    if let Some(f) = field_at(0) {
+    if let Some(f) = field_at(0).filter(|_| !piecewise) {
         reveal_at(f, &mut free);
     }
-    for off in bounds.iter() {
+    for off in bounds.iter().filter(|_| !piecewise) {
         if let Some(f) = field_at(*off) {
             reveal_at(f, &mut free);
         }
         free += &format!("  mem_join a {}sz;\n", off);
+    }
+    if piecewise {
+        for off in &starts {
+            free += &format!("  {sn}__reveal_at_{off} a;\n");
+        }
+        free += &format!("  unfold bytes_uninit a {};\n", si.size);
     }
     c += &format!(
         "ghost fn {sn}_reveal_uninit (a: ptr)\n\
