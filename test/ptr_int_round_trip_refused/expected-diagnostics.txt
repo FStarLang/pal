@@ -1,0 +1,9 @@
+# Expected translation diagnostic substrings
+ptr_int_round_trip_refused.c:19: unsupported pointer-to-integer cast
+ptr_int_round_trip_refused.c:15: `Func_bitint_bad`: its body is not translated
+ptr_int_round_trip_refused.c:26: unsupported pointer-to-integer cast
+ptr_int_round_trip_refused.c:23: `Func_narrow_offset_bad`: its body is not translated
+ptr_int_round_trip_refused.c:35: `Func_fs_segment_contract_bad`: its contract is weakened: a pointer round trip through an integer in a file that uses address spaces
+ptr_int_round_trip_refused.c:43: unsupported pointer round trip into another address space
+ptr_int_round_trip_refused.c:39: `Func_fs_segment_bad`: its body is not translated
+ptr_int_round_trip_refused.c:46: `Func_array_operand`: its body is not translated: a dereference of a computed pointer

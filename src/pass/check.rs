@@ -620,6 +620,10 @@ impl<'a> Checker<'a> {
                     self.check_type_eq(env, rhs_ty.into(), lhs_ty.into());
                 }
             }
+            ExprT::GhostSeq(code, e) => {
+                self.check_inline_pulse_code(env, code);
+                self.check_rvalue(env, e);
+            }
             ExprT::SizeOf(ty) | ExprT::AlignOf(ty) => self.check_type(env, ty),
             ExprT::Error(ty) => self.check_type(env, ty),
         }

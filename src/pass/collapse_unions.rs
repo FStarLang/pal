@@ -173,6 +173,10 @@ fn expr(env: &Env, c: &Collapsed, e: &mut Expr) {
             inline_pulse(env, c, Rc::make_mut(code));
             ty(env, c, t);
         }
+        ExprT::GhostSeq(code, v) => {
+            inline_pulse(env, c, Rc::make_mut(code));
+            expr(env, c, Rc::make_mut(v));
+        }
         ExprT::Cast(v, t)
         | ExprT::MallocArray(t, v)
         | ExprT::CallocArray(t, v)

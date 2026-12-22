@@ -170,9 +170,18 @@ pub fn identities(files: &[String]) -> Result<Vec<UnitIdentity>, String> {
                 path.display()
             ));
         }
-        let logical_path = path
-            .strip_prefix(root)
-            .unwrap()
+        let mut relative = path.strip_prefix(root).unwrap();
+        // A file name no other input has identifies the unit by itself, so
+        // that selecting other files does not rename its entities.
+        if paths
+            .iter()
+            .filter(|p| p.file_name() == path.file_name())
+            .count()
+            == 1
+        {
+            relative = std::path::Path::new(relative.file_name().unwrap());
+        }
+        let logical_path = relative
             .components()
             .map(|c| {
                 c.as_os_str()
@@ -668,6 +677,10 @@ impl Renamer<'_> {
             ExprT::InlinePulse(code, t) => {
                 self.pulse(Rc::make_mut(code), bound);
                 self.ty(t, bound);
+            }
+            ExprT::GhostSeq(code, e) => {
+                self.pulse(Rc::make_mut(code), bound);
+                self.expr(e, bound);
             }
             ExprT::Cast(e, t)
             | ExprT::MallocArray(t, e)

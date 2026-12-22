@@ -33,9 +33,8 @@ _plain struct node *at_address(uint64_t addr)
     return (struct node *) addr;
 }
 
-/* The round trip is NOT the identity, deliberately: C guarantees it only
- * through `uintptr_t`, and PAL does not model pointer provenance. This exists
- * to be translated, not to prove anything about the result. */
+/* Through an integer that holds the address, the round trip is the identity
+ * (#641): this returns `p`. */
 _plain struct node *round_trip(struct node *p)
 {
     return (struct node *) (uint64_t) p;
@@ -82,7 +81,7 @@ int use_address_and_own(struct node *p, uint64_t addr)
  *           Struct_node.struct_node__aux_raw_unfolded
  *             (core_to_ref Struct_node.struct_node (u64_to_core_ref var_addr))
  *
- * (b) The round trip is not the identity. Checking
+ * (b) The round trip was not the identity in the `core_ref` model. Checking
  *
  *         let rt (r: core_ref)
  *           : Lemma (u64_to_core_ref (core_to_uint64 r) == r) = ()

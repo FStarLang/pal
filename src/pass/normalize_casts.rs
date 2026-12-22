@@ -115,6 +115,10 @@ fn normalize_expr(env: &Env, expr: &mut Expr) {
             normalize_inline_pulse(env, Rc::make_mut(code));
             normalize_type(env, ty);
         }
+        ExprT::GhostSeq(code, value) => {
+            normalize_inline_pulse(env, Rc::make_mut(code));
+            normalize_expr(env, Rc::make_mut(value));
+        }
         ExprT::Cast(value, ty)
         | ExprT::MallocArray(ty, value)
         | ExprT::CallocArray(ty, value)
