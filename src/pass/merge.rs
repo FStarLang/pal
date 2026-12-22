@@ -247,6 +247,10 @@ pub(crate) fn rename_expr_in_place(expr: &mut Expr, renames: &HashMap<Rc<str>, R
             rename_inline_pulse_in_place(Rc::make_mut(code), renames);
             rename_type_in_place(Rc::make_mut(ty), renames);
         }
+        ExprT::GhostSeq(code, e) => {
+            rename_inline_pulse_in_place(Rc::make_mut(code), renames);
+            rename_expr_in_place(Rc::make_mut(e), renames);
+        }
         ExprT::Forall(binder, ty, trigs, body) | ExprT::Exists(binder, ty, trigs, body) => {
             rename_type_in_place(Rc::make_mut(ty), renames);
             for t in trigs.iter_mut().flatten() {
@@ -857,6 +861,10 @@ fn collect_refs_expr(e: &Expr, out: &mut Vec<TypeKey>) {
         ExprT::InlinePulse(code, ty) => {
             collect_refs_inline(code, out);
             collect_type_refs(ty, out);
+        }
+        ExprT::GhostSeq(code, e) => {
+            collect_refs_inline(code, out);
+            collect_refs_expr(e, out);
         }
         ExprT::Forall(_, ty, trigs, body) | ExprT::Exists(_, ty, trigs, body) => {
             collect_type_refs(ty, out);

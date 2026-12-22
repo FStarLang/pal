@@ -441,6 +441,8 @@ pub enum ExprT {
     /// Assignment expression: assigns rhs to lhs, evaluates to rhs.
     /// Lowered to Assign statement + value in elab pass.
     AssignExpr(Rc<Expr>, Rc<Expr>),
+    /// `(_ghost_stmt(code), e)`: the ghost step, then `e`.
+    GhostSeq(Rc<InlinePulseCode>, Rc<Expr>),
     /// `sizeof(T)` — translated to an opaque `c_sizeof T` call where `T`
     /// is the F* type PAL uses to represent the C type being measured. A
     /// fixed-size array `T[N]` is measured as `c_sizeof (full_array_lspec T N)`,
@@ -940,4 +942,7 @@ pub struct TranslationUnit {
     /// Functions whose body `--only-function` left out: it is checked in a
     /// run of its own, against the contract its declaration gets there.
     pub excluded_bodies: std::collections::BTreeSet<Rc<str>>,
+    /// Whether a type in the unit has a non-default address space. Contracts
+    /// do not see address spaces, so they refuse what depends on them.
+    pub uses_address_spaces: bool,
 }

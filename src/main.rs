@@ -240,6 +240,7 @@ fn main() {
         little_endian: true,
         max_align: 16,
         excluded_bodies: Default::default(),
+        uses_address_spaces: false,
     };
     let mut diags = Diagnostics::empty();
     let identities = pass::linkage::identities(&cli.files).unwrap_or_else(|message| {
@@ -360,6 +361,7 @@ fn main() {
         combined_tu.little_endian = tu.little_endian;
         combined_tu.max_align = tu.max_align;
         combined_tu.excluded_bodies.extend(tu.excluded_bodies);
+        combined_tu.uses_address_spaces |= tu.uses_address_spaces;
     }
     let defined: HashSet<&str> = combined_tu
         .decls

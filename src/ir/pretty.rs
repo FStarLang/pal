@@ -273,6 +273,11 @@ impl PrettyIR for ExprT {
             .append(RcDoc::text(")"))
             .nest(2)
             .group(),
+            ExprT::GhostSeq(code, e) => RcDoc::text("(_ghost_stmt(")
+                .append(inline_pulse_code_to_doc(code))
+                .append("), ")
+                .append(e.to_doc())
+                .append(")"),
             ExprT::Unchanged(v) => RcDoc::text("_unchanged(")
                 .append(v.to_doc())
                 .append(")")

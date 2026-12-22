@@ -1,0 +1,4 @@
+Struct_widget
+Struct_holder
+Func_declare_widgets
+Qualified

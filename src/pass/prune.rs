@@ -251,6 +251,10 @@ fn scan_expr(deps: &mut HashSet<DeclName>, rv: &Expr) {
             scan_type(deps, ty);
             scan_inline_pulse_code(deps, code);
         }
+        ExprT::GhostSeq(code, val) => {
+            scan_inline_pulse_code(deps, code);
+            scan_expr(deps, val);
+        }
         ExprT::UnOp(_, arg) => scan_expr(deps, arg),
         ExprT::BinOp(_, lhs, rhs) => {
             scan_expr(deps, lhs);

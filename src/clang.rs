@@ -88,6 +88,7 @@ impl<'a> Ctx<'a> {
                 little_endian: true,
                 max_align: 16,
                 excluded_bodies: Default::default(),
+                uses_address_spaces: false,
             },
             diagnostics: Diagnostics::empty(),
             target_int_widths: TargetIntWidths::default(),
@@ -161,6 +162,10 @@ impl<'a> Ctx<'a> {
 
     fn set_max_align(&mut self, align: u64) {
         self.translation_unit.max_align = align;
+    }
+
+    fn set_uses_address_spaces(&mut self) {
+        self.translation_unit.uses_address_spaces = true;
     }
 
     /// Record the clang-computed size and alignment (in bytes) of a named C
@@ -532,6 +537,19 @@ impl<'a> Ctx<'a> {
                 self.report_diag(loc.clone(), true, "internal error: invalid code snippet");
                 mk_ast(loc, StmtT::Error)
             }
+        }
+    }
+
+    fn mk_ghost_seq(
+        &mut self,
+        loc: Rc<SourceInfo>,
+        idx: u32,
+        snippets: &SnippetMap,
+        value: Rc<Expr>,
+    ) -> Rc<Expr> {
+        match &self.mk_ghost_stmt(loc.clone(), idx, snippets).val {
+            StmtT::GhostStmt(code) => mk_ast(loc, ExprT::GhostSeq(code.clone(), value)),
+            _ => value,
         }
     }
 
