@@ -1,0 +1,3 @@
+# Expected translation diagnostic substrings
+incompatible C declarations for S_anon_range
+incompatible C declarations for local__item

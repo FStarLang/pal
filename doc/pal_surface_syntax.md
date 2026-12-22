@@ -32,17 +32,23 @@ Recursive and address-taken functions are conservatively excluded. Single-file
 translation is unchanged.
 
 PAL canonicalizes the selected input paths, finds their common parent ancestor,
-and hashes each input's normalized relative path. Moving an unchanged selected
+and hashes each input's file name, or its normalized relative path if another
+input has the same file name. Moving an unchanged selected
 source tree to a different root, reversing the input order, or using a symlink
 alias does not change those identities. Selecting one canonical file twice is
 an error; hash collisions are checked explicitly. Changing the selected set or
-its relative layout can change identities. Multi-file inputs whose canonical
+its relative layout can change the identities of inputs that share a file name.
+Multi-file inputs whose canonical
 identity cannot be established are rejected rather than assigned guessed names.
 
 Before name-based merging, PAL checks canonical C declarations, selected
 compilation-command contexts, target/record layouts and translated type/object
 representations. It rejects incompatible declarations and conflicting external
-definitions instead of selecting a body by input order. Equal inline definitions
+definitions instead of selecting a body by input order. Records translated
+under a generated name (anonymous records such as `S_anon_range`, and
+block-scope records such as `f__item`) are checked like tagged ones: a record
+of another input with that name and a different layout or members, say a
+`packed` `struct S_anon_range`, is rejected rather than merged. Equal inline definitions
 from the same source range may merge. Compatible prototypes and existing global
 `_pure`/`_opaque_to_smt` annotation merging remain supported. Shared external
 objects select a compatible original declaration's representation deterministically,
