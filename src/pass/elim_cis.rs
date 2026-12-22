@@ -357,7 +357,8 @@ fn rewrite_expr(env: &Env, e: &mut Expr, elim: &HashMap<Rc<IdentT>, ElimUnion>) 
         | ExprT::CallocArray(_, x)
         | ExprT::MallocFlex(_, x)
         | ExprT::CallocFlex(_, x)
-        | ExprT::UnionInit(_, _, x) => rewrite_expr(env, Rc::make_mut(x), elim),
+        | ExprT::UnionInit(_, _, x)
+        | ExprT::GhostSeq(_, x) => rewrite_expr(env, Rc::make_mut(x), elim),
         ExprT::Forall(_, _, trigs, x) | ExprT::Exists(_, _, trigs, x) => {
             for t in trigs.iter_mut().flatten() {
                 rewrite_expr(env, Rc::make_mut(t), elim);
@@ -718,7 +719,8 @@ fn rewrite_types_expr(e: &mut Expr, elim: &HashSet<Rc<IdentT>>) {
         | ExprT::PreDecr(x)
         | ExprT::PostDecr(x)
         | ExprT::Free(x)
-        | ExprT::UnionInit(_, _, x) => rewrite_types_expr(Rc::make_mut(x), elim),
+        | ExprT::UnionInit(_, _, x)
+        | ExprT::GhostSeq(_, x) => rewrite_types_expr(Rc::make_mut(x), elim),
         ExprT::Index(a, b) | ExprT::BinOp(_, a, b) | ExprT::AssignExpr(a, b) => {
             rewrite_types_expr(Rc::make_mut(a), elim);
             rewrite_types_expr(Rc::make_mut(b), elim);

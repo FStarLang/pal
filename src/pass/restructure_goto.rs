@@ -13,6 +13,14 @@ fn stmt_contains_goto(stmt: &Stmt, label: &str) -> bool {
         } => stmts_contain_goto(then_branch, label) || stmts_contain_goto(else_branch, label),
         StmtT::While { body, .. } => stmts_contain_goto(body, label),
         StmtT::GotoBlock { body, .. } => stmts_contain_goto(body, label),
+        StmtT::Match {
+            branches,
+            default_branch,
+            ..
+        } => {
+            branches.iter().any(|b| stmts_contain_goto(&b.body, label))
+                || stmts_contain_goto(default_branch, label)
+        }
         _ => false,
     }
 }

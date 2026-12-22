@@ -1,0 +1,1 @@
+an array of uint8_t passed for an array of uint32_t
