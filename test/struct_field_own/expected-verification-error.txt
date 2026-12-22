@@ -1,0 +1,3 @@
+val_s.fld_p == (Mkstruct_s
+(Mkstruct_inp _val_pp
+not (is_null val_s.fld_p)

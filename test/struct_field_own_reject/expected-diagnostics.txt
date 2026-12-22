@@ -1,0 +1,7 @@
+# Expected translation diagnostic substrings
+`struct arr` is skipped: field `p` is `_owning`, which is only for a `_nullable` pointer to one object
+`struct vp` is skipped: field `p` is `_owning`
+`struct cr` is skipped: field `p` is `_owning`
+`struct pl` is skipped: field `p` is `_owning` in a `_plain` struct
+`_owning` is only for a member of an `_overlay` union or a `_nullable` field
+`struct node` is skipped: field `next` is `_owning`, but `struct node`, which it points at, is not complete before this struct, as in a recursive struct

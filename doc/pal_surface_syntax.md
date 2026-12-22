@@ -126,6 +126,7 @@ fn func_f (var_x: ptr) (#val_x: erased T)
 | `_cursor_from(s) T **x`   | as `_cursor`, but the slot is `null_or var_s (ptr_pts_to var_x 1.0R var_x__arr) (ptr_pts_to_uninit var_x)` on entry and the array starts at `s` when `s` is not null (see below) |
 | `struct s x` (by value)   | `struct_s_own var_x 1.0R own_x` when `struct s` has owned pointer fields |
 | `_core_ref T *f` (a field)| nothing: a non-owning back-pointer, left out of the struct's `_own` |
+| `_owning _nullable T *f` (a field) | `unless_null x.fld_f (T_pts_to x.fld_f q s.own_f)` in the struct's `_own`: the one object `f` points at. `*s->f` needs a null test on `s->f`; a store into `s->f` is not followed |
 
 `_nullable` and `_allocated` also apply to the return value: `_allocated _nullable T *f(...)` is the shape of an allocator.
 
