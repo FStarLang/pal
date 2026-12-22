@@ -1675,6 +1675,8 @@ struct Typedefs<'a> {
     /// The width of a pointer -- and so of `size_t` and `ptrdiff_t` -- in
     /// bytes, as clang reports it for the target.
     ptr_bytes: u64,
+    /// See [`TranslationUnit::uses_address_spaces`].
+    uses_address_spaces: bool,
 }
 
 impl<'a> Typedefs<'a> {
@@ -1707,6 +1709,7 @@ impl<'a> Typedefs<'a> {
         }
         Typedefs {
             ptr_bytes: tu.pointer_size,
+            uses_address_spaces: tu.uses_address_spaces,
             typedefs: m,
             structs: HashMap::new(),
             unions: HashMap::new(),
@@ -5236,6 +5239,30 @@ impl<'a> Spec<'a> {
                             if let Ok(l) = int_literal(self.tds, n, to) {
                                 return Ok(l);
                             }
+                        }
+                        // `(T *)(uintptr_t)p` is `p`, as the front end reads it
+                        // in a body.
+                        if matches!(peel(self.tds, to).val, TypeT::Pointer(..))
+                            && let ExprT::Cast(p, int) = &strip_vattr(inner).val
+                            && match &peel(self.tds, int).val {
+                                TypeT::Int { width, .. } => {
+                                    u64::from(*width) >= 8 * self.tds.ptr_bytes
+                                }
+                                TypeT::SizeT => true,
+                                _ => false,
+                            }
+                            && self
+                                .ty_of(p)
+                                .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::Pointer(..)))
+                        {
+                            // The front end refuses a round trip into another
+                            // address space, which a contract cannot see.
+                            if self.tds.uses_address_spaces {
+                                return Err("a pointer round trip through an integer in a file \
+                                     that uses address spaces"
+                                    .into());
+                            }
+                            return self.value(p, w);
                         }
                         // C's conversions to and from `_Bool`, which is how
                         // a predicate written over integers reaches a `bool`
@@ -32599,7 +32626,8 @@ fn convert_scalar(from: &Type, to: &Type, v: &str, ptr_bytes: u64) -> Result<Str
         // is the honest translation -- "address A holds an object of type T"
         // is a fact about a linker script, not about the C.
         //
-        // A program that does mean the round trip writes it through
+        // Other than `(T *)(uintptr_t)p`, which bodies and contracts read as
+        // `p`, a program that does mean the round trip writes it through
         // `uintptr_to_ptr`, which charges for a usable pointer with `exposed`
         // and `in_footprint`. That cannot be reached from a cast alone.
         (TypeT::Int { .. } | TypeT::SizeT, TypeT::Pointer(..))

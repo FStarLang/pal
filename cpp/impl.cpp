@@ -1018,6 +1018,8 @@ public:
                           FunctionProtoTypeLoc protoLoc = {}) {
     t = t.IgnoreParens();
     auto loc = getRange(range);
+    if (t.getAddressSpace() != LangAS::Default)
+      ctx.set_uses_address_spaces();
 
     // By name *and* type: a program may declare its own `size_t`, such as a
     // block-scope `typedef uint8_t size_t;`, which is not the target's.
@@ -1922,9 +1924,9 @@ public:
         return mk_rvalue_cast(std::move(loc), trRValue(ic->getSubExpr()),
                               trQualType(ic->getType(), ic->getSourceRange()));
 
-      // Integer -> pointer. Lowered to an ordinary IR cast; the emitter
-      // routes it through `core_ref`, PAL's raw-pointer model, and the result
-      // carries no ownership.
+      // Integer -> pointer. Apart from the round trip below, lowered to an
+      // ordinary IR cast; the emitter routes it through `core_ref`, PAL's
+      // raw-pointer model, and the result carries no ownership.
       //
       // `isNull` is tested first, because a null pointer constant that has
       // already picked up an integral cast -- `(T *)(uintptr_t)0` -- must stay
@@ -1938,6 +1940,38 @@ public:
         if (isNull(ic)) {
           return mk_int_lit(std::move(loc), mk_bigint("0"_rs),
                             trQualType(ic->getType(), ic->getSourceRange()));
+        }
+        // `(T *)(uintptr_t)p` between object pointers, through an integer that
+        // keeps every bit of the address, is `(T *)p`: C17 7.20.1.4 for
+        // `void *`, and clang's flat conversions otherwise. Contracts read it
+        // the same way (`Spec::value`), so a change of address space, which
+        // they cannot see, is refused.
+        if (auto *toInt = dyn_cast<CastExpr>(ic->getSubExpr()->IgnoreParens());
+            toInt && toInt->getCastKind() == CK_PointerToIntegral) {
+          Expr *src = toInt->getSubExpr();
+          QualType from = src->getType(), to = ic->getType();
+          // An array operand is left to the path below, which keeps its decay.
+          if (from->isObjectPointerType() && to->isObjectPointerType() &&
+              !src->IgnoreParenImpCasts()->getType()->isArrayType() &&
+              astCtx->getIntWidth(toInt->getType()) >=
+                  astCtx->getTypeSize(to)) {
+            if (from->getPointeeType().getAddressSpace() !=
+                to->getPointeeType().getAddressSpace()) {
+              reportUnsupported(e->getSourceRange(), loc,
+                                "unsupported pointer round trip into another "
+                                "address space",
+                                "");
+              return mk_rvalue_err(std::move(loc),
+                                   trQualType(to, e->getSourceRange()));
+            }
+            auto kind = astCtx->hasSameUnqualifiedType(from->getPointeeType(),
+                                                       to->getPointeeType())
+                            ? CK_NoOp
+                            : CK_BitCast;
+            return trRValue(ImplicitCastExpr::Create(*astCtx, to, kind, src,
+                                                     nullptr, VK_PRValue,
+                                                     FPOptionsOverride()));
+          }
         }
         return mk_rvalue_cast(std::move(loc), trRValue(ic->getSubExpr()),
                               trQualType(ic->getType(), ic->getSourceRange()));
@@ -2145,8 +2179,8 @@ public:
         //   (T *)((char *)ptr - offsetof(T, field))
         // as produced by the `_container_of` macro, Linux's `container_of`,
         // MsQuic's `CXPLAT_CONTAINING_RECORD`, etc. The outer `(T *)` cast is a
-        // CK_BitCast off a char-pointer subtraction whose right operand is an
-        // `OffsetOfExpr` with a single field component. Recover the field
+        // CK_BitCast off a byte-pointer subtraction whose right operand is the
+        // offset of a single field (`offsetField`). Recover the field
         // pointer, enclosing struct, and field name and build a container
         // projection node. Matching the idiom directly means user code needs no
         // PAL-specific spelling of `container_of`.
@@ -2154,11 +2188,15 @@ public:
           if (auto *sub = dyn_cast<BinaryOperator>(
                   ic->getSubExpr()->IgnoreParenImpCasts());
               sub && sub->getOpcode() == BO_Sub) {
-            if (auto *ooe = dyn_cast<OffsetOfExpr>(
-                    sub->getRHS()->IgnoreParenImpCasts());
-                ooe && ooe->getNumComponents() == 1 &&
-                ooe->getComponent(0).getKind() == OffsetOfNode::Field) {
-              if (auto *field = ooe->getComponent(0).getField()) {
+            // The offset is in bytes; a cast to a type other than the struct
+            // converts the projection.
+            auto *lhsPointee =
+                sub->getLHS()->getType()->getPointeeOrArrayElementType();
+            auto *ooe = sub->getRHS()->IgnoreParenImpCasts();
+            if (lhsPointee->isVoidType() ||
+                (!lhsPointee->isIncompleteType() &&
+                 astCtx->getTypeSizeInChars(lhsPointee).isOne())) {
+              if (auto *field = offsetField(ooe)) {
                 auto *recordDecl = field->getParent();
                 auto structTy = trQualType(typeForDecl(*astCtx, recordDecl),
                                            ooe->getSourceRange());
@@ -2170,8 +2208,17 @@ public:
                 if (auto *ptrCast = dyn_cast<CastExpr>(ptrExpr)) {
                   ptrExpr = ptrCast->getSubExpr();
                 }
-                return mk_container_of(std::move(loc), trRValue(ptrExpr),
-                                       std::move(structTy), std::move(fieldId));
+                auto co =
+                    mk_container_of(loc.clone(), trRValue(ptrExpr),
+                                    std::move(structTy), std::move(fieldId));
+                if (astCtx->hasSameUnqualifiedType(
+                        ic->getType()->getPointeeType(),
+                        typeForDecl(*astCtx, recordDecl))) {
+                  return co;
+                }
+                return mk_rvalue_cast(
+                    std::move(loc), std::move(co),
+                    trQualType(ic->getType(), e->getSourceRange()));
               }
             }
           }
@@ -3143,6 +3190,27 @@ public:
     } else {
       return false;
     }
+  }
+
+  // The field `f` of `offsetof(T, f)`, or of its hand-written spelling
+  // `(uintptr_t)&((T *)0)->f` in an integer that holds an address.
+  FieldDecl *offsetField(Expr *e) {
+    if (auto *ooe = dyn_cast<OffsetOfExpr>(e))
+      return ooe->getNumComponents() == 1 &&
+                     ooe->getComponent(0).getKind() == OffsetOfNode::Field
+                 ? ooe->getComponent(0).getField()
+                 : nullptr;
+    auto *c = dyn_cast<CastExpr>(e);
+    if (!c || c->getCastKind() != CK_PointerToIntegral ||
+        astCtx->getIntWidth(c->getType()) <
+            astCtx->getTypeSize(c->getSubExpr()->getType()))
+      return nullptr;
+    auto *addr = dyn_cast<UnaryOperator>(c->getSubExpr()->IgnoreParens());
+    auto *m = addr && addr->getOpcode() == UO_AddrOf
+                  ? dyn_cast<MemberExpr>(addr->getSubExpr()->IgnoreParens())
+                  : nullptr;
+    return m && isNull(m->getBase()) ? dyn_cast<FieldDecl>(m->getMemberDecl())
+                                     : nullptr;
   }
 
   Vec<Rc<ir::Stmt>> trStmts(Stmt *stmt) {
