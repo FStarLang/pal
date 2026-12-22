@@ -463,6 +463,7 @@ public:
   Expr *constantCondArm(const ConditionalOperator *co) {
     bool val = false;
     if (co->getCond()->HasSideEffects(*astCtx) ||
+        hasPalStatement(co->getCond()) ||
         !co->getCond()->EvaluateAsBooleanCondition(val, *astCtx)) {
       return nullptr;
     }
@@ -2506,7 +2507,16 @@ public:
         // A left operand that *does* have side effects still reaches the
         // unsupported diagnostic below, deliberately: silently dropping it
         // would change the program.
-        if (!bo->getLHS()->HasSideEffects(*astCtx)) {
+        //
+        // So does a `_ghost_stmt` or `_assert`, which clang sees no effect in,
+        // except a lone `_ghost_stmt`, which runs where it stands.
+        if (auto ctr = ghostStmtCounter(bo->getLHS())) {
+          NoHoist noHoist(&hoistTarget);
+          return ctx.mk_ghost_seq(loc.clone(), *ctr, snippets,
+                                  trRValue(bo->getRHS()));
+        }
+        if (!bo->getLHS()->HasSideEffects(*astCtx) &&
+            !hasPalStatement(bo->getLHS())) {
           return trRValue(bo->getRHS());
         }
         break;
@@ -2879,7 +2889,10 @@ public:
       // once.
       // TODO: The current encoding will evaluate `b` unconditionally; can be
       // fix by translating to an if-statement?
-      if (bco->getFalseExpr()->HasSideEffects(*astCtx)) {
+      // A `_ghost_stmt` or `_assert` there has no effect clang can see, but
+      // would run even when `a` is nonzero.
+      if (bco->getFalseExpr()->HasSideEffects(*astCtx) ||
+          hasPalStatement(bco->getFalseExpr())) {
         reportUnsupported(e->getSourceRange(), loc,
                           "GNU ?: with an effectful right operand", "");
         return mk_rvalue_err(std::move(loc),
@@ -3241,7 +3254,11 @@ public:
       return;
     }
     if (auto *bo = dyn_cast<BinaryOperator>(e)) {
-      if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr) {
+      // Nor past a comma's left operand that does something, a step included.
+      if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr ||
+          (bo->getOpcode() == BO_Comma &&
+           (bo->getLHS()->HasSideEffects(*astCtx) ||
+            hasPalStatement(bo->getLHS())))) {
         hoistAddressedCompoundLiterals(stmts, bo->getLHS());
         return;
       }
@@ -3610,7 +3627,8 @@ public:
         // cannot appear in it. When the guard has side effects we omit the
         // linking invariant entirely (such loops must instead carry a
         // user-written invariant relating program state to the guard's result).
-        if (!d->getCond()->HasSideEffects(*astCtx)) {
+        if (!d->getCond()->HasSideEffects(*astCtx) &&
+            !hasPalStatement(d->getCond())) {
           auto firstRead = mk_rvalue_lvalue(
               loc.clone(), mk_lvalue_var(loc.clone(), firstId.clone()));
           auto contReadInv = mk_rvalue_lvalue(
@@ -4476,7 +4494,7 @@ public:
     // an assignment, an increment, or a volatile read all count, and any of
     // them still reaches the diagnostic below.
     if (auto *ex = dyn_cast<Expr>(stmt)) {
-      if (!ex->HasSideEffects(*astCtx)) {
+      if (!ex->HasSideEffects(*astCtx) && !hasPalStatement(ex)) {
         return rust::Unit();
       }
     }
@@ -4507,6 +4525,32 @@ public:
       }
     }
     return {};
+  }
+
+  // The snippet of `_ghost_stmt(...)`, when `s` is one.
+  std::optional<unsigned> ghostStmtCounter(Stmt *s) {
+    auto *se = dyn_cast<StmtExpr>(s);
+    if (!se || se->getSubStmt()->size() != 1)
+      return {};
+    if (auto *attr = dyn_cast<AttributedStmt>(*se->getSubStmt()->body_begin()))
+      for (auto a : attr->getAttrs())
+        if (auto ctr = isUnaryAttrCounter(a, "pal-ghost-stmt"))
+          return ctr;
+    return {};
+  }
+
+  // Whether `s` contains a `_ghost_stmt` or an `_assert`.
+  bool hasPalStatement(Stmt *s) {
+    if (auto *attr = dyn_cast<AttributedStmt>(s))
+      for (auto a : attr->getAttrs())
+        if (auto *ann = dyn_cast<AnnotateAttr>(a);
+            ann && (ann->getAnnotation() == "pal-ghost-stmt" ||
+                    ann->getAnnotation() == "pal-assert"))
+          return true;
+    for (auto *child : s->children())
+      if (child && hasPalStatement(child))
+        return true;
+    return false;
   }
 
   // The function `FD` names through `__attribute__((alias("old")))`, as

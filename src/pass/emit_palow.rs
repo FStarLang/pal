@@ -14802,6 +14802,8 @@ struct Touched {
     addressed: HashSet<String>,
     /// The names the body declares a local under, in any block.
     declared: HashSet<String>,
+    /// The ghost steps that stand inside an expression, `(_ghost_stmt(S), e)`.
+    ghost_steps: Vec<Rc<InlinePulseCode>>,
 }
 
 /// A clause that only claims storage, `_live(x) && _live(y)`.
@@ -14960,6 +14962,11 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         | ExprT::MemsetZero(_, x)
         | ExprT::MemsetFill(_, x, _)
         | ExprT::Free(x) => go(x),
+        ExprT::GhostSeq(code, x) => {
+            spliced_addresses(code, &mut t.addressed);
+            t.ghost_steps.push(code.clone());
+            touch_expr(x, t)
+        }
         ExprT::Live(x) => {
             if let ExprT::Var(v) = &strip_vattr(x).val {
                 t.lived.insert(v.val.to_string());
@@ -15235,15 +15242,7 @@ fn ghost_stmt_text(body: &Stmts) -> String {
     fn go(body: &Stmts, out: &mut String) {
         for s in body.iter() {
             match &s.val {
-                StmtT::GhostStmt(c) if !ghost_interpreted(c) => {
-                    for tok in &c.tokens {
-                        if let InlinePulseToken::Verbatim(ct) = tok {
-                            out.push_str(ct.before);
-                            out.push_str(&ct.text.val);
-                        }
-                    }
-                    out.push('\n');
-                }
+                StmtT::GhostStmt(c) if !ghost_interpreted(c) => code_text(c, out),
                 StmtT::If {
                     then_branch,
                     else_branch,
@@ -15269,7 +15268,29 @@ fn ghost_stmt_text(body: &Stmts) -> String {
     }
     let mut text = String::new();
     go(body, &mut text);
+    for c in expr_ghost_steps(body) {
+        if !ghost_interpreted(&c) {
+            code_text(&c, &mut text);
+        }
+    }
     text
+}
+
+fn code_text(c: &InlinePulseCode, out: &mut String) {
+    for tok in &c.tokens {
+        if let InlinePulseToken::Verbatim(ct) = tok {
+            out.push_str(ct.before);
+            out.push_str(&ct.text.val);
+        }
+    }
+    out.push('\n');
+}
+
+/// The ghost steps a body runs inside its expressions.
+fn expr_ghost_steps(body: &Stmts) -> Vec<Rc<InlinePulseCode>> {
+    let mut t = Touched::default();
+    touch_stmts(body, &mut t);
+    t.ghost_steps
 }
 
 /// The field offsets (`struct_T_offsetof_f`) that `text` names in a clause
@@ -15346,6 +15367,11 @@ fn ghost_stmt_names(body: &Stmts, out: &mut HashSet<String>) {
         }
     }
     go(body, out);
+    for c in expr_ghost_steps(body) {
+        if !ghost_interpreted(&c) {
+            code(&c, out);
+        }
+    }
 }
 
 fn spliced_addresses(code: &InlinePulseCode, out: &mut HashSet<String>) {
@@ -24051,6 +24077,34 @@ impl<'a> Body<'a> {
                 self.note_fn_store(lhs, rhs);
                 Ok(v)
             }
+            // Emitted where C evaluates it: in an arm of `&&`, `||` or `?:`,
+            // inside that arm.
+            // Only an author step: the forms the emitter reads rather than
+            // emits act on the statement that follows, which an expression
+            // does not have.
+            ExprT::GhostSeq(code, x) => {
+                if !author_step(code) {
+                    return Err(
+                        "a `$witness`, `pal_at_call`, `pal_next_if`, `$activate` or \
+                         `$unfold`/`$fold`/`$scattered`/`$gathered`/`$released` step inside \
+                         an expression (only a plain ghost step can stand there)"
+                            .into(),
+                    );
+                }
+                let was = std::mem::replace(&mut self.keep_reads, true);
+                let t = self.inline_pulse(code);
+                self.keep_reads = was;
+                let hint = flatten_fragment(t?.trim())?;
+                if hint.starts_with("pal_next_if ") {
+                    return Err(
+                        "a `pal_next_if` step inside an expression (only a plain ghost step \
+                         can stand there)"
+                            .into(),
+                    );
+                }
+                self.lines.push(format!("{};", hint));
+                self.rvalue(x)
+            }
             ExprT::Var(v) => {
                 if let Some(s) = self.slots.iter().rev().find(|s| s.name == *v.val) {
                     if !s.init {
@@ -31506,7 +31560,8 @@ impl<'a> Body<'a> {
             return Err(
                 "a `pal_at_call` hint must stand right before a statement whose \
                         outermost expression is a direct call (not a condition, a \
-                        `&&`/`||`/`?:` operand, a label or a `goto`)"
+                        `&&`/`||`/`?:` operand, the operand after a `_ghost_stmt` comma, \
+                        a label or a `goto`)"
                     .into(),
             );
         };
@@ -33430,7 +33485,8 @@ fn expr_operands(e: &Rc<Expr>) -> Vec<&Rc<Expr>> {
         | ExprT::Member(x, _)
         | ExprT::VAttr(_, x)
         | ExprT::UnOp(_, x)
-        | ExprT::Cast(x, _) => vec![x],
+        | ExprT::Cast(x, _)
+        | ExprT::GhostSeq(_, x) => vec![x],
         ExprT::Index(a, b) | ExprT::BinOp(_, a, b) | ExprT::AssignExpr(a, b) => vec![a, b],
         ExprT::Cond(a, b, c) => vec![a, b, c],
         ExprT::FnCall(_, xs) => xs.iter().collect(),
@@ -33465,6 +33521,7 @@ fn replace_subexpr(e: &Rc<Expr>, target: &Rc<Expr>, with: &Rc<Expr>) -> Rc<Expr>
         ExprT::Index(a, b) => ExprT::Index(go(a), go(b)),
         ExprT::BinOp(o, a, b) => ExprT::BinOp(*o, go(a), go(b)),
         ExprT::AssignExpr(a, b) => ExprT::AssignExpr(go(a), go(b)),
+        ExprT::GhostSeq(c, x) => ExprT::GhostSeq(c.clone(), go(x)),
         ExprT::Cond(a, b, c) => ExprT::Cond(go(a), go(b), go(c)),
         ExprT::FnCall(n, xs) => ExprT::FnCall(n.clone(), xs.iter().map(go).collect()),
         ExprT::FnPtrCall(f, xs) => ExprT::FnPtrCall(go(f), xs.iter().map(go).collect()),
@@ -33486,7 +33543,8 @@ fn has_effects(e: &Rc<Expr>) -> bool {
         | ExprT::PostDecr(_)
         | ExprT::Malloc(..)
         | ExprT::Free(_)
-        | ExprT::InlinePulse(..) => true,
+        | ExprT::InlinePulse(..)
+        | ExprT::GhostSeq(..) => true,
         _ => expr_operands(e).into_iter().any(has_effects),
     }
 }
@@ -37586,6 +37644,18 @@ fn precondition_ticks<'a>(clauses: impl Iterator<Item = &'a String>) -> (Vec<Str
 /// the model they belong to.
 fn ghost_handled(code: &InlinePulseCode) -> bool {
     witness_hint(code) || matches!(aux_fn_kind(code), Some(AuxFnKind::UnfoldUninit))
+}
+
+/// Whether a ghost step is plain author Pulse, emitted as written: none of
+/// the forms the emitter reads or that act on the next statement.
+fn author_step(code: &InlinePulseCode) -> bool {
+    !witness_hint(code)
+        && !at_call_hint(code)
+        && aux_fn_kind(code).is_none()
+        && !matches!(
+            code.tokens.first(),
+            Some(InlinePulseToken::Verbatim(ct)) if &*ct.text.val == "pal_next_if"
+        )
 }
 
 /// Whether the emitter reads this ghost statement structurally rather than
