@@ -685,6 +685,10 @@ impl<'a> Elaborator<'a> {
                 self.elab_type(env, Rc::make_mut(ty));
                 self.elab_inline_pulse_code(env, Rc::make_mut(code));
             }
+            ExprT::GhostSeq(code, e) => {
+                self.elab_inline_pulse_code(env, Rc::make_mut(code));
+                self.elab_rvalue(env, Rc::make_mut(e), expected);
+            }
             ExprT::UnOp(un_op, arg) => {
                 self.elab_rvalue(env, Rc::make_mut(arg), None);
                 match un_op {

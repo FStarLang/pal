@@ -52,7 +52,9 @@ naming suggestions.
   and re-verify. Helper names appear in goals and error messages, so keep them
   small and descriptive (`struct_inv`, `loop_inv`, `foo_fold`). A helper can
   name generated modules (`open Struct_container`) as long as it does not
-  create a dependency cycle.
+  create a dependency cycle. `ArrayFill` has only the array fill/read helpers
+  the translation itself names, so a helper that calls one must also have it
+  named in the C file, e.g. in an `_include_pulse` block.
 
 ## 2. Build / verify commands
 

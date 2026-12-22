@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+`Func_call_nullable`: its body is not translated: a call through a function pointer to `maybe_zero`, which has a `_nullable _out` parameter

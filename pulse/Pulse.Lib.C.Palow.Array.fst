@@ -492,6 +492,16 @@ ghost fn array_unfocus_read (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (e
        as (array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs);
 }
 
+(* A fresh name for an array's contents. After `a[i].f = v` they mention the
+   old contents twice, so a run of such writes would double the term each time. *)
+ghost fn array_checkpoint (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esize: SZ.t) (ealign: SZ.t)
+                          (#p: perm) (#xs: Seq.seq t)
+  requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs
+  ensures  exists* (ys: Seq.seq t). array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p ys ** pure (ys == xs)
+{
+  ()
+}
+
 ghost fn array_fits (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esize: SZ.t) (ealign: SZ.t)
                     (#p: perm) (#xs: Seq.seq t)
   preserves array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs

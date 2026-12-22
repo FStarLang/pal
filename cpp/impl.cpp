@@ -268,14 +268,19 @@ Rc<rust::num_bigint::BigInt> toBigInt(llvm::APSInt const &n) {
 
 struct AnonNameGen {
   llvm::StringRef base;
+  llvm::StringRef member;
   unsigned i = 0;
 
-  AnonNameGen(llvm::StringRef b) : base(b) {}
+  AnonNameGen(llvm::StringRef b, llvm::StringRef m = {}) : base(b), member(m) {}
 
   std::string next() {
     std::ostringstream out;
     out.write(base.data(), base.size());
-    out << "_anon_" << ++i;
+    out << "_anon_";
+    if (member.empty())
+      out << ++i;
+    else
+      out.write(member.data(), member.size());
     return out.str();
   }
 };
@@ -458,6 +463,7 @@ public:
   Expr *constantCondArm(const ConditionalOperator *co) {
     bool val = false;
     if (co->getCond()->HasSideEffects(*astCtx) ||
+        hasPalStatement(co->getCond()) ||
         !co->getCond()->EvaluateAsBooleanCondition(val, *astCtx)) {
       return nullptr;
     }
@@ -613,23 +619,8 @@ public:
             false, ignored, false, getRange(vd->getSourceRange()));
       } else if (auto *rd = dyn_cast<RecordDecl>(d);
                  rd && rd->isCompleteDefinition()) {
-        if (rd->getIdentifier()) {
-          const auto &layout = astCtx->getASTRecordLayout(rd);
-          std::string signature =
-              std::to_string(layout.getSize().getQuantity()) + ":" +
-              std::to_string(layout.getAlignment().getQuantity());
-          for (auto *field : rd->fields()) {
-            signature +=
-                "|" + fieldNameStr(field) + ":" +
-                linkageType(field->getType()) + ":" +
-                std::to_string(layout.getFieldOffset(field->getFieldIndex()));
-            if (field->isBitField())
-              signature += ":" + std::to_string(field->getBitWidthValue());
-          }
-          ctx.add_c_symbol(toStr(rd->getName()), rd->isUnion() ? 3 : 2,
-                           toStr(signature), false, false, false, ignored,
-                           false, getRange(rd->getSourceRange()));
-        }
+        if (rd->getIdentifier())
+          addRecordSymbol(rd->getName().str(), rd, ignored);
         if (!ignored)
           collectLinkage(rd);
       } else if (auto *td = dyn_cast<TypedefNameDecl>(d)) {
@@ -650,8 +641,43 @@ public:
     }
   }
 
+  // A record's linkage signature is its layout and members, so that two
+  // translation units naming different records alike are rejected rather
+  // than merged.
+  void addRecordSymbol(const std::string &name, RecordDecl *rd, bool ignored) {
+    const auto &layout = astCtx->getASTRecordLayout(rd);
+    std::string signature = std::to_string(layout.getSize().getQuantity()) +
+                            ":" +
+                            std::to_string(layout.getAlignment().getQuantity());
+    for (auto *field : rd->fields()) {
+      signature +=
+          "|" + fieldNameStr(field) + ":" + linkageType(field->getType()) +
+          ":" + std::to_string(layout.getFieldOffset(field->getFieldIndex()));
+      if (field->isBitField())
+        signature += ":" + std::to_string(field->getBitWidthValue());
+    }
+    ctx.add_c_symbol(toStr(name), rd->isUnion() ? 3 : 2, toStr(signature),
+                     false, false, false, ignored, false,
+                     getRange(rd->getSourceRange()));
+  }
+
   void HandleTranslationUnit(ASTContext &Context) override {
     collectLinkage(Context.getTranslationUnitDecl());
+    // Anonymous and block-scope records are translated under generated
+    // names, which are unique only within this translation unit; another
+    // unit may use the same name for a different record. Record them too,
+    // in a fixed order so the diagnostics are too.
+    std::vector<std::pair<std::string, RecordDecl *>> generated;
+    for (auto &[key, name] : structNames) {
+      auto *rd = key->getDefinition();
+      if (rd && !rd->isInvalidDecl() &&
+          (!rd->getIdentifier() || rd->getName() != name))
+        generated.emplace_back(name, rd);
+    }
+    std::sort(generated.begin(), generated.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (auto &[name, rd] : generated)
+      addRecordSymbol(name, rd, isIgnored(rd));
   }
 
   virtual bool HandleTopLevelDecl(DeclGroupRef DG) override {
@@ -741,6 +767,11 @@ public:
   void addRecordField(DeclBuilder &builder, FieldDecl *f,
                       AnonNameGen *liftStructs, bool inUnion) {
     auto floc = getRange(f->getSourceRange());
+    // A named member's anonymous type is named after the member, not by its
+    // position among the anonymous records.
+    std::optional<AnonNameGen> byMember;
+    if (liftStructs && f->getIdentifier())
+      liftStructs = &byMember.emplace(liftStructs->base, f->getName());
     if (f->isBitField()) {
       // Anonymous / zero-width bit-fields are pure padding with no accessible
       // value; drop them entirely.
@@ -805,6 +836,11 @@ public:
   // The file-scope names given to block-scope records, so that two functions
   // may each declare their own `struct item`, or their own anonymous one.
   std::set<std::string> localRecordNames;
+
+  // The names given to anonymous records: `a_anon_b` and `a`'s member `b`, or
+  // two records in one member's type, must not share one, nor take the name
+  // of a tag or typedef declared before.
+  std::set<std::string> anonRecordNames;
 
   // A block-scope struct or union declares a type, and nothing in a C record
   // type can depend on the block it is declared in: a member cannot have a
@@ -982,6 +1018,8 @@ public:
                           FunctionProtoTypeLoc protoLoc = {}) {
     t = t.IgnoreParens();
     auto loc = getRange(range);
+    if (t.getAddressSpace() != LangAS::Default)
+      ctx.set_uses_address_spaces();
 
     // By name *and* type: a program may declare its own `size_t`, such as a
     // block-scope `typedef uint8_t size_t;`, which is not the target's.
@@ -1066,10 +1104,22 @@ public:
         structNames.emplace(key, decl->getName().str());
         name = ctx.mk_ident(toStr(decl->getName()), loc.clone());
       } else if (liftStructs) {
-        auto nameStr = liftStructs->next();
+        auto base = liftStructs->next();
+        auto nameStr = base;
+        auto taken = [&](const std::string &n) {
+          for (auto *d : astCtx->getTranslationUnitDecl()->lookup(
+                   DeclarationName(&astCtx->Idents.get(n))))
+            if (isa<RecordDecl, TypedefNameDecl>(d))
+              return true;
+          return !anonRecordNames.insert(n).second;
+        };
+        for (unsigned k = 2; taken(nameStr); ++k)
+          nameStr = base + "_" + std::to_string(k);
         structNames.emplace(key, nameStr);
         name = ctx.mk_ident(toStr(nameStr), loc.clone());
-        trRecordDecl(name.clone(), decl, liftStructs);
+        auto inner = AnonNameGen(nameStr);
+        trRecordDecl(name.clone(), decl,
+                     liftStructs->member.empty() ? liftStructs : &inner);
       } else {
         reportUnsupported(
             range, loc, "unsupported anonymous struct/union outside of typedef",
@@ -1874,9 +1924,9 @@ public:
         return mk_rvalue_cast(std::move(loc), trRValue(ic->getSubExpr()),
                               trQualType(ic->getType(), ic->getSourceRange()));
 
-      // Integer -> pointer. Lowered to an ordinary IR cast; the emitter
-      // routes it through `core_ref`, PAL's raw-pointer model, and the result
-      // carries no ownership.
+      // Integer -> pointer. Apart from the round trip below, lowered to an
+      // ordinary IR cast; the emitter routes it through `core_ref`, PAL's
+      // raw-pointer model, and the result carries no ownership.
       //
       // `isNull` is tested first, because a null pointer constant that has
       // already picked up an integral cast -- `(T *)(uintptr_t)0` -- must stay
@@ -1890,6 +1940,38 @@ public:
         if (isNull(ic)) {
           return mk_int_lit(std::move(loc), mk_bigint("0"_rs),
                             trQualType(ic->getType(), ic->getSourceRange()));
+        }
+        // `(T *)(uintptr_t)p` between object pointers, through an integer that
+        // keeps every bit of the address, is `(T *)p`: C17 7.20.1.4 for
+        // `void *`, and clang's flat conversions otherwise. Contracts read it
+        // the same way (`Spec::value`), so a change of address space, which
+        // they cannot see, is refused.
+        if (auto *toInt = dyn_cast<CastExpr>(ic->getSubExpr()->IgnoreParens());
+            toInt && toInt->getCastKind() == CK_PointerToIntegral) {
+          Expr *src = toInt->getSubExpr();
+          QualType from = src->getType(), to = ic->getType();
+          // An array operand is left to the path below, which keeps its decay.
+          if (from->isObjectPointerType() && to->isObjectPointerType() &&
+              !src->IgnoreParenImpCasts()->getType()->isArrayType() &&
+              astCtx->getIntWidth(toInt->getType()) >=
+                  astCtx->getTypeSize(to)) {
+            if (from->getPointeeType().getAddressSpace() !=
+                to->getPointeeType().getAddressSpace()) {
+              reportUnsupported(e->getSourceRange(), loc,
+                                "unsupported pointer round trip into another "
+                                "address space",
+                                "");
+              return mk_rvalue_err(std::move(loc),
+                                   trQualType(to, e->getSourceRange()));
+            }
+            auto kind = astCtx->hasSameUnqualifiedType(from->getPointeeType(),
+                                                       to->getPointeeType())
+                            ? CK_NoOp
+                            : CK_BitCast;
+            return trRValue(ImplicitCastExpr::Create(*astCtx, to, kind, src,
+                                                     nullptr, VK_PRValue,
+                                                     FPOptionsOverride()));
+          }
         }
         return mk_rvalue_cast(std::move(loc), trRValue(ic->getSubExpr()),
                               trQualType(ic->getType(), ic->getSourceRange()));
@@ -2097,8 +2179,8 @@ public:
         //   (T *)((char *)ptr - offsetof(T, field))
         // as produced by the `_container_of` macro, Linux's `container_of`,
         // MsQuic's `CXPLAT_CONTAINING_RECORD`, etc. The outer `(T *)` cast is a
-        // CK_BitCast off a char-pointer subtraction whose right operand is an
-        // `OffsetOfExpr` with a single field component. Recover the field
+        // CK_BitCast off a byte-pointer subtraction whose right operand is the
+        // offset of a single field (`offsetField`). Recover the field
         // pointer, enclosing struct, and field name and build a container
         // projection node. Matching the idiom directly means user code needs no
         // PAL-specific spelling of `container_of`.
@@ -2106,11 +2188,15 @@ public:
           if (auto *sub = dyn_cast<BinaryOperator>(
                   ic->getSubExpr()->IgnoreParenImpCasts());
               sub && sub->getOpcode() == BO_Sub) {
-            if (auto *ooe = dyn_cast<OffsetOfExpr>(
-                    sub->getRHS()->IgnoreParenImpCasts());
-                ooe && ooe->getNumComponents() == 1 &&
-                ooe->getComponent(0).getKind() == OffsetOfNode::Field) {
-              if (auto *field = ooe->getComponent(0).getField()) {
+            // The offset is in bytes; a cast to a type other than the struct
+            // converts the projection.
+            auto *lhsPointee =
+                sub->getLHS()->getType()->getPointeeOrArrayElementType();
+            auto *ooe = sub->getRHS()->IgnoreParenImpCasts();
+            if (lhsPointee->isVoidType() ||
+                (!lhsPointee->isIncompleteType() &&
+                 astCtx->getTypeSizeInChars(lhsPointee).isOne())) {
+              if (auto *field = offsetField(ooe)) {
                 auto *recordDecl = field->getParent();
                 auto structTy = trQualType(typeForDecl(*astCtx, recordDecl),
                                            ooe->getSourceRange());
@@ -2122,8 +2208,17 @@ public:
                 if (auto *ptrCast = dyn_cast<CastExpr>(ptrExpr)) {
                   ptrExpr = ptrCast->getSubExpr();
                 }
-                return mk_container_of(std::move(loc), trRValue(ptrExpr),
-                                       std::move(structTy), std::move(fieldId));
+                auto co =
+                    mk_container_of(loc.clone(), trRValue(ptrExpr),
+                                    std::move(structTy), std::move(fieldId));
+                if (astCtx->hasSameUnqualifiedType(
+                        ic->getType()->getPointeeType(),
+                        typeForDecl(*astCtx, recordDecl))) {
+                  return co;
+                }
+                return mk_rvalue_cast(
+                    std::move(loc), std::move(co),
+                    trQualType(ic->getType(), e->getSourceRange()));
               }
             }
           }
@@ -2459,7 +2554,16 @@ public:
         // A left operand that *does* have side effects still reaches the
         // unsupported diagnostic below, deliberately: silently dropping it
         // would change the program.
-        if (!bo->getLHS()->HasSideEffects(*astCtx)) {
+        //
+        // So does a `_ghost_stmt` or `_assert`, which clang sees no effect in,
+        // except a lone `_ghost_stmt`, which runs where it stands.
+        if (auto ctr = ghostStmtCounter(bo->getLHS())) {
+          NoHoist noHoist(&hoistTarget);
+          return ctx.mk_ghost_seq(loc.clone(), *ctr, snippets,
+                                  trRValue(bo->getRHS()));
+        }
+        if (!bo->getLHS()->HasSideEffects(*astCtx) &&
+            !hasPalStatement(bo->getLHS())) {
           return trRValue(bo->getRHS());
         }
         break;
@@ -2832,7 +2936,10 @@ public:
       // once.
       // TODO: The current encoding will evaluate `b` unconditionally; can be
       // fix by translating to an if-statement?
-      if (bco->getFalseExpr()->HasSideEffects(*astCtx)) {
+      // A `_ghost_stmt` or `_assert` there has no effect clang can see, but
+      // would run even when `a` is nonzero.
+      if (bco->getFalseExpr()->HasSideEffects(*astCtx) ||
+          hasPalStatement(bco->getFalseExpr())) {
         reportUnsupported(e->getSourceRange(), loc,
                           "GNU ?: with an effectful right operand", "");
         return mk_rvalue_err(std::move(loc),
@@ -3085,6 +3192,27 @@ public:
     }
   }
 
+  // The field `f` of `offsetof(T, f)`, or of its hand-written spelling
+  // `(uintptr_t)&((T *)0)->f` in an integer that holds an address.
+  FieldDecl *offsetField(Expr *e) {
+    if (auto *ooe = dyn_cast<OffsetOfExpr>(e))
+      return ooe->getNumComponents() == 1 &&
+                     ooe->getComponent(0).getKind() == OffsetOfNode::Field
+                 ? ooe->getComponent(0).getField()
+                 : nullptr;
+    auto *c = dyn_cast<CastExpr>(e);
+    if (!c || c->getCastKind() != CK_PointerToIntegral ||
+        astCtx->getIntWidth(c->getType()) <
+            astCtx->getTypeSize(c->getSubExpr()->getType()))
+      return nullptr;
+    auto *addr = dyn_cast<UnaryOperator>(c->getSubExpr()->IgnoreParens());
+    auto *m = addr && addr->getOpcode() == UO_AddrOf
+                  ? dyn_cast<MemberExpr>(addr->getSubExpr()->IgnoreParens())
+                  : nullptr;
+    return m && isNull(m->getBase()) ? dyn_cast<FieldDecl>(m->getMemberDecl())
+                                     : nullptr;
+  }
+
   Vec<Rc<ir::Stmt>> trStmts(Stmt *stmt) {
     auto stmts = Vec<Rc<ir::Stmt>>::new_();
     if (stmt)
@@ -3211,7 +3339,11 @@ public:
       return;
     }
     if (auto *bo = dyn_cast<BinaryOperator>(e)) {
-      if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr) {
+      // Nor past a comma's left operand that does something, a step included.
+      if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr ||
+          (bo->getOpcode() == BO_Comma &&
+           (bo->getLHS()->HasSideEffects(*astCtx) ||
+            hasPalStatement(bo->getLHS())))) {
         hoistAddressedCompoundLiterals(stmts, bo->getLHS());
         return;
       }
@@ -3580,7 +3712,8 @@ public:
         // cannot appear in it. When the guard has side effects we omit the
         // linking invariant entirely (such loops must instead carry a
         // user-written invariant relating program state to the guard's result).
-        if (!d->getCond()->HasSideEffects(*astCtx)) {
+        if (!d->getCond()->HasSideEffects(*astCtx) &&
+            !hasPalStatement(d->getCond())) {
           auto firstRead = mk_rvalue_lvalue(
               loc.clone(), mk_lvalue_var(loc.clone(), firstId.clone()));
           auto contReadInv = mk_rvalue_lvalue(
@@ -3749,6 +3882,9 @@ public:
           currentGroup = &groups.back();
           Stmt *caseBody = child;
           while (auto *innerCs = dyn_cast<CaseStmt>(caseBody)) {
+            if (innerCs->caseStmtIsGNURange())
+              reportUnsupported(innerCs->getSourceRange(), childLoc,
+                                "unsupported case range", "");
             currentGroup->caseValues.push_back(innerCs->getLHS());
             caseBody = innerCs->getSubStmt();
           }
@@ -3789,18 +3925,24 @@ public:
 
       // A switch whose cases all end in a direct break has no fall-through.
       // Emit it as one match and omit the terminal breaks.
+      // A case may also leave the switch by `return` or `goto`.
       bool hasOnlyTerminalBreaks = !groups.empty();
+      bool someCaseLeaves = false;
       std::vector<SwitchGroup *> cases;
       SwitchGroup *defaultGroup = nullptr;
       for (auto &group : groups) {
         bool hasTerminalBreak =
             !group.body.empty() && isa<BreakStmt>(group.body.back());
-        if (!hasTerminalBreak) {
+        bool leaves =
+            !group.body.empty() && (isa<ReturnStmt>(group.body.back()) ||
+                                    isa<GotoStmt>(group.body.back()));
+        if (!hasTerminalBreak && !leaves) {
           hasOnlyTerminalBreaks = false;
           break;
         }
+        someCaseLeaves |= leaves;
 
-        size_t bodySize = group.body.size() - 1;
+        size_t bodySize = group.body.size() - (hasTerminalBreak ? 1 : 0);
         if (group.isDefault) {
           defaultGroup = &group;
         } else {
@@ -3818,7 +3960,8 @@ public:
 
       auto makeBody = [&](SwitchGroup &group) {
         auto bodyStmts = Vec<Rc<ir::Stmt>>::new_();
-        size_t bodySize = group.body.size() - 1;
+        size_t bodySize =
+            group.body.size() - (isa<BreakStmt>(group.body.back()) ? 1 : 0);
         for (size_t i = 0; i < bodySize; i++)
           trStmt(bodyStmts, group.body[i]);
         return bodyStmts;
@@ -3826,7 +3969,8 @@ public:
 
       // One case group is one choice, not a sequence of partial updates.
       // Keep both arms together so their output initialization can join.
-      if (hasOnlyTerminalBreaks && cases.size() == 1 && switchEnss.empty()) {
+      if (hasOnlyTerminalBreaks && !someCaseLeaves && cases.size() == 1 &&
+          switchEnss.empty()) {
         auto cond = mk_bool_lit(loc.clone(), false);
         for (auto *caseValue : cases.front()->caseValues) {
           auto eq = mk_rvalue_binop(loc.clone(), ir::BinOp::Eq(),
@@ -3839,6 +3983,52 @@ public:
             defaultGroup ? makeBody(*defaultGroup) : Vec<Rc<ir::Stmt>>::new_();
         stmts.push(mk_if(loc.clone(), std::move(cond), makeBody(*cases.front()),
                          std::move(defaultBody), Vec<Rc<ir::Expr>>::new_()));
+        return {};
+      }
+
+      // Without an `_ensures`, one `if` per case on the scrutinee alone, and
+      // `default` on a flag the cases set. Flags that every case's condition
+      // reads would make each condition, and Pulse's join, grow with every
+      // case.
+      if (hasOnlyTerminalBreaks && !someCaseLeaves && cases.size() > 1 &&
+          switchEnss.empty()) {
+        auto hitId = ctx.mk_ident(
+            toStr("__switch_hit_" + std::to_string(switchIndex)), loc.clone());
+        if (defaultGroup) {
+          stmts.push(mk_var_decl(loc.clone(), hitId.clone(),
+                                 mk_bool_type(loc.clone())));
+          stmts.push(mk_assign(loc.clone(),
+                               mk_lvalue_var(loc.clone(), hitId.clone()),
+                               mk_bool_lit(loc.clone(), false)));
+        }
+        for (auto *group : cases) {
+          auto cond = mk_bool_lit(loc.clone(), false);
+          for (auto *caseValue : group->caseValues) {
+            auto eq =
+                mk_rvalue_binop(loc.clone(), ir::BinOp::Eq(),
+                                mk_lvalue_var(loc.clone(), scrutId.clone()),
+                                trRValue(caseValue->IgnoreParenImpCasts()));
+            cond = mk_rvalue_binop(loc.clone(), ir::BinOp::LogOr(),
+                                   std::move(cond), std::move(eq));
+          }
+          auto body = makeBody(*group);
+          if (defaultGroup)
+            body.push(mk_assign(loc.clone(),
+                                mk_lvalue_var(loc.clone(), hitId.clone()),
+                                mk_bool_lit(loc.clone(), true)));
+          stmts.push(mk_if(loc.clone(), std::move(cond), std::move(body),
+                           Vec<Rc<ir::Stmt>>::new_(),
+                           Vec<Rc<ir::Expr>>::new_()));
+        }
+        if (defaultGroup)
+          stmts.push(mk_if(
+              loc.clone(),
+              mk_rvalue_unop(
+                  loc.clone(), ir::UnOp::Not(),
+                  mk_rvalue_lvalue(loc.clone(),
+                                   mk_lvalue_var(loc.clone(), hitId.clone()))),
+              makeBody(*defaultGroup), Vec<Rc<ir::Stmt>>::new_(),
+              Vec<Rc<ir::Expr>>::new_()));
         return {};
       }
 
@@ -3917,9 +4107,11 @@ public:
       // `_ensures` joins the arms that reach its end), so such a case gets
       // none: the cases and code after it are copied into the arms that
       // reach its end, as for any `if` that may leave without an `_ensures`.
+      bool ensChecked = false;
       auto caseEnss = [&](Vec<Rc<ir::Stmt>> &caseStmts) {
         auto enss = Vec<Rc<ir::Expr>>::new_();
         if (!switchEnss.empty() && !stmts_may_exit(caseStmts)) {
+          ensChecked = true;
           auto combined = switchEnss.front().clone();
           for (size_t i = 1; i < switchEnss.size(); i++) {
             combined =
@@ -3938,6 +4130,7 @@ public:
       };
 
       for (auto &group : groups) {
+        ensChecked = false;
         auto childLoc = getRange(group.label->getSourceRange());
         if (!group.isDefault) {
           // Build match condition: scrut == v1 || scrut == v2 || ...
@@ -4011,6 +4204,15 @@ public:
         }
       }
 
+      // Every path to the end of the switch passes the last group. When its
+      // `if` does not carry the clause, an empty `if` checks it there.
+      if (!switchEnss.empty() && !ensChecked) {
+        auto none = Vec<Rc<ir::Stmt>>::new_();
+        auto enss = caseEnss(none);
+        stmts.push(mk_if(loc.clone(), mk_bool_lit(loc.clone(), true),
+                         Vec<Rc<ir::Stmt>>::new_(), Vec<Rc<ir::Stmt>>::new_(),
+                         std::move(enss)));
+      }
       delete switchBreakId;
       switchBreakId = savedSwitchBreak;
       return {};
@@ -4385,7 +4587,7 @@ public:
     // an assignment, an increment, or a volatile read all count, and any of
     // them still reaches the diagnostic below.
     if (auto *ex = dyn_cast<Expr>(stmt)) {
-      if (!ex->HasSideEffects(*astCtx)) {
+      if (!ex->HasSideEffects(*astCtx) && !hasPalStatement(ex)) {
         return rust::Unit();
       }
     }
@@ -4416,6 +4618,32 @@ public:
       }
     }
     return {};
+  }
+
+  // The snippet of `_ghost_stmt(...)`, when `s` is one.
+  std::optional<unsigned> ghostStmtCounter(Stmt *s) {
+    auto *se = dyn_cast<StmtExpr>(s);
+    if (!se || se->getSubStmt()->size() != 1)
+      return {};
+    if (auto *attr = dyn_cast<AttributedStmt>(*se->getSubStmt()->body_begin()))
+      for (auto a : attr->getAttrs())
+        if (auto ctr = isUnaryAttrCounter(a, "pal-ghost-stmt"))
+          return ctr;
+    return {};
+  }
+
+  // Whether `s` contains a `_ghost_stmt` or an `_assert`.
+  bool hasPalStatement(Stmt *s) {
+    if (auto *attr = dyn_cast<AttributedStmt>(s))
+      for (auto a : attr->getAttrs())
+        if (auto *ann = dyn_cast<AnnotateAttr>(a);
+            ann && (ann->getAnnotation() == "pal-ghost-stmt" ||
+                    ann->getAnnotation() == "pal-assert"))
+          return true;
+    for (auto *child : s->children())
+      if (child && hasPalStatement(child))
+        return true;
+    return false;
   }
 
   // The function `FD` names through `__attribute__((alias("old")))`, as
