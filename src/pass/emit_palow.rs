@@ -14884,8 +14884,15 @@ struct Touched {
     addressed: HashSet<String>,
     /// The names the body declares a local under, in any block.
     declared: HashSet<String>,
+    /// The names an object may be changed through: a store's base, the names
+    /// in a pointer it dereferences, and the names in a `memset`'s pointer.
+    through: HashSet<String>,
+    /// Set while the names met also go to `through`.
+    reaching: bool,
     /// Whether the body calls through a function pointer.
     indirect_calls: bool,
+    /// Whether the body has a `_ghost_stmt`, whose writes C does not make.
+    model_writes: bool,
     /// The objects a `memset` writes.
     cleared: HashSet<String>,
     /// The ghost steps that stand inside an expression, `(_ghost_stmt(S), e)`.
@@ -14977,6 +14984,47 @@ fn touch_write(e: &Expr, t: &mut Touched) {
     if let Some(n) = lvalue_name(e) {
         *t.rebound.entry(n).or_insert(0) += 1;
     }
+    touch_through(e, t);
+}
+
+fn touch_through(e: &Expr, t: &mut Touched) {
+    match &e.val {
+        ExprT::Var(v) => {
+            t.through.insert(v.val.to_string());
+        }
+        ExprT::Member(x, _) | ExprT::Index(x, _) | ExprT::VAttr(_, x) | ExprT::Cast(x, _) => {
+            touch_through(x, t)
+        }
+        _ => touch_reaching(e, t),
+    }
+}
+
+fn touch_reaching(e: &Expr, t: &mut Touched) {
+    let was = std::mem::replace(&mut t.reaching, true);
+    touch_expr(e, t);
+    t.reaching = was;
+}
+
+/// Whether `ss` declares a pointer, in any nested block.
+fn declares_pointer(tds: &Typedefs, ss: &Stmts) -> bool {
+    ss.iter().any(|s| match &s.val {
+        StmtT::Decl(_, ty) => matches!(peel(tds, ty).val, TypeT::Pointer(..)),
+        StmtT::If {
+            then_branch,
+            else_branch,
+            ..
+        } => declares_pointer(tds, then_branch) || declares_pointer(tds, else_branch),
+        StmtT::Match {
+            branches,
+            default_branch,
+            ..
+        } => {
+            branches.iter().any(|b| declares_pointer(tds, &b.body))
+                || declares_pointer(tds, default_branch)
+        }
+        StmtT::While { body, .. } | StmtT::GotoBlock { body, .. } => declares_pointer(tds, body),
+        _ => false,
+    })
 }
 
 /// The place an expression denotes through an alias: `*q`, and also `q` on its
@@ -15000,6 +15048,9 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
     let mut go = |x: &Rc<Expr>| touch_expr(x, t);
     match &e.val {
         ExprT::Var(v) => {
+            if t.reaching {
+                t.through.insert(v.val.to_string());
+            }
             t.vars.insert(v.val.to_string());
         }
         ExprT::FnCall(n, args) => {
@@ -15049,11 +15100,14 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         | ExprT::Free(x) => go(x),
         ExprT::MemsetZero(_, x) | ExprT::MemsetFill(_, x, _) => {
             t.cleared.extend(lvalue_base(x));
-            touch_expr(x, t);
+            touch_reaching(x, t);
         }
         ExprT::GhostSeq(code, x) => {
             spliced_addresses(code, &mut t.addressed);
             t.ghost_steps.push(code.clone());
+            // A ghost step in an expression may write what only the model
+            // holds, as a `_ghost_stmt` may.
+            t.model_writes = true;
             touch_expr(x, t)
         }
         ExprT::Live(x) => {
@@ -15099,7 +15153,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         }
         ExprT::Memset(_, a, b, c) => {
             t.cleared.extend(lvalue_base(a));
-            touch_expr(a, t);
+            touch_reaching(a, t);
             touch_expr(b, t);
             touch_expr(c, t);
         }
@@ -15605,7 +15659,10 @@ fn touch_stmts(ss: &Stmts, t: &mut Touched) {
                 touch_exprs(ensures, t);
             }
             StmtT::Label { ensures, .. } => touch_exprs(ensures, t),
-            StmtT::GhostStmt(code) => spliced_addresses(code, &mut t.addressed),
+            StmtT::GhostStmt(code) => {
+                t.model_writes = true;
+                spliced_addresses(code, &mut t.addressed)
+            }
             StmtT::Break
             | StmtT::Continue
             | StmtT::Return(None)
@@ -17924,13 +17981,19 @@ struct Body<'a> {
     loop_flags: Vec<String>,
     /// The slots the last `frame` gave a binder to, in order.
     frame_slots: Vec<String>,
-    /// While framing the join of an `if` with a pure `_ensures`: the names
-    /// its arms may write. Every other slot keeps the value it holds at the
-    /// `if`, bound by a `with` just before it.
-    join_written: Option<HashSet<String>>,
-    /// While framing a label's join: the parameters whose pointee keeps the
-    /// value it has before the labelled block.
-    kept_pointees: HashSet<String>,
+    /// While framing the join of an `if` with a pure `_ensures`, of a
+    /// `switch` or of a label (`label_block`): the names its arms may write,
+    /// and the names they may change an object through (`Touched::through`;
+    /// `None` when that is not known). Every other slot, and the pointee of
+    /// every other parameter, keeps the value it holds before, bound by a
+    /// `with`.
+    join_written: Option<(HashSet<String>, Option<HashSet<String>>)>,
+    /// Whether every join keeps main's frame, because the model may hold a
+    /// value C does not: the function makes a call (a contract may leave out
+    /// what the callee writes: an external is assumed to write nothing
+    /// through a pointer it does not own, and so is any function verified on
+    /// that assumption), or has `Touched::model_writes`.
+    main_frames: bool,
     /// Proof annotation for the next lowered conditional; useful when the
     /// conditional comes from a C initializer rather than a statement with
     /// an `_ensures` of its own. Both arms must establish the clause.
@@ -28579,7 +28642,7 @@ impl<'a> Body<'a> {
             }
             // A slot the arms of an `if` leave alone holds the same value
             // after it, and naming that value keeps what is known about it.
-            if let Some(w) = &self.join_written
+            if let Some((w, _)) = &self.join_written
                 && !w.contains(touch)
                 && !w.contains(&s.name)
             {
@@ -28716,7 +28779,18 @@ impl<'a> Body<'a> {
                 olds.insert(o.base.clone(), o.entry.clone());
                 continue;
             }
-            if self.kept_pointees.contains(&o.base) && !self.seeds.values().any(|c| *c == o.base) {
+            // Nor can the arms change a pointee they change nothing through:
+            // neither its parameter nor a local pointer. A cursor's ownership
+            // is not in this form before its seed is tested.
+            if let Some((_, Some(m))) = &self.join_written
+                && o.own.is_none()
+                && !m.contains(&o.base)
+                && !self
+                    .slots
+                    .iter()
+                    .any(|s| s.palow_ty == "ptr" && m.contains(&s.name))
+                && !self.seeds.values().any(|c| *c == o.base)
+            {
                 let v = self.fresh("join");
                 let held = format!("{}{}", o.pre, v);
                 self.lines.push(format!("with {}. assert ({});", v, held));
@@ -28944,6 +29018,29 @@ impl<'a> Body<'a> {
         } else {
             format!("pure ({})", props.join(r" /\ "))
         })
+    }
+
+    /// What the arms of a join name, each alias read as its place, and
+    /// whether the join binds values afresh, as main does: in a function with
+    /// `main_frames`, or when the arms declare a pointer, whose stores the
+    /// analysis does not tie to an object.
+    fn join_touched(&self, arms: &[&Stmts]) -> (Touched, bool) {
+        if self.main_frames {
+            let mut t = Touched::default();
+            for arm in arms {
+                touch_stmts(arm, &mut t);
+            }
+            return (t, true);
+        }
+        let mut t = Touched {
+            aliases: self.aliases.clone(),
+            ..Touched::default()
+        };
+        for arm in arms {
+            touch_stmts(arm, &mut t);
+        }
+        let opaque = arms.iter().any(|a| declares_pointer(self.tds, a));
+        (t, opaque)
     }
 
     /// The same frame, written out as one slprop.
@@ -30677,16 +30774,35 @@ impl<'a> Body<'a> {
                 // the frame at the join has to be written out. `switch` is the
                 // one statement PAL already asks the source to annotate, and
                 // that annotation is what goes in the `pure` part.
+                // A local no case may change keeps its value; Pulse checks
+                // that it does. One whose address the function takes, or an
+                // array, may be changed through any local pointer.
+                let mut cases: Vec<&Stmts> = branches.iter().map(|b| &*b.body).collect();
+                cases.push(default_branch);
+                let (t, opaque) = self.join_touched(&cases);
+                let pointers = self
+                    .slots
+                    .iter()
+                    .any(|s| s.palow_ty == "ptr" && t.through.contains(&s.name));
+                let mut changed: HashSet<String> = t.written.union(&t.through).cloned().collect();
+                for s in &self.slots {
+                    if pointers && (s.array.is_some() || self.addressed_locals.contains(&s.name)) {
+                        changed.insert(s.name.clone());
+                    }
+                }
+                self.join_written = (!opaque).then_some((changed, Some(t.through)));
                 // With cases that leave, the slots no case writes keep their
-                // values, and the join is reached only by cases that do not
-                // return.
-                if may_exit(default_branch) || branches.iter().any(|b| may_exit(&b.body)) {
+                // values even where the rest is bound afresh, and the join is
+                // reached only by cases that do not return.
+                if self.join_written.is_none()
+                    && (may_exit(default_branch) || branches.iter().any(|b| may_exit(&b.body)))
+                {
                     let mut t = Touched::default();
                     for b in branches.iter() {
                         touch_stmts(&b.body, &mut t);
                     }
                     touch_stmts(default_branch, &mut t);
-                    self.join_written = Some(t.written);
+                    self.join_written = Some((t.written, None));
                 }
                 let join = self.frame_slprop(ensures, "a `switch`", "      ");
                 self.join_written = None;
@@ -31570,10 +31686,8 @@ impl<'a> Body<'a> {
                 // write keep their values, and walked pointers their walk.
                 let pure_join = !states_own && ensures.iter().any(|e| !live_only(e));
                 let join = if pure_join {
-                    let mut t = Touched::default();
-                    touch_stmts(then_branch, &mut t);
-                    touch_stmts(else_branch, &mut t);
-                    self.join_written = Some(t.written);
+                    let (t, opaque) = self.join_touched(&[then_branch, else_branch]);
+                    self.join_written = Some((t.written, (!opaque).then_some(t.through)));
                     let j = self.frame_slprop(ensures, "an `if`", "    ");
                     self.join_written = None;
                     Some(j?)
@@ -31686,6 +31800,28 @@ impl<'a> Body<'a> {
                 // against the outer expectation from the `if`'s own.
                 if pure_join || states_own || source_contract.is_some() {
                     self.lines.push("();".to_string());
+                } else if !self.in_branch || self.tail_branch {
+                    // Pulse joins what an arm writes as a `match` on the
+                    // condition over the old value; a later condition reading
+                    // it would double the term. A fresh name keeps it once.
+                    let (t, _) = self.join_touched(&[then_branch, else_branch]);
+                    for s in &self.slots {
+                        if t.written.contains(&s.name)
+                            && s.init
+                            && self.env.local_type(&s.name).is_some_and(|ty| {
+                                matches!(
+                                    peel(self.tds, &ty).val,
+                                    TypeT::Bool
+                                        | TypeT::Int { .. }
+                                        | TypeT::SizeT
+                                        | TypeT::PtrdiffT
+                                )
+                            })
+                        {
+                            self.lines
+                                .push(format!("name_value ({});", s.pts_to("").trim_end()));
+                        }
+                    }
                 }
                 for (addr, key) in fps {
                     self.seeded
@@ -32325,18 +32461,13 @@ impl<'a> Body<'a> {
                 written.insert(s.name.clone());
             }
         }
-        if !calls && !pointers {
-            self.kept_pointees = self
-                .owned
-                .iter()
-                .filter(|o| o.own.is_none() && !t.vars.contains(&o.base))
-                .map(|o| o.base.clone())
-                .collect();
-        }
-        self.join_written = Some(written);
+        // A pointee is kept where no path names its parameter, calls, or uses a
+        // pointer: `frame` then pins it as it does at an `if` whose arms
+        // change nothing through it.
+        let names = (!calls && !pointers).then(|| t.vars.clone());
+        self.join_written = Some((written, names));
         let frame = self.frame_slprop(ensures, "a label", "      ");
         self.join_written = None;
-        self.kept_pointees.clear();
         let frame = frame?;
         self.lines.push("{".to_string());
         self.lines.extend(body_lines.iter().map(|l| indent(l)));
@@ -36894,6 +37025,11 @@ fn emit_body(
             }
         }
     }
+    let main_frames = {
+        let mut t = Touched::default();
+        touch_stmts(&defn.body, &mut t);
+        !t.calls.is_empty() || t.indirect_calls || t.model_writes
+    };
     let mut b = Body {
         tds,
         addressed_locals: {
@@ -37009,7 +37145,7 @@ fn emit_body(
         loop_flags: Vec::new(),
         frame_slots: Vec::new(),
         join_written: None,
-        kept_pointees: HashSet::new(),
+        main_frames,
         next_if_contract: None,
         at_call: None,
         at_call_live: None,

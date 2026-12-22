@@ -1,0 +1,2 @@
+Error 19 at Func_sizeof_ghost_write_bad.fst
+Failed to prove pure property: ‘Int32.v val_p == 1’
