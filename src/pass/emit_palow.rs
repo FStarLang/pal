@@ -11322,7 +11322,7 @@ fn emit_union(tds: &Typedefs, name: &str) -> String {
             if !fills.contains(&name) {
                 fills.push(name);
                 let ty = flat_array(tds, &m.ty).unwrap().0;
-                c += &emit_fill(tds, ty, pn, *esize, *len);
+                c += &emit_fill(tds, ty, pn, *esize, *len, |_| true);
             }
         }
     }
@@ -13050,7 +13050,14 @@ fn fill_name(pn: &str, esize: u64, len: u64) -> String {
 /// in Pulse is divergent, and divergence here would spread to every function
 /// that declares such a structure. The index is a real argument, and the
 /// measure is how much of the array is left.
-fn emit_fill(tds: &Typedefs, ty: &Type, pn: &str, esize: u64, len: u64) -> String {
+fn emit_fill(
+    tds: &Typedefs,
+    ty: &Type,
+    pn: &str,
+    esize: u64,
+    len: u64,
+    wanted: impl Fn(&str) -> bool,
+) -> String {
     // An element with overlay bytes in it has no value writer to fill with.
     if holds_overlay(tds, ty) {
         return String::new();
@@ -13058,8 +13065,9 @@ fn emit_fill(tds: &Typedefs, ty: &Type, pn: &str, esize: u64, len: u64) -> Strin
     let elem = fstar_type(tds, ty).unwrap();
     let f = fill_name(pn, esize, len);
     let at = format!("(a +! ({}sz `SizeT.mul` k))", esize);
-    let mut tmpl = String::from(
-        "\
+    let mut tmpl = String::new();
+    if wanted("from") || wanted("fill") {
+        tmpl += "\
 fn rec {f}_from (a: ptr) (vs: (s: Seq.seq {t} {{ Seq.length s == {n} }})) (k: SizeT.t)
                 (#xs: erased (xs: Seq.seq (option {t}) {{ Seq.length xs == {n} }}))
   requires array_pts_to (maybe_repr {pn}_repr {es}) {es} {aln} a 1.0R xs
@@ -13082,6 +13090,10 @@ fn rec {f}_from (a: ptr) (vs: (s: Seq.seq {t} {{ Seq.length s == {n} }})) (k: Si
   }}
 }}
 
+";
+    }
+    if wanted("fill") {
+        tmpl += "\
 fn {f}_fill (a: ptr) (vs: (s: Seq.seq {t} {{ Seq.length s == {n} }}))
   requires array_pts_to_uninit {pn}_repr {es} {aln} {n} a
   ensures  array_pts_to {pn}_repr {es} {aln} a 1.0R vs
@@ -13090,16 +13102,19 @@ fn {f}_fill (a: ptr) (vs: (s: Seq.seq {t} {{ Seq.length s == {n} }}))
   {f}_from a vs 0sz;
 }}
 
-",
-    );
-    if let Some(reader) = value_reader(tds, ty) {
+";
+    }
+    if let Some(reader) = value_reader(tds, ty)
+        && (wanted("upto") || wanted("read"))
+    {
         let read_req =
             value_read_guard(tds, ty, "(Seq.index xs read_index)").map_or(String::new(), |guard| {
                 format!(
                     "  requires pure (forall (read_index: nat). read_index < {len} ==> {guard})\n"
                 )
             });
-        let read = "\
+        let mut read = String::from(
+            "\
 fn rec {f}_upto (a: ptr) (k: SizeT.t) (acc: (s: Seq.seq {t} {{ Seq.length s == SizeT.v k }}))
                 (#p: perm) (#xs: erased (xs: Seq.seq {t} {{ Seq.length xs == {n} }}))
   preserves array_pts_to {pn}_repr {es} {aln} a p xs
@@ -13123,6 +13138,10 @@ fn rec {f}_upto (a: ptr) (k: SizeT.t) (acc: (s: Seq.seq {t} {{ Seq.length s == S
   }}
 }}
 
+",
+        );
+        if wanted("read") {
+            read += "\
 fn {f}_read (a: ptr) (#p: perm) (#xs: erased (xs: Seq.seq {t} {{ Seq.length xs == {n} }}))
   preserves array_pts_to {pn}_repr {es} {aln} a p xs
 {read_req}\
@@ -13133,6 +13152,7 @@ fn {f}_read (a: ptr) (#p: perm) (#xs: erased (xs: Seq.seq {t} {{ Seq.length xs =
 }}
 
 ";
+        }
         tmpl += &read
             .replace("{reader}", &reader)
             .replace("{read_req}", &read_req);
@@ -13538,7 +13558,7 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
             if !fills.contains(&name) {
                 fills.push(name);
                 let ty = flat_array(tds, &f.ty).unwrap().0;
-                c += &emit_fill(tds, ty, pn, *esize, *len);
+                c += &emit_fill(tds, ty, pn, *esize, *len, |_| true);
             }
         }
     }
@@ -14343,12 +14363,15 @@ fn array_fill_shape(tds: &Typedefs, elem: &Type, len: u64) -> Option<(String, St
     ))
 }
 
-fn collect_array_fill_type(tds: &Typedefs, ty: &Type, out: &mut BTreeMap<String, String>) {
+/// Array shapes by helper name: element type, storage name, size, length.
+type FillShapes = BTreeMap<String, (Rc<Type>, String, u64, u64)>;
+
+fn collect_array_fill_type(tds: &Typedefs, ty: &Type, out: &mut FillShapes) {
     match &peel(tds, ty).val {
         TypeT::FixedArray(elem, len) => {
             if let Some((pn, _, esize, len)) = array_fill_shape(tds, elem, *len) {
                 out.entry(fill_name(&pn, esize, len))
-                    .or_insert_with(|| emit_fill(tds, elem, &pn, esize, len));
+                    .or_insert_with(|| (elem.clone(), pn, esize, len));
             }
             collect_array_fill_type(tds, elem, out);
         }
@@ -14366,12 +14389,12 @@ fn collect_array_fill_type(tds: &Typedefs, ty: &Type, out: &mut BTreeMap<String,
     }
 }
 
-fn collect_array_fill_expr(tds: &Typedefs, e: &Expr, out: &mut BTreeMap<String, String>) {
+fn collect_array_fill_expr(tds: &Typedefs, e: &Expr, out: &mut FillShapes) {
     match &strip_vattr(e).val {
         ExprT::ArrayInit { elem_ty, elems, .. } => {
             if let Some((pn, _, esize, len)) = array_fill_shape(tds, elem_ty, elems.len() as u64) {
                 out.entry(fill_name(&pn, esize, len))
-                    .or_insert_with(|| emit_fill(tds, elem_ty, &pn, esize, len));
+                    .or_insert_with(|| (elem_ty.clone(), pn, esize, len));
             }
             for x in elems {
                 collect_array_fill_expr(tds, x, out);
@@ -14421,7 +14444,7 @@ fn collect_array_fill_expr(tds: &Typedefs, e: &Expr, out: &mut BTreeMap<String, 
                 && let Some((pn, _, esize, len)) = array_fill_shape(tds, ty, len)
             {
                 out.entry(fill_name(&pn, esize, len))
-                    .or_insert_with(|| emit_fill(tds, ty, &pn, esize, len));
+                    .or_insert_with(|| (ty.clone(), pn, esize, len));
             }
             collect_array_fill_expr(tds, a, out);
             collect_array_fill_expr(tds, b, out);
@@ -14441,7 +14464,7 @@ fn collect_array_fill_expr(tds: &Typedefs, e: &Expr, out: &mut BTreeMap<String, 
     }
 }
 
-fn collect_array_fill_stmts(tds: &Typedefs, ss: &Stmts, out: &mut BTreeMap<String, String>) {
+fn collect_array_fill_stmts(tds: &Typedefs, ss: &Stmts, out: &mut FillShapes) {
     for s in ss {
         match &s.val {
             StmtT::Call(e) | StmtT::Assert(e) | StmtT::Return(Some(e)) => {
@@ -14527,7 +14550,11 @@ fn collect_array_fill_stmts(tds: &Typedefs, ss: &Stmts, out: &mut BTreeMap<Strin
     }
 }
 
-fn emit_array_fill_helpers(tds: &Typedefs, tu: &TranslationUnit) -> Option<Chunk> {
+fn emit_array_fill_helpers(
+    tds: &Typedefs,
+    tu: &TranslationUnit,
+    chunks: &[Chunk],
+) -> Option<Chunk> {
     let mut fills = BTreeMap::new();
     for decl in &tu.decls {
         match &decl.val {
@@ -14553,12 +14580,40 @@ fn emit_array_fill_helpers(tds: &Typedefs, tu: &TranslationUnit) -> Option<Chunk
             _ => {}
         }
     }
-    if fills.is_empty() {
+    // Most of these shapes are never filled (a literal passed to a `_plain`
+    // parameter, say): emit only the helpers some module names. A struct's own
+    // copies, and names qualified by another module of this translation, are
+    // not uses of these; any other qualifier may abbreviate `ArrayFill`.
+    let modules: HashSet<&str> = chunks.iter().map(|c| c.module.as_str()).collect();
+    let mut used: HashSet<&str> = HashSet::new();
+    for ch in chunks {
+        let own: HashSet<String> = defined_names(&ch.code).into_iter().collect();
+        for w in ch
+            .code
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        {
+            match w.rsplit_once('.') {
+                Some((m, n)) if !modules.contains(m) => used.insert(n),
+                None if !own.contains(w) => used.insert(w),
+                _ => false,
+            };
+        }
+    }
+    let code: Vec<String> = fills
+        .into_iter()
+        .map(|(f, (ty, pn, esize, len))| {
+            emit_fill(tds, &ty, &pn, esize, len, |p| {
+                used.contains(format!("{}_{}", f, p).as_str())
+            })
+        })
+        .filter(|c| !c.is_empty())
+        .collect();
+    if code.is_empty() {
         None
     } else {
         Some(Chunk {
             module: "ArrayFill".to_string(),
-            code: fills.into_values().collect::<Vec<_>>().join("\n"),
+            code: code.join("\n"),
             origin: None,
         })
     }
@@ -15833,9 +15888,8 @@ pub fn emit_palow(
     let mut chunks: Vec<Chunk> = structs;
     // Module name -> the interface body to put in its `.fsti`.
     let mut ifaces: HashMap<String, String> = HashMap::new();
-    if let Some(ch) = emit_array_fill_helpers(&tds, tu) {
-        chunks.push(ch);
-    }
+    // `ArrayFill` goes here, but is built at the end, once its callers exist.
+    let fill_at = chunks.len();
     chunks.extend(emit_globals(&tds, tu));
 
     // A `_type` is a hand-written F* type expression with a C name attached.
@@ -16646,6 +16700,9 @@ pub fn emit_palow(
     }
 
     let target = (!portable).then(|| target_assumption(tu));
+    if let Some(ch) = emit_array_fill_helpers(&tds, tu, &chunks) {
+        chunks.insert(fill_at, ch);
+    }
     let mut modules = into_modules(chunks, &ifaces, &decl_only, &private, target.as_deref());
     drop_unused_interfaces(&mut modules);
     for m in &mut modules {
