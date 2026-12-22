@@ -521,6 +521,9 @@ pub struct StructDefn {
     pub refines: Rc<Type>,
     pub fields: Vec<Field>,
     pub eager_unfold_pred: bool,
+    /// Pointer fields whose chain reaches `const` data: bit `k` is set when the
+    /// pointee at depth `k + 1` is `const`.
+    pub const_pointees: Vec<(Rc<str>, u32)>,
 }
 
 impl StructDefn {
@@ -656,6 +659,9 @@ pub struct FnArg {
     /// when not null, is where the cursor starts instead of the incoming
     /// `*p`.
     pub cursor_from: Option<Rc<Ident>>,
+    /// C lets the callee write the pointee: no `const` on it, whatever the
+    /// mode says (`const SP` for `typedef S *SP` is `S *const`).
+    pub c_mutable: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -933,6 +939,9 @@ pub struct TranslationUnit {
     pub little_endian: bool,
     /// `_Alignof(max_align_t)` on the target, in bytes.
     pub max_align: u64,
+    /// Functions whose body `--only-function` left out: it is checked in a
+    /// run of its own, against the contract its declaration gets there.
+    pub excluded_bodies: std::collections::BTreeSet<Rc<str>>,
     /// Whether a type in the unit has a non-default address space. Contracts
     /// do not see address spaces, so they refuse what depends on them.
     pub uses_address_spaces: bool,

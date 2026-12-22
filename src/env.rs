@@ -187,6 +187,7 @@ impl Env {
                             .with_loc(name.loc.clone()),
                         fields: vec![],
                         eager_unfold_pred: false,
+                        const_pointees: vec![],
                     });
                 }
             }

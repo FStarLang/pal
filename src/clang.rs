@@ -48,6 +48,8 @@ pub struct Ctx<'a> {
     only_functions: HashSet<String>,
     /// The bodies `--only-function` leaves out of the translation.
     excluded_bodies: Vec<Location>,
+    /// The declaration translated next is that of a body just excluded.
+    body_excluded: bool,
     interned_strs: HashSet<Rc<str>>,
     translation_unit: TranslationUnit,
     diagnostics: Diagnostics,
@@ -76,6 +78,7 @@ impl<'a> Ctx<'a> {
             compilation_database,
             only_functions,
             excluded_bodies: Vec::new(),
+            body_excluded: false,
             interned_strs: HashSet::new(),
             translation_unit: TranslationUnit {
                 main_file_names: vec![main_file_name],
@@ -84,6 +87,7 @@ impl<'a> Ctx<'a> {
                 pointer_size: 8,
                 little_endian: true,
                 max_align: 16,
+                excluded_bodies: Default::default(),
                 uses_address_spaces: false,
             },
             diagnostics: Diagnostics::empty(),
@@ -124,6 +128,7 @@ impl<'a> Ctx<'a> {
     /// `decl` with its body at `body`.
     fn exclude_function_body(&mut self, decl: Rc<SourceInfo>, body: Rc<SourceInfo>, name: &str) {
         self.excluded_bodies.push(body.location().clone());
+        self.body_excluded = true;
         self.report_diag(
             decl,
             false,
@@ -248,6 +253,11 @@ impl<'a> Ctx<'a> {
     }
 
     fn add_fn_decl(&mut self, builder: DeclBuilder) {
+        if std::mem::take(&mut self.body_excluded) {
+            self.translation_unit
+                .excluded_bodies
+                .insert(builder.name.val.clone());
+        }
         self.translation_unit.decls.push(Ast {
             loc: builder.loc,
             val: DeclT::FnDecl(FnDecl {
@@ -313,6 +323,7 @@ impl<'a> Ctx<'a> {
                 refines: builder.refines.unwrap(),
                 fields: builder.fields,
                 eager_unfold_pred: builder.eager_unfold_pred,
+                const_pointees: builder.field_consts,
             }),
         })
     }
@@ -620,6 +631,7 @@ struct DeclBuilder {
     adopts_signature: bool,
     decreases: Option<Rc<Expr>>,
     eager_unfold_pred: bool,
+    field_consts: Vec<(Rc<str>, u32)>,
     overlay: bool,
     owning: Vec<Rc<Ident>>,
 }
@@ -642,6 +654,7 @@ impl DeclBuilder {
             adopts_signature: false,
             decreases: None,
             eager_unfold_pred: false,
+            field_consts: vec![],
             overlay: false,
             owning: vec![],
         }
@@ -657,6 +670,7 @@ impl DeclBuilder {
             ty,
             mode,
             cursor_from: None,
+            c_mutable: false,
         })
     }
     fn arg_anon(&mut self, ty: Rc<Type>, mode: ParamMode) {
@@ -670,12 +684,25 @@ impl DeclBuilder {
             ty,
             mode,
             cursor_from: None,
+            c_mutable: false,
         })
     }
 
     fn cursor_from(&mut self, seed: Rc<Ident>) {
         if let Some(a) = self.args.last_mut() {
             a.cursor_from = Some(seed);
+        }
+    }
+
+    fn c_mutable(&mut self) {
+        if let Some(a) = self.args.last_mut() {
+            a.c_mutable = true;
+        }
+    }
+
+    fn field_const(&mut self, mask: u32) {
+        if let Some(f) = self.fields.last() {
+            self.field_consts.push((f.val.name().val.clone(), mask));
         }
     }
 
