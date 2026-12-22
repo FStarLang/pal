@@ -156,3 +156,18 @@ fn array_copy_maybe (#t: Type0) (t_repr: t -> bytes -> prop) (dst src: ptr)
              #(somes (Seq.slice xs 0 (SZ.v k)))
              #(Seq.slice ys (SZ.v k) (Seq.length ys));
 }
+
+(* A local a loop writes before reading: held at the loop head as a value or,
+   on the first arrival, as storage; each iteration starts from the storage. *)
+ghost fn cond_forget (w: bool) (p q: slprop)
+                     (forget: unit -> stt_ghost unit emp_inames p (fun _ -> q))
+  requires cond w p q
+  ensures  q
+{
+  if w {
+    elim_cond_true w p q;
+    forget ()
+  } else {
+    elim_cond_false w p q;
+  }
+}

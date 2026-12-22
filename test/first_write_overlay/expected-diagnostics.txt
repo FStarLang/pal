@@ -1,0 +1,4 @@
+# Expected translation diagnostic substrings
+`Func_overlay_whole`: its body is not translated: a dereference of `u`, whose ownership the contract does not state
+`Func_set_elem`: its body is not translated: an access inside union member `b` of a union that holds no value yet; store the whole union first
+`Func_set_inner_elem`: its body is not translated: an access inside union member `q` of a union that holds no value yet; store the whole union first
