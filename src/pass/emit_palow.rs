@@ -5818,6 +5818,19 @@ fn emit_let_decl(tds: &Typedefs, env: &Env, ld: &LetDecl) -> Result<String, Stri
     if params.is_empty() {
         params.push("()".to_string());
     }
+    // A `_let` has no entry state: `_old(v)` would be read as `v`.
+    let names: HashSet<String> = ld
+        .params
+        .iter()
+        .filter_map(|a| Some(a.name.as_ref()?.val.to_string()))
+        .collect();
+    if std::iter::once(&ld.body)
+        .chain(ld.requires.iter())
+        .chain(ld.ensures.iter())
+        .any(|e| old_local(e, &names, false))
+    {
+        return Err("`_old` of a parameter".to_string());
+    }
     // An slprop-valued `_let` is a name for a piece of ownership. Its body is
     // hand-written Pulse -- the model has no other way to spell one -- so this
     // is a pass-through, exactly like a `_type`.
@@ -15803,8 +15816,11 @@ pub fn emit_palow(
             if let Some(f) = fstar_type(&tds, &ld.ret_type) {
                 tds.impure_lets.insert(ld.name.val.to_string(), f);
             }
+            // As for a `_let`: `_old(v)` would be read at the argument's
+            // current value.
             if let [a] = &ld.params[..]
                 && let Some(n) = &a.name
+                && !old_local(&ld.body, &HashSet::from([n.val.to_string()]), false)
             {
                 tds.impure_bodies.insert(
                     ld.name.val.to_string(),
@@ -28051,6 +28067,17 @@ impl<'a> Body<'a> {
             .chain(extras.iter().flat_map(|x| x.iter()))
             .cloned()
             .collect();
+        // A local has no value on entry: the binders below would read
+        // `_old(t)` as `t`'s current value.
+        let locals: HashSet<String> = self
+            .slots
+            .iter()
+            .filter(|s| !self.params.contains(&s.name))
+            .map(|s| s.name.clone())
+            .collect();
+        if named.iter().any(|e| old_local(e, &locals, false)) {
+            return Err("`_old` of something other than a parameter no local shadows".to_string());
+        }
         let mut binders: Vec<String> = Vec::new();
         let mut owns: Vec<String> = Vec::new();
         let mut bound: Vec<String> = Vec::new();
@@ -30254,17 +30281,31 @@ impl<'a> Body<'a> {
                     freed_after.extend(self.consumed_freed.drain());
                 }
 
-                // Every arm has to leave the same state behind, or there is no
-                // join. The `default` arm is the one C always has, so it is
-                // the reference.
-                let (_, last) = arms.last().unwrap();
+                // Every arm that reaches the join has to leave the same state
+                // behind, or there is no join. A case that returned or
+                // diverged has no state to join, as for an `if`. The last
+                // such arm is the reference; if no arm reaches the join, all
+                // of them are compared, as an `if` whose arms both leave does.
+                let live: Vec<&BranchResult> = {
+                    let l: Vec<&BranchResult> = arms
+                        .iter()
+                        .map(|(_, a)| a)
+                        .filter(|a| !(a.returned || a.diverged))
+                        .collect();
+                    if l.is_empty() {
+                        arms.iter().map(|(_, a)| a).collect()
+                    } else {
+                        l
+                    }
+                };
+                let last = *live.last().unwrap();
                 let inits = last.inits.clone();
                 let scattered = last.scattered.clone();
                 let nested = last.nested_scatter.clone();
                 let pre = last.prescattered.clone();
                 let last_extra = last.extra_slots.clone();
                 let outs = last.out_params.clone();
-                if arms.iter().any(|(_, a)| {
+                if live.iter().any(|a| {
                     a.inits != inits
                         || a.scattered != scattered
                         || a.nested_scatter != nested
@@ -30282,13 +30323,11 @@ impl<'a> Body<'a> {
                 self.asserted_uninit = last.asserted_uninit.clone();
                 self.asserted_pieces = last.asserted_pieces.clone();
                 self.asserted_pieces.retain(|key, val| {
-                    arms.iter()
-                        .all(|(_, arm)| arm.asserted_pieces.get(key) == Some(val))
+                    live.iter()
+                        .all(|arm| arm.asserted_pieces.get(key) == Some(val))
                 });
-                self.asserted_uninit.retain(|key| {
-                    arms.iter()
-                        .all(|(_, arm)| arm.asserted_uninit.contains(key))
-                });
+                self.asserted_uninit
+                    .retain(|key| live.iter().all(|arm| arm.asserted_uninit.contains(key)));
                 self.nested_scatter = nested;
                 self.prescattered = pre;
                 for (slot, (init, scattered)) in
@@ -30298,12 +30337,16 @@ impl<'a> Body<'a> {
                     slot.scattered = scattered;
                 }
                 // As for an `if`: a slot only still holds a known function
-                // after the join if every case left the same one in it.
+                // after the join if every case that reaches it left the same
+                // one in it.
                 let holds = last.holds.clone();
                 for (i, slot) in self.slots.iter_mut().enumerate() {
-                    if arms.iter().any(|(_, a)| a.holds.get(i) != holds.get(i)) {
+                    if live.iter().any(|a| a.holds.get(i) != holds.get(i)) {
                         slot.holds_fn.clear();
                         slot.holds_block.clear();
+                    } else if let Some((f, b)) = holds.get(i) {
+                        slot.holds_fn = f.clone();
+                        slot.holds_block = b.clone();
                     }
                 }
                 self.slots.extend(last_extra);
@@ -30312,7 +30355,37 @@ impl<'a> Body<'a> {
                 // the frame at the join has to be written out. `switch` is the
                 // one statement PAL already asks the source to annotate, and
                 // that annotation is what goes in the `pure` part.
-                let join = self.frame_slprop(ensures, "a `switch`", "      ")?;
+                // With cases that leave, the slots no case writes keep their
+                // values, and the join is reached only by cases that do not
+                // return.
+                if may_exit(default_branch) || branches.iter().any(|b| may_exit(&b.body)) {
+                    let mut t = Touched::default();
+                    for b in branches.iter() {
+                        touch_stmts(&b.body, &mut t);
+                    }
+                    touch_stmts(default_branch, &mut t);
+                    self.join_written = Some(t.written);
+                }
+                let join = self.frame_slprop(ensures, "a `switch`", "      ");
+                self.join_written = None;
+                let mut join = join?;
+                let is = |p: &String| format!("{} == {}", scrut, p);
+                let gone: Vec<String> = arms
+                    .iter()
+                    .filter(|(_, a)| a.returned)
+                    .map(|(p, _)| match p.as_str() {
+                        "_" => arms
+                            .iter()
+                            .filter(|(q, _)| q != "_")
+                            .map(|(q, _)| is(q))
+                            .collect::<Vec<_>>()
+                            .join(r" \/ "),
+                        _ => format!("~({})", is(p)),
+                    })
+                    .collect();
+                if !gone.is_empty() {
+                    join = format!("{} ** pure (({}))", join, gone.join(r") /\ ("));
+                }
 
                 self.lines.push("{".to_string());
                 self.lines.push(indent(&format!("match ({}) {{", scrut)));
@@ -30332,10 +30405,8 @@ impl<'a> Body<'a> {
                 // whatever follows the `switch`.
                 let label = self.fresh("match_join");
                 self.lines.push(format!("label {}:;", label));
-                self.union_values.retain(|a, v| {
-                    arms.iter()
-                        .all(|(_, arm)| arm.union_values.get(a) == Some(v))
-                });
+                self.union_values
+                    .retain(|a, v| live.iter().all(|arm| arm.union_values.get(a) == Some(v)));
                 Ok(())
             }
             StmtT::Assert(e) => {
@@ -31496,6 +31567,18 @@ impl<'a> Body<'a> {
                     ensures,
                     ..
                 } if !ensures.is_empty() && (may_exit(then_branch) || may_exit(else_branch)) => {
+                    let outer = std::mem::replace(&mut self.early_exit, true);
+                    self.env.push_stmt(s);
+                    let r = self.stmt(s);
+                    self.early_exit = outer;
+                    r?;
+                }
+                // The same for a `switch` with an `_ensures` some of whose cases leave.
+                StmtT::Match {
+                    branches,
+                    default_branch,
+                    ..
+                } if may_exit(default_branch) || branches.iter().any(|b| may_exit(&b.body)) => {
                     let outer = std::mem::replace(&mut self.early_exit, true);
                     self.env.push_stmt(s);
                     let r = self.stmt(s);
@@ -33410,6 +33493,36 @@ fn compares_only(e: &Expr, v: &str) -> bool {
             .iter()
             .all(|x| is_v(x) || !old_mentions(x, &names, true)),
         _ => !old_mentions(e, &names, true),
+    }
+}
+
+/// Whether an `_old` in `e` reads one of `locals` (`under` one already). An
+/// index is read where the clause is, as in `_old(p[i])`.
+fn old_local(e: &Expr, locals: &HashSet<String>, under: bool) -> bool {
+    let m = |a: &Expr| old_local(a, locals, under);
+    match &e.val {
+        ExprT::Var(id) => under && locals.contains(&*id.val),
+        ExprT::Old(a) => old_local(a, locals, true),
+        ExprT::Index(a, i) => m(a) || old_local(i, locals, false),
+        ExprT::UnOp(_, a)
+        | ExprT::Cast(a, _)
+        | ExprT::Deref(a)
+        | ExprT::Member(a, _)
+        | ExprT::VAttr(_, a) => m(a),
+        ExprT::Forall(x, _, _, a) | ExprT::Exists(x, _, _, a) => {
+            let mut inner = locals.clone();
+            inner.remove(&*x.val);
+            old_local(a, &inner, under)
+        }
+        ExprT::BinOp(_, a, b) => m(a) || m(b),
+        ExprT::Cond(a, b, c) => m(a) || m(b) || m(c),
+        ExprT::FnCall(_, args) => args.iter().any(|a| m(a)),
+        ExprT::InlinePulse(code, _) => code.tokens.iter().any(|t| match t {
+            InlinePulseToken::RValueAntiquot { expr, .. }
+            | InlinePulseToken::LValueAntiquot { expr, .. } => m(expr),
+            _ => false,
+        }),
+        _ => false,
     }
 }
 

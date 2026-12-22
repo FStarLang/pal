@@ -1,0 +1,7 @@
+`Func_in_switch`: its body is not translated: `_old` of something other than a parameter
+`Func_in_invariant`: its body is not translated: `_old` of something other than a parameter
+`Func_in_label`: its body is not translated: `_old` of something other than a parameter
+`Func_in_inline`: its body is not translated: `_old` of something other than a parameter
+unsupported case range
+`Func_in_let`: its body is not translated: a function call in a contract: `prevv(t)`
+`Func_in_letimpure`: its body is not translated: `li` of `t`, which carries no matching `_refine_value`
