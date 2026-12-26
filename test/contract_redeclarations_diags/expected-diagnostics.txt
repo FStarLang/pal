@@ -1,0 +1,12 @@
+# Expected translation diagnostic substrings
+definition of fwd has specifications, but its declaration does not; callers that see only the declaration
+declaration and definition of answer have differing specifications
+an annotation after the definition is dropped
+`*p` is read before it is written
+declaration and definition of narrow have differing specifications
+declaration and definition of m1 have differing specifications
+declaration and definition of m2 have differing specifications
+declaration and definition of m3 have differing specifications
+declaration and definition of m4 have differing specifications
+declaration and definition of m5 have differing specifications
+multiple declarations of cm have differing specifications
