@@ -3590,7 +3590,10 @@ impl<'a> Spec<'a> {
             }
             ExprT::Old(inner) => self.prop(inner, When::Old),
             ExprT::Unchanged(lv) => self.unchanged(lv, w),
-            ExprT::InlinePulse(code, _) => flatten_fragment(&self.inline_pulse(code, w)?),
+            ExprT::InlinePulse(code, _) => Ok(format!(
+                "( {} )",
+                flatten_fragment(&self.inline_pulse(code, w)?)?
+            )),
             // `_live(x)` says the storage exists. A loop invariant restates the
             // whole ownership frame anyway, so by the time this is read the
             // claim has already been made and there is nothing left to say.
@@ -5683,7 +5686,7 @@ impl<'a> Spec<'a> {
             // slprop is ownership, not a proposition, and it goes into the
             // `requires` and `ensures` clauses directly rather than under a
             // `pure`.
-            ExprT::InlinePulse(code, _) => self.inline_pulse(code, w),
+            ExprT::InlinePulse(code, _) => Ok(format!("( {} )", self.inline_pulse(code, w)?)),
             // A `_letimpure` accessor is not a function that can be called in
             // a specification -- it is impure, which is the whole reason it
             // exists. What it denotes, though, is a ghost value the contract
@@ -23327,7 +23330,10 @@ impl<'a> Body<'a> {
             ExprT::Old(inner) if self.old_param(inner).is_none() => {
                 Err("`_old` of something other than a parameter no local shadows".to_string())
             }
-            ExprT::InlinePulse(code, _) => flatten_fragment(&self.inline_pulse(code)?),
+            ExprT::InlinePulse(code, _) => Ok(format!(
+                "( {} )",
+                flatten_fragment(&self.inline_pulse(code)?)?
+            )),
             ExprT::UnOp(UnOp::Not, inner) => Ok(format!("(~({}))", self.prop(inner)?)),
             // An assertion translates by *emitting* the loads its operands
             // need, which is exactly what a quantifier body cannot do: a load

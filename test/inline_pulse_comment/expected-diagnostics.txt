@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+inline Pulse whose F* comments `(*` and `*)` do not balance
