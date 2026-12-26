@@ -6045,6 +6045,14 @@ fn emit_pure_fn(
     // exactly as safe as the existing translator's treatment: the contract is
     // all a caller may rely on either way.
     let Some(value) = value else {
+        // `_pure` allows reads, so refuse a parameter the function may read
+        // memory through. Reads of globals or through integers are not ruled out.
+        if !decl.args.iter().all(|a| pointer_free(tds, &a.ty)) {
+            return Err(
+                "it has no body here, and a parameter is not a scalar or a pointer-free struct"
+                    .to_string(),
+            );
+        }
         return Ok(format!(
             "assume val func_{} {} : {}\n\n",
             decl.name.val,
@@ -6060,6 +6068,22 @@ fn emit_pure_fn(
         ty,
         value
     ))
+}
+
+/// Whether a value of this type holds no pointer: a scalar, or a struct or
+/// array of them.
+fn pointer_free(tds: &Typedefs, ty: &Type) -> bool {
+    match &peel(tds, ty).val {
+        TypeT::Bool | TypeT::Int { .. } | TypeT::Float { .. } | TypeT::SizeT | TypeT::PtrdiffT => {
+            true
+        }
+        TypeT::FixedArray(t, _) => pointer_free(tds, t),
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => tds
+            .structs
+            .get(&*n.val)
+            .is_some_and(|si| si.fields.iter().all(|f| pointer_free(tds, &f.ty))),
+        _ => false,
+    }
 }
 
 /// The body of a `_pure` function, as a single F* term.
