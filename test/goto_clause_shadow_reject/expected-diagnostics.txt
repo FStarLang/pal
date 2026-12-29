@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+goto_clause_shadow_reject.c:8: a `goto out` from a scope declaring `k`, which the label's `_ensures` names: rename the local
