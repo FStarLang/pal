@@ -15015,6 +15015,8 @@ struct Touched {
     indirect_calls: bool,
     /// Whether the body has a `_ghost_stmt`, whose writes C does not make.
     model_writes: bool,
+    /// The objects a `memset` writes.
+    cleared: HashSet<String>,
     /// The ghost steps that stand inside an expression, `(_ghost_stmt(S), e)`.
     ghost_steps: Vec<Rc<InlinePulseCode>>,
 }
@@ -15218,7 +15220,10 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         | ExprT::MallocFlex(_, x)
         | ExprT::CallocFlex(_, x)
         | ExprT::Free(x) => go(x),
-        ExprT::MemsetZero(_, x) | ExprT::MemsetFill(_, x, _) => touch_reaching(x, t),
+        ExprT::MemsetZero(_, x) | ExprT::MemsetFill(_, x, _) => {
+            t.cleared.extend(lvalue_base(x));
+            touch_reaching(x, t);
+        }
         ExprT::GhostSeq(code, x) => {
             spliced_addresses(code, &mut t.addressed);
             t.ghost_steps.push(code.clone());
@@ -15269,6 +15274,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
             touch_expr(c, t);
         }
         ExprT::Memset(_, a, b, c) => {
+            t.cleared.extend(lvalue_base(a));
             touch_reaching(a, t);
             touch_expr(b, t);
             touch_expr(c, t);
@@ -17603,6 +17609,38 @@ struct ArrayBlock {
     written: bool,
 }
 
+/// A label translated as one Pulse labelled block (`label_block`): its Pulse
+/// label, the number of slots live when the block began, and the state each
+/// path brings to it.
+#[derive(Clone)]
+struct LabelJoin {
+    pulse: String,
+    mark: usize,
+    arrivals: Vec<Arrival>,
+}
+
+#[derive(Clone)]
+struct Arrival {
+    slots: Vec<Slot>,
+    out_params: Vec<String>,
+    union_values: HashMap<String, String>,
+}
+
+impl Arrival {
+    fn agrees(&self, other: &Arrival) -> bool {
+        let mut outs = (self.out_params.clone(), other.out_params.clone());
+        outs.0.sort();
+        outs.1.sort();
+        outs.0 == outs.1
+            && self.slots.len() == other.slots.len()
+            && self
+                .slots
+                .iter()
+                .zip(&other.slots)
+                .all(|(a, b)| a.addr == b.addr && a.init == b.init)
+    }
+}
+
 /// What one arm of an `if` produced: its statements, and the state it leaves
 /// the enclosing scope in.
 struct BranchResult {
@@ -17994,10 +18032,17 @@ struct Body<'a> {
     /// when control reaches it. A `goto` is translated by translating its
     /// label's continuation there and then: Pulse has no jump, and every path
     /// to a label has to be typed on its own anyway.
-    /// The fourth component lists the names the continuation mentions that
-    /// a scope nested in the labelled block also declares, each with how many
-    /// slots bore it when the block began.
-    gotos: Vec<(String, Vec<Rc<Stmt>>, Rc<Exprs>, Vec<(String, usize)>)>,
+    /// The fourth component lists the names the continuation or the label's
+    /// `_ensures` mentions that a scope nested in the labelled block also
+    /// declares, each with how many slots bore it when the block began; the
+    /// fifth is set for a label that is one join (`label_block`).
+    gotos: Vec<(
+        String,
+        Vec<Rc<Stmt>>,
+        Rc<Exprs>,
+        Vec<(String, usize)>,
+        Option<LabelJoin>,
+    )>,
     /// Whether a loop encloses the statement being translated, so `break` and
     /// `continue` have something to leave.
     in_loop: bool,
@@ -18082,15 +18127,18 @@ struct Body<'a> {
     /// The ghost flag a `break` out of the innermost enclosing loop sets,
     /// when that loop has a `_requires`; see `loop_`.
     break_flag: Option<String>,
+    /// Whether an enclosing loop holds a ghost `break` flag or mirrors.
+    ghost_loop: bool,
     /// The `break` flags of all enclosing loops, which an early `return` frees.
     loop_flags: Vec<String>,
     /// The slots the last `frame` gave a binder to, in order.
     frame_slots: Vec<String>,
-    /// While framing the join of an `if` with a pure `_ensures` or of a
-    /// `switch`: the names its arms may write, and the names they may change
-    /// an object through (`Touched::through`; `None` when that is not known).
-    /// Every other slot, and the pointee of every other parameter, keeps the
-    /// value it holds before, bound by a `with`.
+    /// While framing the join of an `if` with a pure `_ensures`, of a
+    /// `switch` or of a label (`label_block`): the names its arms may write,
+    /// and the names they may change an object through (`Touched::through`;
+    /// `None` when that is not known). Every other slot, and the pointee of
+    /// every other parameter, keeps the value it holds before, bound by a
+    /// `with`.
     join_written: Option<(HashSet<String>, Option<HashSet<String>>)>,
     /// Whether every join keeps main's frame, because the model may hold a
     /// value C does not: the function makes a call (a contract may leave out
@@ -18273,6 +18321,33 @@ fn has_break(body: &Stmts) -> bool {
         }
     }
     body.iter().any(|s| in_stmt(s))
+}
+
+/// How many `goto`s to `label` this statement list contains.
+fn goto_count(body: &Stmts, label: &str) -> usize {
+    body.iter()
+        .map(|s| match &s.val {
+            StmtT::Goto(l) => usize::from(*l.val == *label),
+            StmtT::If {
+                then_branch,
+                else_branch,
+                ..
+            } => goto_count(then_branch, label) + goto_count(else_branch, label),
+            StmtT::Match {
+                branches,
+                default_branch,
+                ..
+            } => {
+                branches
+                    .iter()
+                    .map(|b| goto_count(&b.body, label))
+                    .sum::<usize>()
+                    + goto_count(default_branch, label)
+            }
+            StmtT::While { body, .. } | StmtT::GotoBlock { body, .. } => goto_count(body, label),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Whether this statement list contains a loop of its own.
@@ -28832,7 +28907,10 @@ impl<'a> Body<'a> {
         let mut maybes: HashSet<String> = HashSet::new();
         for s in &self.slots {
             if s.global && s.array.is_some() {
-                let b = format!("inv_{}", s.name);
+                let b = locals
+                    .get(&s.name)
+                    .cloned()
+                    .unwrap_or_else(|| format!("inv_{}", s.name));
                 pointees.insert(s.name.clone(), (Some(b.clone()), Some(b)));
                 arrays.insert(s.name.clone());
             } else if s.array.is_some()
@@ -28889,7 +28967,8 @@ impl<'a> Body<'a> {
                 continue;
             }
             // Nor can the arms change a pointee they change nothing through:
-            // neither its parameter nor a local pointer.
+            // neither its parameter nor a local pointer. A cursor's ownership
+            // is not in this form before its seed is tested.
             if let Some((_, Some(m))) = &self.join_written
                 && o.own.is_none()
                 && !m.contains(&o.base)
@@ -28897,6 +28976,7 @@ impl<'a> Body<'a> {
                     .slots
                     .iter()
                     .any(|s| s.palow_ty == "ptr" && m.contains(&s.name))
+                && !self.seeds.values().any(|c| *c == o.base)
             {
                 let v = self.fresh("join");
                 let held = format!("{}{}", o.pre, v);
@@ -29385,6 +29465,8 @@ impl<'a> Body<'a> {
         let was_loop = self.in_loop;
         self.in_loop = true;
         let outer_flag = std::mem::replace(&mut self.break_flag, flag.clone());
+        let outer_ghost = self.ghost_loop;
+        self.ghost_loop |= flag.is_some() || !mirrors.is_empty();
         let flags_mark = self.loop_flags.len();
         self.loop_flags.extend(flag.clone());
         let was_mark = self.loop_mark.replace(self.slots.len());
@@ -29485,6 +29567,7 @@ impl<'a> Body<'a> {
         self.tail_branch = was_tail_branch;
         self.in_loop = was_loop;
         self.break_flag = outer_flag;
+        self.ghost_loop = outer_ghost;
         self.loop_flags.truncate(flags_mark);
         self.loop_mark = was_mark;
         self.loop_storage = outer_storage;
@@ -32456,6 +32539,17 @@ impl<'a> Body<'a> {
                     ensures,
                 } => {
                     let cont: Vec<Rc<Stmt>> = stmts[i + 1..].to_vec();
+                    if ensures.iter().any(|e| !live_only(e)) && goto_count(body, &label.val) > 1 {
+                        let saved = self.clone();
+                        if self
+                            .label_block(body, label, ensures, &cont, &s.loc)
+                            .is_ok()
+                            && let Ok(v) = self.rest(&cont)
+                        {
+                            return Ok(v);
+                        }
+                        *self = saved;
+                    }
                     let text: String = cont.iter().map(|s| format!("{}\n", s.val)).collect();
                     let mut inner = Vec::new();
                     nested_decl_names(body, false, &mut inner);
@@ -32463,14 +32557,16 @@ impl<'a> Body<'a> {
                     inner.dedup();
                     let shadowed = inner
                         .into_iter()
-                        .filter(|n| mentions_ident(&text, n))
+                        .filter(|n| {
+                            mentions_ident(&text, n) || ensures.iter().any(|e| clause_names(e, n))
+                        })
                         .map(|n| {
                             let k = self.slots.iter().filter(|s| s.name == n).count();
                             (n, k)
                         })
                         .collect();
                     self.gotos
-                        .push((label.val.to_string(), cont, ensures.clone(), shadowed));
+                        .push((label.val.to_string(), cont, ensures.clone(), shadowed, None));
                     let mut seq = body.to_vec();
                     seq.push(StmtT::Goto(label.clone()).with_loc(s.loc.clone()));
                     let r = self.rest(&seq);
@@ -32481,23 +32577,34 @@ impl<'a> Body<'a> {
                     let Some(at) = self
                         .gotos
                         .iter()
-                        .rposition(|(n, _, _, _)| *n == label.val.to_string())
+                        .rposition(|(n, ..)| *n == label.val.to_string())
                     else {
                         return Err(format!(
                             "a `goto {}`, whose label is not in scope",
                             label.val
                         ));
                     };
-                    let (_, cont, ensures, shadowed) = self.gotos[at].clone();
+                    if self.gotos[at].4.is_some() {
+                        return self.jump(at);
+                    }
+                    let (_, cont, ensures, shadowed, _) = self.gotos[at].clone();
                     // The continuation is translated here, where a local of
                     // the scope the `goto` leaves is still bound. A name it
                     // mentions must mean what it means at the label, not
                     // that local.
                     for (n, k) in shadowed.iter() {
                         if self.slots.iter().filter(|s| s.name == *n).count() > *k {
+                            let in_cont =
+                                cont.iter().any(|s| mentions_ident(&s.val.to_string(), n));
                             return Err(format!(
-                                "a `goto {}` from a scope declaring `{}`, which the code after the label names: rename the local",
-                                label.val, n
+                                "a `goto {}` from a scope declaring `{}`, which {}: rename the local",
+                                label.val,
+                                n,
+                                if in_cont {
+                                    "the code after the label names"
+                                } else {
+                                    "the label's `_ensures` names"
+                                }
                             ));
                         }
                     }
@@ -32514,10 +32621,14 @@ impl<'a> Body<'a> {
                     // Labels inside the one being jumped to are out of scope
                     // at its continuation, and so is the label itself: a
                     // `goto` backwards would be a loop, which this is not.
+                    // An enclosing join keeps the paths this copy brings it.
                     let inner = self.gotos[..at].to_vec();
                     let outer = std::mem::replace(&mut self.gotos, inner);
                     let r = self.rest(&cont);
-                    self.gotos = outer;
+                    let inner = std::mem::replace(&mut self.gotos, outer);
+                    for (g, i) in self.gotos.iter_mut().zip(inner).take(at) {
+                        g.4 = i.4;
+                    }
                     return r;
                 }
                 _ => {
@@ -32543,6 +32654,185 @@ impl<'a> Body<'a> {
     /// with an `_ensures` join, nothing after the exit is in the same block.
     fn returns_early(&self) -> bool {
         self.in_loop || self.early_exit
+    }
+
+    /// A labelled block whose label is one join: `{ body } ensures F label L:;`,
+    /// with each `goto` to the label (and the end of the body) a Pulse `goto`
+    /// (`jump`). `F` binds what the paths may change afresh, keeps the rest at
+    /// its value, and states the label's clause. The caller then translates
+    /// the code after the label once. `Err` means the copies are kept.
+    fn label_block(
+        &mut self,
+        body: &Stmts,
+        label: &Rc<Ident>,
+        ensures: &Rc<Exprs>,
+        cont: &[Rc<Stmt>],
+        loc: &Rc<SourceInfo>,
+    ) -> Result<(), String> {
+        // A local of the block's own scope is in scope at the label, but the
+        // clause and the code after it, and after each enclosing label, are
+        // read where the block has ended.
+        let scopes: Vec<(&[Rc<Stmt>], &Rc<Exprs>)> = self
+            .gotos
+            .iter()
+            .map(|g| (&g.1[..], &g.2))
+            .chain([(cont, ensures)])
+            .collect();
+        let text: String = scopes
+            .iter()
+            .flat_map(|(c, _)| c.iter().map(|s| format!("{}\n", s.val)))
+            .collect();
+        let mut declared = Vec::new();
+        scope_decl_names(body, &mut declared);
+        if declared.iter().any(|n| {
+            mentions_ident(&text, n)
+                || scopes
+                    .iter()
+                    .any(|(_, es)| es.iter().any(|e| clause_names(e, n)))
+        }) || self.owned.iter().any(|o| self.consumed.contains(&o.base))
+            || self.spliced_own
+            || ensures.iter().any(|e| refine_states_own(self.tds, e))
+            || self.guarded.iter().any(|p| {
+                !self.null_outs.contains_key(p) && self.fixed_nullable.iter().all(|(n, _)| n != p)
+            })
+        {
+            return Err("a label the join cannot describe".to_string());
+        }
+        let mut t = Touched {
+            aliases: self.aliases.clone(),
+            ..Touched::default()
+        };
+        touch_stmts(body, &mut t);
+        let calls = !t.calls.is_empty() || t.indirect_calls;
+        let pointers = self
+            .slots
+            .iter()
+            .any(|s| s.palow_ty == "ptr" && s.array.is_none() && t.vars.contains(&s.name));
+        // A callee need not state the length of an array it is handed, which
+        // the frame's binder for the array carries in its type.
+        if calls
+            && self
+                .slots
+                .iter()
+                .any(|s| s.array.is_some() && (s.global || t.vars.contains(&s.name)))
+        {
+            return Err("a label whose paths may hand an array to a call".to_string());
+        }
+        let pulse = self.fresh(&format!("label_{}", label.val));
+        let join = LabelJoin {
+            pulse: pulse.clone(),
+            mark: self.slots.len(),
+            arrivals: Vec::new(),
+        };
+        let entry_env = self.env.clone();
+        let outer_lines = std::mem::take(&mut self.lines);
+        let outer_exit = std::mem::replace(&mut self.early_exit, true);
+        self.gotos.push((
+            label.val.to_string(),
+            Vec::new(),
+            ensures.clone(),
+            Vec::new(),
+            Some(join),
+        ));
+        let mut seq = body.to_vec();
+        seq.push(StmtT::Goto(label.clone()).with_loc(loc.clone()));
+        let r = self.rest(&seq);
+        let arrivals = self
+            .gotos
+            .pop()
+            .and_then(|g| g.4)
+            .map(|j| j.arrivals)
+            .unwrap_or_default();
+        self.early_exit = outer_exit;
+        self.env = entry_env;
+        let body_lines = std::mem::replace(&mut self.lines, outer_lines);
+        r?;
+        let Some(first) = arrivals.first() else {
+            return Err("a label no path reaches".to_string());
+        };
+        // What a slot or union is known to hold survives only where every
+        // path agrees; which function or block a slot holds is not checked by
+        // Pulse, and the rest would be taken from the last path.
+        let mut slots = first.slots.clone();
+        for a in &arrivals[1..] {
+            for (s, o) in slots.iter_mut().zip(&a.slots) {
+                if s.holds_fn != o.holds_fn || s.holds_block != o.holds_block {
+                    s.holds_fn.clear();
+                    s.holds_block.clear();
+                }
+                if s.array_value != o.array_value {
+                    s.array_value = None;
+                }
+            }
+        }
+        self.slots = slots;
+        self.out_params = first.out_params.clone();
+        self.union_values = first.union_values.clone();
+        self.union_values
+            .retain(|k, v| arrivals.iter().all(|a| a.union_values.get(k) == Some(v)));
+        self.active.clear();
+        self.diverged = false;
+        // What a path may change: a slot it writes, also through an alias; a
+        // local whose address is taken, if it names it, calls or uses a
+        // pointer; a global, if it calls; a pointee, if it names it; an array
+        // it clears.
+        let mut written = t.written.clone();
+        for s in self.slots.iter() {
+            let base = s.name.strip_prefix('*').unwrap_or(&s.name);
+            if (s.global && calls)
+                || (self.addressed_locals.contains(&s.name)
+                    && (calls || pointers || t.vars.contains(&s.name)))
+                || (base != s.name && t.vars.contains(base))
+                || (s.array.is_some() && t.cleared.contains(&s.name))
+            {
+                written.insert(s.name.clone());
+            }
+        }
+        // A pointee is kept where no path names its parameter, calls, or uses a
+        // pointer: `frame` then pins it as it does at an `if` whose arms
+        // change nothing through it.
+        let names = (!calls && !pointers).then(|| t.vars.clone());
+        self.join_written = Some((written, names));
+        let frame = self.frame_slprop(ensures, "a label", "      ");
+        self.join_written = None;
+        let frame = frame?;
+        self.lines.push("{".to_string());
+        self.lines.extend(body_lines.iter().map(|l| indent(l)));
+        self.lines.push("}".to_string());
+        self.lines.push(format!("ensures ({})", frame));
+        self.lines.push(format!("label {}:;", pulse));
+        Ok(())
+    }
+
+    /// A `goto` to a joined label: give back the block's locals, record the
+    /// state this path brings, and jump. `Err` (the label keeps its copies)
+    /// where the paths disagree or hold what the frame does not describe.
+    fn jump(&mut self, at: usize) -> Result<bool, String> {
+        let close = std::mem::take(&mut self.pending_close);
+        self.lines.extend(close);
+        self.close_own();
+        let mark = self.gotos[at].4.as_ref().map_or(0, |j| j.mark);
+        if self.blocks.iter().any(|b| !b.freed)
+            || self.ghost_loop
+            || !self.seeded.is_empty()
+            || !self.asserted_pieces.is_empty()
+        {
+            return Err("a `goto` holding what the label's frame does not describe".to_string());
+        }
+        self.release_from(mark);
+        let arrival = Arrival {
+            slots: self.slots[..mark].to_vec(),
+            out_params: self.out_params.clone(),
+            union_values: self.union_values.clone(),
+        };
+        let join = self.gotos[at].4.as_mut().expect("a joined label");
+        if join.arrivals.first().is_some_and(|f| !f.agrees(&arrival)) {
+            return Err("paths that reach a label with different state".to_string());
+        }
+        self.lines.push(format!("goto {};", join.pulse));
+        join.arrivals.push(arrival);
+        self.diverged = true;
+        Ok(false)
     }
 
     fn free_loop_flags(&mut self) {
@@ -34774,6 +35064,33 @@ fn nested_decl_names(body: &Stmts, nested: bool, out: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// The locals `body` declares in its own scope, which a labelled block's body
+/// shares with the statements around it.
+fn scope_decl_names(body: &Stmts, out: &mut Vec<String>) {
+    for s in body.iter() {
+        match &s.val {
+            StmtT::Decl(n, _) | StmtT::Let(n, _, _) | StmtT::DeclStackArray { name: n, .. } => {
+                out.push(n.val.to_string())
+            }
+            StmtT::GotoBlock { body, .. } => scope_decl_names(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Whether the clause `e` reads the variable `n`. A field named `n` does not
+/// count; a spliced Pulse fragment may name it in its text, so there the
+/// search is textual.
+fn clause_names(e: &Expr, n: &str) -> bool {
+    let text = e.to_string();
+    if text.contains("_inline_pulse(") {
+        return mentions_ident(&text, n);
+    }
+    let mut t = Touched::default();
+    touch_expr(e, &mut t);
+    t.vars.contains(n)
 }
 
 fn mentions_ident(t: &str, id: &str) -> bool {
@@ -37160,6 +37477,7 @@ fn emit_body(
         mirrors: HashMap::new(),
         mirror_reads: false,
         break_flag: None,
+        ghost_loop: false,
         loop_flags: Vec::new(),
         frame_slots: Vec::new(),
         join_written: None,
