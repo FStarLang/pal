@@ -14980,6 +14980,9 @@ struct Touched {
     /// access the storage of `g`, although the address still escapes.
     inferring_globals: bool,
     address_args: Option<Rc<HashMap<String, HashSet<usize>>>>,
+    /// When set, the read-only parameters of each function: a pointer passed
+    /// for any other parameter also goes to `through`.
+    const_params: Option<Rc<HashMap<String, Vec<bool>>>>,
     vars: HashSet<String>,
     calls: HashSet<String>,
     /// The functions whose address is taken. Only these need a `__fp`
@@ -15183,6 +15186,22 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
                     && touch_address_value(a, t)
                 {
                     continue;
+                }
+                if let Some(m) = &t.const_params {
+                    let fixed = m
+                        .get(&*n.val)
+                        .is_some_and(|consts| consts.get(i) == Some(&true));
+                    let mut p = strip_casts(a);
+                    if let (true, ExprT::Ref(x)) = (fixed, &p.val) {
+                        touch_expr(x, t);
+                        continue;
+                    }
+                    while let ExprT::BinOp(BinOp::Add | BinOp::Sub, x, _) = &p.val {
+                        p = strip_casts(x);
+                    }
+                    if !fixed {
+                        t.through.extend(lvalue_name(p));
+                    }
                 }
                 touch_expr(a, t);
             }
@@ -17584,6 +17603,8 @@ enum Scattering {
 struct ArrayBlock {
     /// The element count, as a `SizeT.t` term.
     n: String,
+    /// The element's F* type.
+    fty: String,
     /// The element size, as a `SizeT.t` literal.
     esize: String,
     /// The whole block's size in bytes, as a `SizeT.t` term.
@@ -17601,6 +17622,9 @@ struct ArrayBlock {
     /// Whether a cell has been written in the uninitialised view, so that
     /// what the allocator promised is no longer what the block holds.
     written: bool,
+    /// The cells that may hold a value, while each is known by a constant
+    /// index; `None` once any cell may.
+    cells: Option<BTreeSet<u64>>,
 }
 
 /// What one arm of an `if` produced: its statements, and the state it leaves
@@ -19746,6 +19770,7 @@ impl<'a> Body<'a> {
                         format!("({} +! ({}sz `SizeT.mul` {}))", a, esize, i)
                     });
                 }
+                self.holds_value(base, Some(idx))?;
                 let mark = self.pending_close.len();
                 let f = self.focus_elem(base, Some(idx), false, false)?;
                 self.lines.extend(f.open_read.iter().cloned());
@@ -21683,21 +21708,29 @@ impl<'a> Body<'a> {
         // focus would be applied to the array itself.
         if let ExprT::Deref(inner) = &strip_vattr(base).val
             && let ExprT::Var(v) = &strip_vattr(inner).val
-            && (self.arrays.contains_key(&v.val.to_string()) || self.walk_owner(&v.val).is_some())
+            && (self.arrays.contains_key(&v.val.to_string())
+                || self.walk_owner(&v.val).is_some()
+                || self.array_block(inner).is_some())
         {
             let inner = inner.clone();
+            self.holds_value(&inner, None)?;
             let f = self.focus_elem(&inner, None, false, false)?;
             // The element has to be *opened* as well as focused: a block whose
             // elements may be uninitialised is owned at the `maybe` view, and
             // a field of one cannot be reached until the element has been
             // turned into a value of its type. Dropping these was how a field
             // of a `calloc`ed struct came out as a focus with nothing under it.
-            self.lines.extend(if writing {
-                f.open_write.clone()
-            } else {
-                f.open_read.clone()
-            });
+            // A write opens it the same way as a read: only a field of the
+            // element changes, so the element has to hold a value already, and
+            // `open_write` is for replacing it whole.
+            self.lines.extend(f.open_read);
             return Ok((f.at, f.close_read, f.close_write));
+        }
+        // `(p + i)->f` on an allocated block is `p[i].f`.
+        if let ExprT::Deref(inner) = &strip_vattr(base).val
+            && let Some(cell) = self.block_cell(inner)
+        {
+            return self.base_addr(&cell, writing);
         }
         // An entry of a constant table is static storage nobody owns, so
         // a read share of it is acquired for the access and dropped after.
@@ -21712,6 +21745,7 @@ impl<'a> Body<'a> {
         if let ExprT::Index(arr, idx) = &strip_vattr(base).val
             && self.is_array_place(arr)
         {
+            self.holds_value(arr, Some(idx))?;
             let mark = self.lines.len();
             let f = self.focus_elem(arr, Some(idx), false, true)?;
             // An element `$unfold-uninit` already opened stays open: the
@@ -21722,14 +21756,121 @@ impl<'a> Body<'a> {
                 self.lines.truncate(mark);
                 return Ok((f.at, Vec::new(), Vec::new()));
             }
-            self.lines.extend(if writing {
-                f.open_write.clone()
-            } else {
-                f.open_read.clone()
-            });
+            self.lines.extend(f.open_read);
             return Ok((f.at, f.close_read, f.close_write));
         }
         Ok((self.addr(base)?, Vec::new(), Vec::new()))
+    }
+
+    /// The allocated array block an expression names, as an index into
+    /// `blocks`.
+    fn array_block(&self, e: &Expr) -> Option<usize> {
+        let v = self.array_alias(&self.block_name(e)?);
+        self.blocks
+            .iter()
+            .position(|b| b.var == v && b.checked && !b.freed && b.array.is_some())
+    }
+
+    /// The element of an allocated array block a pointer expression points
+    /// at, `p` or `p + i`, written as a subscript.
+    fn block_cell(&self, p: &Expr) -> Option<Rc<Expr>> {
+        let p = strip_casts(p);
+        let (arr, idx) = match &p.val {
+            ExprT::BinOp(BinOp::Add, a, b) => match self.array_block(strip_casts(a)) {
+                Some(_) => (Rc::new(strip_casts(a).clone()), b.clone()),
+                None => (Rc::new(strip_casts(b).clone()), a.clone()),
+            },
+            _ => {
+                let zero = Rc::new(BigInt::from(0));
+                let ty = TypeT::SizeT.with_loc(p.loc.clone());
+                (
+                    Rc::new(p.clone()),
+                    ExprT::IntLit(zero, ty).with_loc(p.loc.clone()),
+                )
+            }
+        };
+        self.array_block(&arr)?;
+        Some(ExprT::Index(arr, idx).with_loc(p.loc.clone()))
+    }
+
+    /// An access to part of an element needs the whole element to hold a
+    /// value. Refuse one to an element of a `malloc`ed block that nothing has
+    /// stored to.
+    fn holds_value(&self, arr: &Expr, idx: Option<&Expr>) -> Result<(), String> {
+        let Some(b) = self.array_block(arr).map(|i| &self.blocks[i]) else {
+            return Ok(());
+        };
+        let Some(ArrayBlock {
+            filled: false,
+            cells: Some(cells),
+            ..
+        }) = &b.array
+        else {
+            return Ok(());
+        };
+        let k = match idx {
+            None => Some(0),
+            Some(e) => const_index(&strip_casts(e).val),
+        };
+        if self.ghost_names.contains(&b.var)
+            || match k {
+                Some(k) => cells.contains(&k),
+                None => !cells.is_empty(),
+            }
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "an access to part of an element of `{}` that holds no value yet; store the whole \
+             element first{}",
+            b.var,
+            if b.fill == "zeroed" {
+                " (`calloc` gives a value only to elements made of integers, `_Bool`s, and \
+                 arrays and structs of them)"
+                    .to_string()
+            } else {
+                format!(", or allocate `{}` with `calloc`", b.var)
+            }
+        ))
+    }
+
+    /// Record that a store, or a callee that may store, reaches `e`: the
+    /// elements of the array it is in are no longer the ones the array was
+    /// initialised with.
+    fn note_elem_write(&mut self, e: &Expr) {
+        let e = strip_casts(e);
+        if let Some(p) = self.unalias(e) {
+            return self.note_elem_write(&p);
+        }
+        match &e.val {
+            ExprT::Ref(x) | ExprT::Member(x, _) => self.note_elem_write(x),
+            ExprT::Deref(x) | ExprT::Index(x, _) => {
+                let cell = self.block_cell(x);
+                let arr = match cell.as_ref().map(|c| &c.val) {
+                    Some(ExprT::Index(a, _)) => a.clone(),
+                    _ => x.clone(),
+                };
+                if let Some(i) = self.array_block(&arr) {
+                    if let Some(a) = self.blocks[i].array.as_mut() {
+                        a.written = true;
+                    }
+                } else if let ExprT::Ref(y) = &strip_casts(x).val {
+                    self.note_elem_write(y);
+                } else if self
+                    .ty_of(x)
+                    .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::FixedArray(..)))
+                {
+                    if let Some(v) = lvalue_name(x) {
+                        let v = self.array_alias(&v);
+                        if let Some(s) = self.slots.iter_mut().rev().find(|s| s.name == v) {
+                            s.array_value = None;
+                        }
+                    }
+                    self.note_elem_write(x);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Whether this expression names an array whose elements the body can
@@ -22727,9 +22868,16 @@ impl<'a> Body<'a> {
             s.array_value = None;
         }
         if writing && maybe {
+            let k = i.strip_suffix("sz").and_then(|d| d.parse::<u64>().ok());
             for b in self.blocks.iter_mut().filter(|b| b.tmp == arr && !b.freed) {
                 if let Some(a) = b.array.as_mut() {
                     a.written = true;
+                    match (k, &mut a.cells) {
+                        (Some(k), Some(cells)) => {
+                            cells.insert(k);
+                        }
+                        _ => a.cells = None,
+                    }
                 }
             }
         }
@@ -25289,6 +25437,9 @@ impl<'a> Body<'a> {
             // -- and keeps `is_valid` and the callee syntactically the same
             // term, since slprop matching will not do the reasoning.
             ExprT::FnPtrCall(f, args) => {
+                for a in args.iter() {
+                    self.note_elem_write(a);
+                }
                 // A pointer whose target the emitter does not know is still
                 // callable if the contract said what the code at it does.
                 // `is_valid` is the only thing that can say so, and the
@@ -25732,6 +25883,29 @@ impl<'a> Body<'a> {
                 loc_tag(name)
             ));
         }
+        // A block's address, `p` or `p + i`, lent to a parameter that owns one
+        // object is the address of that element, `&p[i]`.
+        let args: Exprs = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let one = [&outs, &arr_args, &arrayptr_args, &plain_ptrs, &consumes]
+                    .iter()
+                    .all(|v| v.get(i) != Some(&true));
+                let same = |cell: &Expr| match (self.ty_of(a), self.ty_of(cell)) {
+                    (Ok(p), Ok(c)) => pointee(self.tds, peel(self.tds, &p)).is_some_and(|t| {
+                        palow_name(self.tds, t).is_some()
+                            && palow_name(self.tds, t) == palow_name(self.tds, &c)
+                    }),
+                    _ => false,
+                };
+                match self.block_cell(a).filter(|c| one && same(c)) {
+                    Some(cell) => ExprT::Ref(cell).with_loc(a.loc.clone()),
+                    None => a.clone(),
+                }
+            })
+            .collect();
+        let args = &args;
         let mut out = format!("func_{}", name.val);
         let mut implicit_args: Vec<(String, String)> = Vec::new();
         // Read scalar arguments before lending fields: `f(&s->a, s->n)`
@@ -26211,6 +26385,11 @@ impl<'a> Body<'a> {
         // arguments are set up, since they are evaluated before the call.
         self.active.clear();
         self.union_values.clear();
+        for (i, a) in args.iter().enumerate() {
+            if consts.get(i) != Some(&true) {
+                self.note_elem_write(a);
+            }
+        }
         for (f, at, w) in follows {
             self.pending_close.push(format!("{} {} {};", f, at, w));
         }
@@ -27596,6 +27775,8 @@ impl<'a> Body<'a> {
                 (n, nbytes)
             }
         };
+        let fty = fstar_type(self.tds, ty)
+            .ok_or_else(|| format!("an array allocation of {}", describe(ty)))?;
         // `calloc` hands back storage that already holds a value, so its
         // elements arrive readable. Which value depends on what the element
         // type makes of an all-zero range, and only a type that has such a
@@ -27605,7 +27786,7 @@ impl<'a> Body<'a> {
             // range represents it, and not every type does.
             "calloc" => zero_value(self.tds, ty)
                 .ok()
-                .zip(zero_repr_proof(self.tds, ty)),
+                .zip(zero_elem_proof(self.tds, ty)),
             _ => None,
         };
         let tmp = self.fresh(&var.val);
@@ -27629,8 +27810,10 @@ impl<'a> Body<'a> {
             taken: None,
             array: Some(ArrayBlock {
                 n,
+                fty,
                 esize: format!("{}sz", esize),
                 nbytes,
+                cells: zero.is_none().then(BTreeSet::new),
                 zero,
                 filled: false,
                 written: false,
@@ -28251,6 +28434,7 @@ impl<'a> Body<'a> {
     /// Store into an lvalue, choosing the initialising store when the target
     /// is a slot that has not been written yet.
     fn store(&mut self, lhs: &Expr, pn: &str, value: &str) -> Result<(), String> {
+        self.note_elem_write(lhs);
         // A call whose `rewrites_to` names its postcondition's witnesses
         // returns a value that is a term over them. Stored as it is, the
         // memory's points-to would mention those witnesses too, and when the
@@ -28528,6 +28712,7 @@ impl<'a> Body<'a> {
         ),
         String,
     > {
+        let changed_blocks = body.map(|b| self.changed_blocks(b)).unwrap_or_default();
         let named: Exprs = clause
             .iter()
             .chain(extras.iter().flat_map(|x| x.iter()))
@@ -28750,6 +28935,17 @@ impl<'a> Body<'a> {
                     .push(format!("let {} = {}_read {};", value, s.palow_ty, s.addr));
                 owns.push(s.pts_to(&value));
                 locals.insert(s.name.clone(), value);
+                continue;
+            }
+            // The pointer to a block whose elements change is itself unchanged.
+            if changed_blocks.contains(&s.name)
+                && body_touches
+                    .as_ref()
+                    .is_some_and(|t| !t.rebound.contains_key(&s.name))
+                && let Some(b) = self.blocks.iter().find(|b| b.var == s.name)
+            {
+                owns.push(s.pts_to(&b.tmp));
+                locals.insert(s.name.clone(), b.tmp.clone());
                 continue;
             }
             // A slot the arms of an `if` leave alone holds the same value
@@ -29004,6 +29200,47 @@ impl<'a> Body<'a> {
             pointees.insert(n.clone(), (Some(b.clone()), Some(b)));
             maybes.insert(n);
         }
+        // An allocated array whose elements change is bound too. A store
+        // changes neither its length nor which elements hold a value.
+        for block in &self.blocks {
+            let Some(a) = &block.array else {
+                continue;
+            };
+            if block.freed || !changed_blocks.contains(&block.var) || stated.contains(&block.var) {
+                continue;
+            }
+            let b = format!("inv_elems_{}", block.var);
+            let pn = &block.pn;
+            let (ty, repr) = if a.filled {
+                (a.fty.clone(), format!("{}_repr", pn))
+            } else {
+                (
+                    format!("option ({})", a.fty),
+                    format!("(maybe_repr {}_repr (SizeT.v {}))", pn, a.esize),
+                )
+            };
+            let mut kept = format!("Seq.length s == SizeT.v {}", a.n);
+            if !a.filled {
+                match &a.cells {
+                    Some(cells) if a.n != format!("{}sz", cells.len()) => {
+                        for k in cells {
+                            kept += &format!(r" /\ Some? (Seq.index s {})", k);
+                        }
+                    }
+                    _ => kept += r" /\ all_some s",
+                }
+                maybes.insert(block.var.clone());
+            }
+            // In the binder's type, where Pulse's join of an `if` around the
+            // loop keeps them.
+            binders.push(format!("({}: (s: Seq.seq ({}) {{ {} }}))", b, ty, kept));
+            owns.push(format!(
+                "array_pts_to {} (SizeT.v {}) (SizeT.v {}_alignof) {} 1.0R {}",
+                repr, a.esize, pn, block.tmp, b
+            ));
+            arrays.insert(block.var.clone());
+            pointees.insert(block.var.clone(), (Some(b.clone()), Some(b)));
+        }
 
         let spec = Spec {
             tds: self.tds,
@@ -29150,6 +29387,36 @@ impl<'a> Body<'a> {
         (t, opaque)
     }
 
+    /// The allocated array blocks whose elements these statements may change
+    /// and whose elements are known to hold values, wholly or at some
+    /// indices.
+    fn changed_blocks(&self, body: &Stmts) -> HashSet<String> {
+        let consts = self.callees.iter();
+        let mut t = Touched {
+            aliases: self.aliases.clone(),
+            const_params: Some(Rc::new(
+                consts.map(|(n, c)| (n.clone(), c.consts.clone())).collect(),
+            )),
+            ..Touched::default()
+        };
+        touch_stmts(body, &mut t);
+        let names: HashSet<String> = t
+            .written
+            .union(&t.through)
+            .map(|n| self.array_alias(n))
+            .collect();
+        self.blocks
+            .iter()
+            .filter(|b| b.checked && !b.freed && names.contains(&b.var))
+            .filter(|b| {
+                b.array
+                    .as_ref()
+                    .is_some_and(|a| a.zero.is_some() || a.cells.is_some())
+            })
+            .map(|b| b.var.clone())
+            .collect()
+    }
+
     /// The same frame, written out as one slprop.
     fn frame_slprop(&mut self, clause: &Exprs, what: &str, indent: &str) -> Result<String, String> {
         let (binders, owns, props, _) = self.frame(clause, what, None)?;
@@ -29249,6 +29516,23 @@ impl<'a> Body<'a> {
             val: StmtT::Call(Rc::new(cond.clone())),
             loc: cond.loc.clone(),
         }));
+        // A cell the body stores to later may hold a value on the next
+        // iteration.
+        for i in 0..self.blocks.len() {
+            let var = self.blocks[i].var.clone();
+            let names: HashSet<String> = self
+                .array_aliases
+                .keys()
+                .filter(|q| self.array_alias(q) == var)
+                .cloned()
+                .chain([var.clone()])
+                .collect();
+            if let Some(a) = self.blocks[i].array.as_mut()
+                && (declares_pointer(self.tds, body) || fills_cells(&iteration, &names))
+            {
+                a.cells = None;
+            }
+        }
         // The invariant holds a local of `first` as `cond w (value) (storage)`,
         // the flag `w` being set by every way out of an iteration.
         let written = if first.is_empty() {
@@ -31461,6 +31745,7 @@ impl<'a> Body<'a> {
                         for b in self.blocks.iter_mut().filter(|b| b.tmp == arr && !b.freed) {
                             if let Some(a) = b.array.as_mut() {
                                 a.written = true;
+                                a.cells = None;
                             }
                         }
                     }
@@ -31809,6 +32094,17 @@ impl<'a> Body<'a> {
                     }
                     self.blocks[i].freed = true;
                     self.blocks[i].checked = false;
+                }
+                // What either arm stored to an array may be there after it.
+                if surviving.is_none() {
+                    for arm in then_blocks.iter().chain(&els_blocks) {
+                        if let Some(b) = self.blocks.iter_mut().find(|b| b.tmp == arm.tmp)
+                            && let (Some(a), Some(left)) = (&mut b.array, &arm.array)
+                        {
+                            a.written |= left.written;
+                            a.cells = a.cells.take().zip(left.cells.as_ref()).map(|(x, y)| &x | y);
+                        }
+                    }
                 }
                 // An object the author's `$scattered` put in pieces, with a
                 // field written on only one path: after the join the field is
@@ -33421,6 +33717,40 @@ fn zero_repr_proof(tds: &Typedefs, ty: &Type) -> Option<Vec<String>> {
                 return None;
             }
             Some(vec![format!("{}_repr_zero ();", pn)])
+        }
+        _ => None,
+    }
+}
+
+/// `zero_repr_proof` for an element of a `calloc`ed array, which may also be a
+/// struct with array fields. Such a struct has no `_repr_zero`, so its proof
+/// is given field by field.
+fn zero_elem_proof(tds: &Typedefs, ty: &Type) -> Option<Vec<String>> {
+    if let Some(p) = zero_repr_proof(tds, ty) {
+        return Some(p);
+    }
+    if let Some((elem, len)) = flat_array(tds, ty) {
+        let mut p = zero_elem_proof(tds, elem)?;
+        p.push(format!(
+            "array_repr_zeroed {}_repr {} {} {};",
+            palow_name(tds, elem)?,
+            palow_sizeof(tds, elem)?,
+            len,
+            zero_value(tds, elem).ok()?
+        ));
+        return Some(p);
+    }
+    match &peel(tds, ty).val {
+        TypeT::Bool => Some(vec!["encode_zero 1;".to_string()]),
+        TypeT::TypeRef(TypeRefKind::Struct(name)) => {
+            let mut out = Vec::new();
+            for f in &tds.structs.get(&*name.val)?.fields {
+                if f.inv.is_some() {
+                    return None;
+                }
+                out.extend(zero_elem_proof(tds, &f.ty)?);
+            }
+            Some(out)
         }
         _ => None,
     }
@@ -37544,6 +37874,41 @@ fn exits(stmts: &Stmts) -> bool {
             ..
         } => exits(then_branch) && exits(else_branch),
         _ => false,
+    })
+}
+
+/// Whether a statement may store to whole elements of an array that `names`
+/// are the names of, as opposed to a part of one.
+fn fills_cells(body: &Stmts, names: &HashSet<String>) -> bool {
+    let mentions = |s: &Rc<Stmt>| {
+        let mut t = Touched::default();
+        touch_stmts(&vec![s.clone()], &mut t);
+        (!t.vars.is_disjoint(names), t)
+    };
+    body.iter().any(|s| match &s.val {
+        StmtT::If {
+            then_branch,
+            else_branch,
+            ..
+        } => fills_cells(then_branch, names) || fills_cells(else_branch, names),
+        StmtT::Match {
+            branches,
+            default_branch,
+            ..
+        } => {
+            branches.iter().any(|b| fills_cells(&b.body, names))
+                || fills_cells(default_branch, names)
+        }
+        StmtT::While { body, .. } | StmtT::GotoBlock { body, .. } => fills_cells(body, names),
+        StmtT::GhostStmt(_) => true,
+        StmtT::Call(_) => mentions(s).0,
+        StmtT::Assign(l, _) if matches!(strip_vattr(l).val, ExprT::Index(..) | ExprT::Deref(_)) => {
+            mentions(s).0
+        }
+        _ => {
+            let (named, t) = mentions(s);
+            named && (t.indirect_calls || !t.calls.is_empty())
+        }
     })
 }
 
