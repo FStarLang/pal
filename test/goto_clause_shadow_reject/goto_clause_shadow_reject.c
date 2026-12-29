@@ -4,7 +4,7 @@
 static const int32_t k = 1;
 
 /* At the label `k` is the global, so `r == k` fails for a == 1; the `goto`
-   leaves an arm declaring its own `k`, which must not stand for it. */
+   leaves an arm declaring its own `k`, which does not stand for it. */
 int32_t pick(int32_t a)
     _ensures(return == 1 || return == 7)
 {

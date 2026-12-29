@@ -1,1 +1,1 @@
-../_templates/Makefile.diagnostic
+../_templates/Makefile

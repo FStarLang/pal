@@ -1,0 +1,2 @@
+the do-while flag 'g' has the name of another variable or function
+`g` is read before it is written
