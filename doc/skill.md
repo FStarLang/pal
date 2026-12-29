@@ -481,6 +481,12 @@ if (use_fast)
 { op = fast_op; } else { op = slow_op; }
 ```
 
+- **A function pointer's target is known only while nothing may have written
+  it.** A plain `fp = g; fp(x)` needs no annotation. After `set(&fp)`, or in a
+  loop that also assigns `fp`, PAL no longer knows the target and refuses the
+  call ("whose target is not known here"). Store to `fp` again before calling,
+  pass it as a pointer to `const`, or have the contract state its `is_valid`
+  (`test/fnptr_known_target`, `test/fnptr_out_param`).
 - **The join of a condition that is a call** is fine: PAL binds the call to a
   name first, which is what lets Pulse reduce the `match` inside each arm.
 - **A `match cond with | true -> … | false -> …` that a later step cannot
