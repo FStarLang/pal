@@ -32804,9 +32804,6 @@ impl<'a> Body<'a> {
                     s.holds_fn.clear();
                     s.holds_block.clear();
                 }
-                if s.array_value != o.array_value {
-                    s.array_value = None;
-                }
             }
         }
         self.slots = slots;
