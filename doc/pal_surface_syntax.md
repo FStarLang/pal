@@ -339,7 +339,7 @@ A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:`
 
 A label may carry `_ensures` clauses, which hold whenever control reaches it, by a `goto` or by falling through: `finish: _ensures(...)`. PAL checks them at every path into the label, so they accept the same language as `_assert`: array contents of parameters and of locals that alias them, `_length`, quantifiers over memory, `_old(p)[k]` and `_old(p[k])` (`test/label_array_ensures`, after musl's `strlcpy`).
 
-The code after a label is translated at each `goto` to it. A `goto` may not leave a block that declares a local when the code after the label declares another of the same name; PAL reports it, and renaming one of them helps (`test/goto_shadow_reject`, `test/goto_shadow`).
+A label that more than one `goto` reaches and whose `_ensures` states more than `_live` is a join, as for a `switch`: the code after it is translated once, and of what the paths into it may change it knows only what the clause says (`test/label_join`). The code after any other label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local when the code after the label declares another of the same name; PAL reports it, and renaming one of them helps (`test/goto_shadow_reject`, `test/goto_shadow`). A local of that block that hides an outer variable is no problem: the code after the label, and the label's `_ensures`, mean the outer one (`test/goto_clause_shadow_reject`).
 
 ### Shadowing
 
