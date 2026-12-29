@@ -339,9 +339,15 @@ A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:`
 
 A label may carry `_ensures` clauses, which hold whenever control reaches it, by a `goto` or by falling through: `finish: _ensures(...)`. PAL checks them at every path into the label, so they accept the same language as `_assert`: array contents of parameters and of locals that alias them, `_length`, quantifiers over memory, `_old(p)[k]` and `_old(p[k])` (`test/label_array_ensures`, after musl's `strlcpy`).
 
-The code after a label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local of the same name as a variable that code names: the name there means the outer variable, which PAL reports rather than confuse with the local; rename the local (`test/goto_shadow_reject`, `test/goto_shadow`).
+The code after a label is translated at each `goto` to it. A `goto` may not leave a block that declares a local when the code after the label declares another of the same name; PAL reports it, and renaming one of them helps (`test/goto_shadow_reject`, `test/goto_shadow`).
 
-More generally, a block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
+### Shadowing
+
+A local may have the name of a global, a function, an enumeration constant or a `_let`, and in an `if` arm or a loop body that of a local around it. As in C, the name is the local from its declaration to the end of its block; an annotation means whatever the name means where the annotation stands (`test/local_hides_global`). The generated code calls such a local `x_2`, `x_3` and so on; antiquotations take care of that, and so does raw Pulse that spells a generated name out (`var_x`, `val_x`). The flag of a `_do_while_first` or `_do_while_cond` may not reuse a name that is in scope (`test/do_while_flag_hides_bad`).
+
+A parameter that has the name of a global or a `_let` hides it in the whole function, its contract included, whether or not the function has a body: `_live(g)` and `_old(g)` are the parameter's, and the function is given no access to the global. It is renamed in the generated code in the same way.
+
+A block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
 
 ### Refinements for data types
 
