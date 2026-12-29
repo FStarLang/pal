@@ -314,7 +314,7 @@ For `do { ... } while (cond)`, PAL desugars to `while (first || cond)` with a fr
 
 Pulse computes the state after an `if` itself, so an `if` usually needs no annotation. An `_ensures` on an `if` that states ownership (an `_slprop` clause) is the join, and PAL frames in the points-to of every live slot the clause does not name with `$&(x)`.
 
-A pure `_ensures` (anything but `_live`) on an `if` is also emitted as its join. Pulse's own join forgets every fact about a value an arm computed -- a loop inside an arm leaves nothing behind about the locals it moved -- so the clause is what is known after the `if` about the locals the arms write; a local neither arm writes keeps its value and what is known about it, and a walked pointer keeps its `walk_ok`. In it a local is its value after the `if`, and `_old(x)` is a parameter's entry value:
+A pure `_ensures` (anything but `_live`) on an `if` is also emitted as its join. Pulse's own join forgets every fact about a value an arm computed -- a loop inside an arm leaves nothing behind about the locals it moved -- so the clause is what is known after the `if` about the locals the arms write; a local neither arm writes -- by assignment, through a pointer, or by passing it to a parameter that is not `const` -- keeps its value and what is known about it, and a walked pointer keeps its `walk_ok`. In it a local is its value after the `if`, and `_old(x)` is a parameter's entry value:
 
 ```c
 if (n && *p != c)
