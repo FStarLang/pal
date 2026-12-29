@@ -2,7 +2,8 @@
 //! local a name of its own.
 //!
 //! The IR has no block scopes: the frontend splices a plain `{ ... }` block,
-//! and the declarations of a `for` header, into the enclosing statement list.
+//! and the declarations of a `for` header, into the enclosing statement list,
+//! leaving a `ScopeEnd` where a local whose address is taken ends.
 //! It refuses real shadowing there, so when one list declares a name twice the
 //! earlier object's scope has ended -- `{ int i; } { int i; }`, or two
 //! `for (int i = ...)` loops. Later passes know a variable by its name, though,
@@ -18,6 +19,10 @@ use crate::pass::merge::{
 };
 
 type Renames = HashMap<Rc<str>, Rc<Ident>>;
+
+/// The names given to the declarations of each C name around a statement,
+/// innermost last.
+type Visible = HashMap<Rc<str>, Vec<Rc<Ident>>>;
 
 fn decl_name(stmt: &Stmt) -> Option<&Rc<Ident>> {
     match &stmt.val {
@@ -84,13 +89,30 @@ fn exprs(es: &mut Exprs, renames: &Renames) {
     }
 }
 
-fn stmts(list: &mut Stmts, inherited: &Renames, used: &mut HashSet<Rc<str>>) {
+fn stmts(list: &mut Stmts, inherited: &Renames, outer: &Visible, used: &mut HashSet<Rc<str>>) {
     let mut renames = inherited.clone();
+    let mut visible = outer.clone();
+    // The names ended by the markers directly before this one: a jump out of
+    // several scopes that declare one name ends each, innermost first.
+    let mut ended: HashMap<Rc<str>, usize> = HashMap::new();
     let mut declared: HashSet<Rc<str>> = HashSet::new();
     for s in list.iter_mut() {
         let s = Rc::make_mut(s);
+        if let StmtT::ScopeEnd(n) = &mut s.val {
+            let k = ended.entry(n.val.clone()).or_insert(0);
+            *k += 1;
+            if let Some(m) = visible
+                .get(&n.val)
+                .and_then(|v| v.len().checked_sub(*k).map(|i| v[i].clone()))
+            {
+                *n = m;
+            }
+            continue;
+        }
+        ended.clear();
         if let Some(n) = decl_name(s).cloned() {
-            if declared.insert(n.val.clone()) {
+            let first = declared.insert(n.val.clone());
+            if first {
                 // A local of this list's own hides whatever the enclosing list
                 // renamed under the same name.
                 renames.remove(&n.val);
@@ -106,6 +128,11 @@ fn stmts(list: &mut Stmts, inherited: &Renames, used: &mut HashSet<Rc<str>>) {
                 used.insert(fresh.clone());
                 renames.insert(n.val.clone(), fresh.with_loc(n.loc.clone()));
             }
+            let names = visible.entry(n.val.clone()).or_default();
+            if !first {
+                names.pop();
+            }
+            names.push(renames.get(&n.val).unwrap_or(&n).clone());
         }
         let r = &renames;
         match &mut s.val {
@@ -151,8 +178,8 @@ fn stmts(list: &mut Stmts, inherited: &Renames, used: &mut HashSet<Rc<str>>) {
             } => {
                 rename_expr_in_place(Rc::make_mut(cond), r);
                 exprs(Rc::make_mut(ensures), r);
-                stmts(Rc::make_mut(then_branch), r, used);
-                stmts(Rc::make_mut(else_branch), r, used);
+                stmts(Rc::make_mut(then_branch), r, &visible, used);
+                stmts(Rc::make_mut(else_branch), r, &visible, used);
             }
             StmtT::Match {
                 scrutinee,
@@ -163,9 +190,9 @@ fn stmts(list: &mut Stmts, inherited: &Renames, used: &mut HashSet<Rc<str>>) {
                 rename_expr_in_place(Rc::make_mut(scrutinee), r);
                 exprs(Rc::make_mut(ensures), r);
                 for b in Rc::make_mut(branches) {
-                    stmts(Rc::make_mut(&mut Rc::make_mut(b).body), r, used);
+                    stmts(Rc::make_mut(&mut Rc::make_mut(b).body), r, &visible, used);
                 }
-                stmts(Rc::make_mut(default_branch), r, used);
+                stmts(Rc::make_mut(default_branch), r, &visible, used);
             }
             StmtT::While {
                 cond,
@@ -178,15 +205,16 @@ fn stmts(list: &mut Stmts, inherited: &Renames, used: &mut HashSet<Rc<str>>) {
                 exprs(Rc::make_mut(inv), r);
                 exprs(Rc::make_mut(requires), r);
                 exprs(Rc::make_mut(ensures), r);
-                stmts(Rc::make_mut(body), r, used);
+                stmts(Rc::make_mut(body), r, &visible, used);
             }
             StmtT::GhostStmt(code) => rename_inline_pulse_in_place(Rc::make_mut(code), r),
             StmtT::Label { ensures, .. } => exprs(Rc::make_mut(ensures), r),
             StmtT::GotoBlock { body, ensures, .. } => {
                 exprs(Rc::make_mut(ensures), r);
-                stmts(Rc::make_mut(body), r, used);
+                stmts(Rc::make_mut(body), r, &visible, used);
             }
-            StmtT::Break | StmtT::Continue | StmtT::Goto(_) | StmtT::Error => {}
+            StmtT::ScopeEnd(_) | StmtT::Break | StmtT::Continue | StmtT::Goto(_) | StmtT::Error => {
+            }
         }
     }
 }
@@ -219,6 +247,6 @@ pub fn scope_names(tu: &mut TranslationUnit) {
         );
         used.extend(f.decl.ghost_args.iter().map(|g| g.name.val.clone()));
         collect_names(&f.body, &mut used);
-        stmts(&mut f.body, &HashMap::new(), &mut used);
+        stmts(&mut f.body, &HashMap::new(), &HashMap::new(), &mut used);
     }
 }

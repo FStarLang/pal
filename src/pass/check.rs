@@ -782,7 +782,7 @@ impl<'a> Checker<'a> {
             }
             StmtT::Assert(v) => self.check_slprop(env, v),
             StmtT::GhostStmt(code) => self.check_inline_pulse_code(env, code),
-            StmtT::Goto(_) => {}
+            StmtT::Goto(_) | StmtT::ScopeEnd(_) => {}
             StmtT::Label { ensures, .. } => {
                 for e in &**ensures {
                     self.check_slprop(env, e)

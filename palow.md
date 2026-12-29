@@ -8231,3 +8231,20 @@ Limitations:
     but both are written from the one signature string. The declaration, too,
     is written only when used; a body that calls itself opens it
     (`test/mutual_recursion`).
+115. **A block's locals end with the block.** The frontend splices a plain
+    block, a `for` header and a `switch` case into the statement list around
+    them, and the emitter released a local where that list ended, so a
+    pointer to a block's local could be read after the block. The frontend
+    now marks the end of such a local's scope (`StmtT::ScopeEnd`): where its
+    block falls through, before a `goto` out of it, and before the copy of a
+    `for`'s increment at a `continue`. `return`, `break` and the end of a
+    list release what is left, as before. The emitter gives the storage back
+    at the marker and keeps the slot as ended: positions into the slots stay
+    valid, joins compare only what is still live, and an alias of an ended
+    local is refused by name.
+
+    Only a local whose address is taken is marked (or whose name an inner
+    declaration hides, so that markers can be matched to declarations).
+    Nothing can reach the others once their name is out of scope, so
+    releasing them later is not observable, and their translation is
+    unchanged (`test/block_local_dangling_diag`, `test/block_local_addr`).

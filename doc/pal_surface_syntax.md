@@ -343,6 +343,8 @@ The code after a label is translated at each `goto` to it, so a `goto` may not l
 
 More generally, a block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
 
+A local's lifetime is its block's, as in C: once control leaves the block -- by its end, `break`, `continue`, `goto` or `return` -- PAL has given up the ownership of a local whose address was taken, and of a compound literal, so a pointer to it can no longer be dereferenced, passed on as an owned pointer, or used in a clause (`test/block_local_dangling_diag`). Declare the object outside the block when a pointer to it is used after the block. A local whose address is never taken is released at the end of the enclosing function, `if` arm or loop body, which no C code can tell apart. `test/block_local_addr` has the uses that verify.
+
 ### Refinements for data types
 
 PAL generates predicates for compound types (`palow.md`). These can be further enriched with user-supplied predicates carried by the type itself:
