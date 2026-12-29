@@ -99,6 +99,9 @@ default promotions) are allowed. Dereferences, member/subscript reads,
 division, signed arithmetic, side effects, and other unsupported extra
 expressions are rejected rather than silently skipping their evaluation.
 Indirect variadic calls and variadic argument extraction are not supported.
+A variadic function cannot be `_pure`, since its result could depend on the
+arguments that are dropped, and a specification cannot pass variadic arguments
+(`test/variadic_pure_diag`).
 
 For example, `read_first(int *first, ...)` may return `*first`, and a caller
 may use `read_first(&a, &b, &c)`. Only `&a` is passed in the generated Pulse
@@ -477,7 +480,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position.
+- `_pure` — function has no effects; callable in spec position. Refused on a variadic function.
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.
