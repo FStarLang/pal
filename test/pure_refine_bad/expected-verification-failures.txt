@@ -1,0 +1,9 @@
+FuncImpl_plain_fn_bad
+Func_admitted_bad
+Func_defined_bad
+Func_direct_bad
+Func_plain_bad
+Func_result_bad
+Func_spec_bad
+Func_struct_bad
+Func_typedef_bad
