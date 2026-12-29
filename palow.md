@@ -3058,7 +3058,10 @@ Limitations:
    for it: `malloc` and `calloc` take a byte count, so `T *a = malloc(n *
    sizeof(T))` is a sized allocation followed by a claim that the range is an
    array of `T`, and after the claim the state is exactly what a fixed local
-   array already leaves behind. The only genuinely new obligation is `calloc`'s
+   array already leaves behind. A loop's invariant holds such a block, with its
+   contents bound afresh, whenever the loop may change it: left out, it would be
+   framed at the contents it had on entry, which no iteration that stores into it
+   gives back (`test/heap_loop_fill`). The only genuinely new obligation is `calloc`'s
    promise that the storage arrives readable: that needs an all-zero range to
    *be* the encoding of the value zero, which is now a lemma (`encode_zero`)
    and is named explicitly at the claim, since the fact is wanted at `encode 4
