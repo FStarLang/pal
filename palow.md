@@ -8248,3 +8248,20 @@ Limitations:
     function, because the clause sits below the `_plain`; it is written on
     the parameter, so it is stated (`pure_refine`, `pure_refine_bad`,
     `pure_refine_diag`).
+116. **A `void *` the specification is silent about is not left unchanged.**
+    A function with no body and no contract gets its specification from its
+    parameter types, and a `void *` says nothing there: the specification
+    was `emp` to `emp`, and a caller kept the value `memcpy(&a, &b, 4)` had
+    just replaced (#702). A call that passes such a parameter anything but
+    `NULL` is now an error. The generated declaration requires the pointer
+    to be null as well, so a use the call site does not see, such as one
+    through a function pointer, has a precondition to prove. A function with
+    a checked body is no exception: `void g(void *d) { fill(d); }` is refused
+    in `g`, since `g`'s callers would be misled in turn. `memcpy` and
+    `memmove` of one object of one type are rewritten to `*d = *s` before
+    anything asks what a body writes, so joins, loops and labels see an
+    ordinary assignment. Between two arrays of one type they are
+    `array_copy` (`Palow.Local`), whose result is the term `seq_copy` and
+    not an `exists*`, which a join would lose; into storage not yet written
+    they are `array_copy_maybe` (item 81) at any element type
+    (`memcpy_object`, `memcpy_object_bad`, `void_ptr_write_diag`).

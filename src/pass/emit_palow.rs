@@ -2991,6 +2991,30 @@ fn is_void_ptr(tds: &Typedefs, ty: &Type) -> bool {
     }
 }
 
+/// Whether a function whose contract is `assumed` may write memory through
+/// this parameter that its specification does not mention. A `void *` that is
+/// not to `const` lets the callee write what it points at, but there is no
+/// object type to state ownership at, so the generated contract says nothing
+/// about it. Assuming that memory unchanged would be unsound.
+fn writes_unknown(tds: &Typedefs, arg: &FnArg) -> bool {
+    arg.mode != ParamMode::Const
+        && matches!(&peel(tds, &arg.ty).val, TypeT::Pointer(to, _)
+            if matches!(tds.resolve(to).val, TypeT::Void))
+}
+
+/// Why a call to such a function is refused, and what to do about it.
+fn unknown_write_call(name: &Ident, param: &str) -> String {
+    format!(
+        "a call to `{}`, which has no contract and may write through its `void *` parameter `{}`; \
+         give `{}` a contract saying what it writes (`_ensures(true)` if nothing the caller can \
+         see), or make the parameter `const void *`{}",
+        name.val,
+        param,
+        name.val,
+        loc_tag(name)
+    )
+}
+
 /// The array pointer a `_cursor` parameter points at: `T **p` whose `*p` is
 /// a `_nullable _array T *`. The contract owns that array for the call
 /// under a name of its own, `p__arr`, whose base is the incoming `*p`.
@@ -4021,6 +4045,11 @@ impl<'a> Spec<'a> {
                 } else {
                     format!(r"({} /\ {})", defs.join(r" /\ "), p)
                 })
+            }
+            // `true`, a macro for 1 when `<stdbool.h>` is included first: a
+            // number is a condition that holds when it is not zero.
+            ExprT::IntLit(n, _) => {
+                Ok(if **n == BigInt::ZERO { "False" } else { "True" }.to_string())
             }
             _ => {
                 // A bare `_Bool`-valued condition.
@@ -7034,6 +7063,12 @@ fn emit_fn(
             .ok_or_else(|| format!("parameter {} is {}", pname, describe(tds.resolve(&arg.ty))))?;
         if !cursor_arr {
             params.push(format!("({}: {})", pname, fty));
+        }
+        // Callers are refused by `unknown_write_call` with a diagnostic. This
+        // makes the declaration itself harmless wherever else it is used, such
+        // as through a function pointer.
+        if assumed && writes_unknown(tds, arg) {
+            req.push(format!("pure ({} == null)", pname));
         }
         // A `_cursor_from` seed is where the cursor starts, and what it
         // points at is the cursor's array: it owns nothing of its own.
@@ -15737,6 +15772,13 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         }
         ExprT::FnCall(n, args) => {
             t.calls.insert(n.val.to_string());
+            if matches!(
+                &*n.val.to_string(),
+                "memcpy" | "memmove" | "wmemcpy" | "wmemmove"
+            ) && let Some(d) = args.first()
+            {
+                t.cleared.extend(address_root(d));
+            }
             for (i, a) in args.iter().enumerate() {
                 t.passed.push((n.clone(), i, a.clone()));
                 if t.address_args
@@ -16632,6 +16674,8 @@ pub fn emit_palow(
         base.push_decl(decl);
     }
     let structs = collect_structs(tu, &mut tds, &base);
+    let lowered = lower_object_copies(&tds, &base, tu);
+    let tu = &lowered;
     let mut chunks: Vec<Chunk> = structs;
     // Module name -> the interface body to put in its `.fsti`.
     let mut ifaces: HashMap<String, String> = HashMap::new();
@@ -17230,6 +17274,12 @@ pub fn emit_palow(
                     .args
                     .iter()
                     .map(|a| a.mode == ParamMode::Out)
+                    .collect(),
+                assumed,
+                unknown_writes: fndecl
+                    .args
+                    .iter()
+                    .map(|a| assumed && writes_unknown(&tds, a))
                     .collect(),
                 consts: fndecl
                     .args
@@ -18379,6 +18429,12 @@ struct Callee {
     /// Which parameters are `_out`, by position. Those arguments are not
     /// evaluated: what is passed is storage, not a value.
     outs: Vec<bool>,
+    /// Whether the callee has neither a body in this file nor a contract, so
+    /// that its specification is only what its parameter types say.
+    assumed: bool,
+    /// Which parameters the callee may write through without its contract
+    /// saying so, by position; see `writes_unknown`.
+    unknown_writes: Vec<bool>,
     /// Which parameters are read-only, by position. A literal may be shared
     /// directly with these instead of copied to writable stack storage.
     consts: Vec<bool>,
@@ -18418,6 +18474,16 @@ struct Callee {
     /// The caller has to start tracking it or the ownership the `ensures` just
     /// granted would be left over.
     allocated: Option<RetBlock>,
+}
+
+impl Callee {
+    /// The name of a parameter through which this call may write memory the
+    /// callee's contract does not mention. `NULL` points at none.
+    fn unknown_write(&self, args: &Exprs) -> Option<&str> {
+        let i = (0..args.len())
+            .find(|i| self.unknown_writes.get(*i) == Some(&true) && !is_zero(&args[*i]))?;
+        Some(&self.params[i])
+    }
 }
 
 #[derive(Clone)]
@@ -26150,6 +26216,12 @@ impl<'a> Body<'a> {
                     return Err(format!("`{}` has no function-pointer wrapper", g));
                 }
                 let c = &self.callees[&g];
+                if let Some(p) = c.unknown_write(args) {
+                    return Err(unknown_write_call(
+                        &Rc::<IdentT>::from(&*g).with_loc(f.loc.clone()),
+                        p,
+                    ));
+                }
                 let (outs, nullables) = (c.outs.clone(), c.nullables.clone());
                 self.uses.insert(g.clone());
                 let mut vs = vec![String::new(); args.len()];
@@ -26324,6 +26396,151 @@ impl<'a> Body<'a> {
         Ok(Some(dst.addr))
     }
 
+    /// `memcpy(d, s, n)` or `memmove(d, s, n)` between two arrays of one
+    /// element type, `n` being a number of elements times their size, and
+    /// `wmemcpy`/`wmemmove`, which count elements. The copy starts at the first
+    /// element of both. `lower_object_copies` has already turned a copy of a
+    /// single object into an assignment, so anything else is refused: with no
+    /// contract the declaration does not say that the destination is written.
+    fn copy_arrays(&mut self, name: &Ident, args: &Exprs) -> Result<String, String> {
+        self.try_copy_arrays(name, args).map_err(|why| {
+            format!(
+                "a `{}` PAL cannot translate: {}. It translates a copy of one whole object \
+                 (`sizeof` its type) or of the first `n` elements of an array (`n * sizeof` the \
+                 element) between storage of the same type; otherwise assign the elements, or \
+                 give `{}` a contract{}",
+                name.val,
+                why,
+                name.val,
+                loc_tag(name)
+            )
+        })
+    }
+
+    fn is_fixed_array(&self, e: &Expr) -> bool {
+        self.ty_of(e)
+            .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::FixedArray(..)))
+    }
+
+    /// The array whose first element a `memcpy` argument points at: `a`, `&a`
+    /// and `&a[0]` are all `a`.
+    fn copied_array(&self, e: &Rc<Expr>) -> Result<Rc<Expr>, String> {
+        let e = strip_pointer_casts(self.tds, e);
+        let ExprT::Ref(x) = &e.val else {
+            return Ok(e.clone());
+        };
+        match &strip_vattr(x).val {
+            _ if self.is_fixed_array(x) => Ok(x.clone()),
+            ExprT::Index(a, i) if const_index(&i.val) == Some(0) => {
+                Ok(strip_pointer_casts(self.tds, a).clone())
+            }
+            ExprT::Index(..) => Err("it copies part of an array from its middle".to_string()),
+            _ => Err("the two objects differ in type, or it copies part of one".to_string()),
+        }
+    }
+
+    fn try_copy_arrays(&mut self, name: &Ident, args: &Exprs) -> Result<String, String> {
+        let [d, s, n] = &args[..] else {
+            return Err("it does not have three arguments".to_string());
+        };
+        let (d, s) = (self.copied_array(d)?, self.copied_array(s)?);
+        let elem = |e: &Expr| {
+            let ty = self.ty_of(e)?;
+            let t = match flat_array(self.tds, &ty) {
+                Some((t, _)) => t,
+                None => match &peel(self.tds, &ty).val {
+                    TypeT::Pointer(t, _) if !matches!(self.tds.resolve(t).val, TypeT::Void) => t,
+                    _ => return Err("it copies storage of no known type".to_string()),
+                },
+            };
+            let pn = palow_name(self.tds, t).ok_or_else(|| format!("it copies {}", describe(t)))?;
+            let size = palow_sizeof(self.tds, t)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("the size of {} is not known", describe(t)))?;
+            Ok((pn, size))
+        };
+        let (dn, esize) = elem(&d)?;
+        let (sn, _) = elem(&s)?;
+        if dn != sn {
+            return Err(format!("it copies `{}` storage to `{}` storage", sn, dn));
+        }
+        let fixed = |e: &Expr| self.is_fixed_array(e);
+        if let (Some(a), Some(b)) = (address_root(&d), address_root(&s))
+            && self.array_alias(&a) == self.array_alias(&b)
+            && (fixed(&d) || fixed(&s) || same_place(&d, &s))
+        {
+            return Err("the source and the destination are in one object".to_string());
+        }
+        if (!self.array_len_known(&d) || !self.array_len_known(&s)) && !self.requires_ok {
+            return Err("the length of an array it copies is not known here".into());
+        }
+        // The count is read before either array is opened: it may be a field
+        // of the struct the array is in.
+        let count = if matches!(&*name.val.to_string(), "wmemcpy" | "wmemmove") {
+            self.index(n)?
+        } else {
+            match element_count(self.tds, n, esize)
+                .ok_or_else(|| format!("its size is not a multiple of {} bytes", esize))?
+            {
+                Count::Const(k) => format!("{}sz", k),
+                Count::Expr(e) => self.index(&e)?,
+            }
+        };
+        let nbytes = match count.strip_suffix("sz").and_then(|k| k.parse::<u64>().ok()) {
+            Some(k) => format!(
+                "{}sz",
+                k.checked_mul(esize)
+                    .ok_or("its size does not fit `size_t`")?
+            ),
+            None if esize == 1 => count.clone(),
+            None => format!("({}sz `SizeT.mul` {})", esize, count),
+        };
+        let src = self.array_place(&s)?;
+        let dst = self.whole_array_place(&d)?;
+        if dst.walk.is_some() || src.walk.is_some() || dst.base != 0 || src.base != 0 {
+            return Err("it does not start at the first element of an array".to_string());
+        }
+        if dst.addr == src.addr {
+            return Err("the source and the destination are in one object".to_string());
+        }
+        if dst.maybe {
+            for b in self
+                .blocks
+                .iter_mut()
+                .filter(|b| b.tmp == dst.addr && !b.freed)
+            {
+                if let Some(a) = b.array.as_mut() {
+                    a.written = true;
+                }
+            }
+        }
+        let (op, repr) = match (dst.maybe, src.maybe) {
+            (true, false) => ("array_copy_maybe", format!("{}_repr", dn)),
+            (true, true) => ("array_copy", format!("(maybe_repr {}_repr {})", dn, esize)),
+            (false, _) => ("array_copy", format!("{}_repr", dn)),
+        };
+        // Reading a source that is held as storage at its element type needs
+        // every element written, and the view is put back afterwards.
+        let claim = src.maybe && !dst.maybe;
+        let view = format!("{}_repr {} {}sz {}_alignof;", dn, src.addr, esize, dn);
+        if claim {
+            self.lines.push(format!("array_somes {}", view));
+        }
+        self.lines.push(format!(
+            "{} {} {} {} {}sz {}_alignof {} {};",
+            op, repr, dst.addr, src.addr, esize, dn, count, nbytes
+        ));
+        if claim {
+            self.lines.push(format!("array_unsomes {}", view));
+        }
+        self.lines.extend(dst.close_write);
+        self.lines.extend(src.close_read);
+        self.active.clear();
+        self.union_values.clear();
+        self.copied_call = true;
+        Ok(dst.addr)
+    }
+
     fn call(&mut self, name: &Ident, args: &Exprs) -> Result<String, String> {
         let c = self
             .callees
@@ -26334,8 +26551,19 @@ impl<'a> Body<'a> {
         {
             return Err(format!("`{}`, which is recursive", name.val));
         }
+        if c.assumed
+            && matches!(
+                &*name.val.to_string(),
+                "memcpy" | "memmove" | "wmemcpy" | "wmemmove"
+            )
+        {
+            return self.copy_arrays(name, args);
+        }
         if let Some(v) = self.copy_into_block(name, args)? {
             return Ok(v);
+        }
+        if let Some(p) = c.unknown_write(args) {
+            return Err(unknown_write_call(name, p));
         }
         self.uses.insert(name.val.to_string());
         // Divergence is contagious: calling a function that may not terminate
@@ -38438,6 +38666,200 @@ fn zero_expr(tds: &Typedefs, ty: &Rc<Type>, loc: &Rc<SourceInfo>) -> Option<Rc<E
         }
         _ => return None,
     })
+}
+
+/// The variable a pointer expression takes its address from.
+fn address_root(e: &Expr) -> Option<String> {
+    match &e.val {
+        ExprT::Ref(x) | ExprT::Deref(x) => address_root(x),
+        ExprT::Member(x, _) | ExprT::Index(x, _) | ExprT::VAttr(_, x) | ExprT::Cast(x, _) => {
+            address_root(x)
+        }
+        _ => lvalue_name(e),
+    }
+}
+
+/// Whether two place expressions are written alike.
+fn same_place(a: &Expr, b: &Expr) -> bool {
+    match (&strip_vattr(a).val, &strip_vattr(b).val) {
+        (ExprT::Var(x), ExprT::Var(y)) => x.val == y.val,
+        (ExprT::Member(x, f), ExprT::Member(y, g)) => f.val == g.val && same_place(x, y),
+        (ExprT::Deref(x), ExprT::Deref(y)) | (ExprT::Ref(x), ExprT::Ref(y)) => same_place(x, y),
+        _ => false,
+    }
+}
+
+/// A pointer argument without its conversions to other pointer types, which
+/// keep the address. A conversion to an integer may truncate it.
+fn strip_pointer_casts<'e>(tds: &Typedefs, e: &'e Rc<Expr>) -> &'e Rc<Expr> {
+    match &e.val {
+        ExprT::VAttr(_, x) => strip_pointer_casts(tds, x),
+        ExprT::Cast(x, to) if matches!(peel(tds, to).val, TypeT::Pointer(..)) => {
+            strip_pointer_casts(tds, x)
+        }
+        _ => e,
+    }
+}
+
+/// The value of a constant byte count.
+fn const_size(tds: &Typedefs, e: &Expr) -> Option<u64> {
+    match &strip_vattr(e).val {
+        ExprT::IntLit(k, _) => u64::try_from(&**k).ok(),
+        ExprT::SizeOf(t) => palow_sizeof(tds, t),
+        ExprT::Cast(x, to) => const_size(tds, x).filter(|n| {
+            let bits = match &peel(tds, to).val {
+                TypeT::SizeT => 8 * tds.ptr_bytes as u32,
+                TypeT::Int { signed, width } => width - *signed as u32,
+                _ => return false,
+            };
+            bits >= 64 || *n >> bits == 0
+        }),
+        ExprT::BinOp(BinOp::Mul, a, b) => const_size(tds, a)?.checked_mul(const_size(tds, b)?),
+        _ => None,
+    }
+}
+
+enum Count {
+    Const(u64),
+    Expr(Rc<Expr>),
+}
+
+/// How many elements of `esize` bytes the byte count `n` is, where the way it
+/// is written says so.
+fn element_count(tds: &Typedefs, n: &Rc<Expr>, esize: u64) -> Option<Count> {
+    if let Some(k) = const_size(tds, n) {
+        return (k % esize == 0).then_some(Count::Const(k / esize));
+    }
+    if esize == 1 {
+        // `k * sizeof(char)` is `k`.
+        if let ExprT::BinOp(BinOp::Mul, a, b) = &strip_vattr(n).val {
+            for (x, y) in [(a, b), (b, a)] {
+                if const_size(tds, y) == Some(1) {
+                    return Some(Count::Expr(x.clone()));
+                }
+            }
+        }
+        return Some(Count::Expr(n.clone()));
+    }
+    let ExprT::BinOp(BinOp::Mul, a, b) = &strip_vattr(n).val else {
+        return None;
+    };
+    [(a, b), (b, a)]
+        .into_iter()
+        .find(|(_, y)| const_size(tds, y) == Some(esize))
+        .map(|(x, _)| Count::Expr(x.clone()))
+}
+
+/// Rewrite `memcpy(d, s, n)` and `memmove(d, s, n)` of one whole object into
+/// `*d = *s`, before anything looks at what the bodies write. Both pointers
+/// must be to storage of one type, whose size `n` is: the same bytes at the
+/// same type are the same value. Only the C library's functions are meant, so
+/// one with a contract or a body of the program's own keeps its calls.
+fn lower_object_copies(tds: &Typedefs, base: &Env, tu: &TranslationUnit) -> TranslationUnit {
+    let mut tu = tu.clone();
+    let mut names: HashSet<String> = HashSet::from(["memcpy".into(), "memmove".into()]);
+    for decl in &tu.decls {
+        match &decl.val {
+            DeclT::FnDefn(d) => {
+                names.remove(&*d.decl.name.val);
+            }
+            DeclT::FnDecl(d)
+                if !d.requires.is_empty()
+                    || !d.ensures.is_empty()
+                    || tu.excluded_bodies.contains(&d.name.val) =>
+            {
+                names.remove(&*d.name.val);
+            }
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        return tu;
+    }
+    for decl in &mut tu.decls {
+        if let DeclT::FnDefn(d) = &mut decl.val {
+            let mut env = base.clone();
+            env.push_fn_decl_args_for_body(&d.decl);
+            lower_copies_in(tds, &env, &names, &mut d.body);
+        }
+    }
+    tu
+}
+
+fn lower_copies_in(tds: &Typedefs, env: &Env, names: &HashSet<String>, body: &mut Stmts) {
+    let mut env = env.clone();
+    for i in 0..body.len() {
+        if let StmtT::Call(e) = &body[i].val
+            && let ExprT::FnCall(f, args) = &strip_casts(e).val
+            && names.contains(&*f.val.to_string())
+            && let Some((d, s)) = object_copy(tds, &env, args)
+        {
+            body[i] = StmtT::Assign(d, s).with_loc(body[i].loc.clone());
+        }
+        match &body[i].val {
+            StmtT::If { .. }
+            | StmtT::Match { .. }
+            | StmtT::While { .. }
+            | StmtT::GotoBlock { .. } => match &mut Rc::make_mut(&mut body[i]).val {
+                StmtT::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    lower_copies_in(tds, &env, names, Rc::make_mut(then_branch));
+                    lower_copies_in(tds, &env, names, Rc::make_mut(else_branch));
+                }
+                StmtT::Match {
+                    branches,
+                    default_branch,
+                    ..
+                } => {
+                    for b in Rc::make_mut(branches) {
+                        lower_copies_in(tds, &env, names, Rc::make_mut(&mut Rc::make_mut(b).body));
+                    }
+                    lower_copies_in(tds, &env, names, Rc::make_mut(default_branch));
+                }
+                StmtT::While { body, .. } | StmtT::GotoBlock { body, .. } => {
+                    lower_copies_in(tds, &env, names, Rc::make_mut(body));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        env.push_stmt(&body[i]);
+    }
+}
+
+/// The two places of a `memcpy` that copies one whole object.
+fn object_copy(tds: &Typedefs, env: &Env, args: &Exprs) -> Option<(Rc<Expr>, Rc<Expr>)> {
+    let [d, s, n] = &args[..] else {
+        return None;
+    };
+    let n = const_size(tds, n)?;
+    let place = |p: &Rc<Expr>| -> Option<(Rc<Expr>, Rc<Type>)> {
+        let p = strip_pointer_casts(tds, p);
+        let ty = env.infer_expr(p).ok()?.to_rc();
+        match &peel(tds, &ty).val {
+            TypeT::FixedArray(t, _) => {
+                let zero =
+                    ExprT::IntLit(Rc::new(BigInt::ZERO), TypeT::SizeT.with_loc(p.loc.clone()))
+                        .with_loc(p.loc.clone());
+                let first = ExprT::Index(p.clone(), zero).with_loc(p.loc.clone());
+                Some((first, t.clone()))
+            }
+            TypeT::Pointer(t, _) => Some((deref_of(p), t.clone())),
+            _ => None,
+        }
+    };
+    let ((d, dt), (s, st)) = (place(d)?, place(s)?);
+    if palow_name(tds, &dt)? != palow_name(tds, &st)? || palow_sizeof(tds, &dt)? != n {
+        return None;
+    }
+    let s = match env.vtype_eq(dt.clone().into(), st.into()) {
+        true => s,
+        false => ExprT::Cast(s.clone(), dt).with_loc(s.loc.clone()),
+    };
+    Some((d, s))
 }
 
 fn is_zero(e: &Expr) -> bool {
