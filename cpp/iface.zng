@@ -237,9 +237,12 @@ mod crate::clang {
         fn mk_ghost_seq(&mut self, Rc<SourceInfo>, u32, &SnippetMap, Rc<Expr>) -> Rc<Expr>;
         fn parse_ghost_arg(&mut self, &mut DeclBuilder, Rc<SourceInfo>, u32, &SnippetMap);
 
-        fn parse_rvalue(&mut self, Rc<SourceInfo>, u32, &SnippetMap) -> Rc<Expr>;
-
         fn mk_type_refine_value(&mut self, Rc<SourceInfo>, Rc<Type>, u32, u32, &SnippetMap) -> Rc<Type>;
+        fn declares_name(&self, &str) -> bool;
+        fn record_local_name(&mut self, Rc<SourceInfo>, &str, &str);
+        fn clear_spec_names(&mut self);
+        fn add_spec_name(&mut self, &str, &str, bool, Rc<SourceInfo>);
+        fn parse_rvalue(&mut self, Rc<SourceInfo>, u32, &SnippetMap) -> Rc<Expr>;
 
         fn report_diag(&mut self, Rc<SourceInfo>, bool, &str);
 

@@ -945,4 +945,15 @@ pub struct TranslationUnit {
     /// Whether a type in the unit has a non-default address space. Contracts
     /// do not see address spaces, so they refuse what depends on them.
     pub uses_address_spaces: bool,
+    /// The locals that go by another name than in the source.
+    pub local_names: Vec<LocalName>,
+}
+
+/// A local of `function` that the translation calls `name`, because its source
+/// name also names something else there.
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+pub struct LocalName {
+    pub function: Location,
+    pub name: Rc<str>,
+    pub source: Rc<str>,
 }

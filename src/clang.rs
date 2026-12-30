@@ -7,10 +7,15 @@ use crate::{
         parse_let_signature, parse_refine_value_binding, parse_type_name, process_inline_pulse,
     },
     ir::*,
+    pass::merge::{rename_expr_in_place, rename_inline_pulse_in_place, rename_type_in_place},
     vfs::VFS,
 };
 use core::slice;
-use std::{collections::HashSet, rc::Rc, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    str::FromStr,
+};
 
 mod generated {
     use crate::vfs::VFS;
@@ -55,6 +60,8 @@ pub struct Ctx<'a> {
     diagnostics: Diagnostics,
     spec_ctx: SpecContext,
     symbols: crate::pass::linkage::UnitSymbols,
+    /// What the names of renamed locals mean in the annotation parsed next.
+    spec_names: HashMap<Rc<str>, Rc<Ident>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -89,10 +96,12 @@ impl<'a> Ctx<'a> {
                 max_align: 16,
                 excluded_bodies: Default::default(),
                 uses_address_spaces: false,
+                local_names: Vec::new(),
             },
             diagnostics: Diagnostics::empty(),
             spec_ctx: SpecContext::default(),
             symbols: crate::pass::linkage::UnitSymbols::default(),
+            spec_names: HashMap::new(),
         }
     }
 
@@ -262,6 +271,31 @@ impl<'a> Ctx<'a> {
         } else {
             self.mk_ident(name, loc)
         }
+    }
+
+    /// Whether PAL's own declarations, such as `_let`, define `name`.
+    fn declares_name(&self, name: &str) -> bool {
+        self.translation_unit
+            .decls
+            .iter()
+            .any(|d| matches!(&d.val, DeclT::LetDecl(l) if &*l.name.val == name))
+    }
+
+    fn record_local_name(&mut self, function: Rc<SourceInfo>, source: &str, name: &str) {
+        self.translation_unit.local_names.push(LocalName {
+            function: function.location().clone(),
+            name: Rc::from(name),
+            source: Rc::from(source),
+        });
+    }
+
+    fn clear_spec_names(&mut self) {
+        self.spec_names.clear();
+    }
+
+    fn add_spec_name(&mut self, source: &str, name: &str, block_object: bool, loc: Rc<SourceInfo>) {
+        let ident = self.mk_symbol_ident(name, block_object, loc);
+        self.spec_names.insert(Rc::from(source), ident);
     }
 
     fn intern_str(&mut self, s: &str) -> Rc<str> {
@@ -554,13 +588,16 @@ impl<'a> Ctx<'a> {
     fn mk_ghost_stmt(&mut self, loc: Rc<SourceInfo>, idx: u32, snippets: &SnippetMap) -> Rc<Stmt> {
         match snippets.snippets.get(&idx) {
             Some(code) => {
-                let pulse_code = process_inline_pulse(
+                let mut pulse_code = process_inline_pulse(
                     &mut self.diagnostics,
                     &loc,
                     code,
                     snippets,
                     &self.spec_ctx,
                 );
+                if !self.spec_names.is_empty() {
+                    rename_inline_pulse_in_place(&mut pulse_code, &self.spec_names);
+                }
                 mk_ast(loc, StmtT::GhostStmt(Rc::new(pulse_code)))
             }
             None => {
@@ -606,7 +643,14 @@ impl<'a> Ctx<'a> {
 
     fn parse_rvalue(&mut self, loc: Rc<SourceInfo>, idx: u32, snippets: &SnippetMap) -> Rc<Expr> {
         match snippets.snippets.get(&idx) {
-            Some(code) => parse_expr(&mut self.diagnostics, &loc, code, snippets, &self.spec_ctx),
+            Some(code) => {
+                let mut expr =
+                    parse_expr(&mut self.diagnostics, &loc, code, snippets, &self.spec_ctx);
+                if !self.spec_names.is_empty() {
+                    rename_expr_in_place(Rc::make_mut(&mut expr), &self.spec_names);
+                }
+                expr
+            }
             None => {
                 self.report_diag(loc.clone(), true, "internal error: invalid code snippet");
                 ExprT::Error(TypeT::Error.with_loc(loc.clone())).with_loc(loc)
@@ -641,7 +685,11 @@ impl<'a> Ctx<'a> {
             snippets,
             &self.spec_ctx,
         );
-        TypeT::RefineValue(ty, binding_name, binding_type, pred).with_loc(loc)
+        let mut ty = TypeT::RefineValue(ty, binding_name, binding_type, pred).with_loc(loc);
+        if !self.spec_names.is_empty() {
+            rename_type_in_place(Rc::make_mut(&mut ty), &self.spec_names);
+        }
+        ty
     }
 
     fn report_diag(&mut self, loc: Rc<SourceInfo>, is_err: bool, msg: &str) {
