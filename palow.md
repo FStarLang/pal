@@ -6719,6 +6719,13 @@ Limitations:
     `?:` arm or behind `&&`) are still refused. `test/variadic_args` covers
     these. `_pure` on a variadic function is refused (#666): with the
     arguments dropped, calls that differ only in them would be equal.
+    A dropped pointer to non-`const` storage is refused if the callee may
+    write through it (#708), since the caller would keep the old value. As
+    for a `void *` (item 117), a contract settles it; so does a body with no
+    `va_start`, or a literal `printf` format with no `%n`. The `printf`
+    family is known by name, since the frontend runs with `-fno-builtin` and
+    clang then gives it no `format` attribute (`variadic_write`,
+    `variadic_write_diag`).
 
 30. **Loops in functions with `_out` parameters** (#347). `loop_` used to
     refuse any loop in such a function. A single, non-struct `_out` is now

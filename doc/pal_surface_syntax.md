@@ -98,6 +98,12 @@ smaller than the width. Parentheses and implicit value conversions (including
 default promotions) are allowed. Dereferences, member/subscript reads,
 division, signed arithmetic, side effects, and other unsupported extra
 expressions are rejected rather than silently skipping their evaluation.
+An argument that is a pointer to non-`const` storage, or a struct holding one,
+is an error unless something says the callee does not write through it
+(`test/variadic_write`, `test/variadic_write_diag`): a `_requires` or
+`_ensures` on the callee (`_ensures(true)` will do), a body that does not use
+`va_start`, or a literal `printf` format without `%n`. Casting the argument to
+a pointer to `const` also works.
 Indirect variadic calls and variadic argument extraction are not supported.
 A variadic function cannot be `_pure`, since its result could depend on the
 arguments that are dropped, and a specification cannot pass variadic arguments
