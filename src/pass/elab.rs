@@ -1231,7 +1231,7 @@ impl<'a> Elaborator<'a> {
                 self.cast_to_slprop(env, v);
             }
             StmtT::GhostStmt(code) => self.elab_inline_pulse_code(env, Rc::make_mut(code)),
-            StmtT::Goto(_) => {}
+            StmtT::Goto(_) | StmtT::ScopeEnd(_) => {}
             StmtT::Label { ensures, .. } => {
                 self.elab_slprops(env, Rc::make_mut(ensures));
             }

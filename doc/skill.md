@@ -254,7 +254,8 @@ Naming conventions you will meet constantly:
 
 - **`var_X`** — a parameter `X`'s value (an F* value; pointers are `ptr`).
 - **`loc_X`** — the stack address of local `X`; the body reads it with
-  `T_read loc_X` into a fresh `tmpN_X`.
+  `T_read loc_X` into a fresh `tmpN_X`. Its ownership is gone once `X`'s C
+  block has ended.
 - **`val_X`** — the erased value behind pointer parameter `X` at entry;
   **`val_X'`** the one at exit. **`perm_X`** is the permission of a `const`
   parameter; **`own_X`** the `struct_T_own_spec` of what its pointers reach.
