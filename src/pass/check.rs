@@ -429,7 +429,9 @@ impl<'a> Checker<'a> {
                     self.report(format!("unknown function {}", f.val), &rval.loc);
                     return;
                 };
-                if fn_decl.args.len() != args.len() {
+                // Before `elab`, which reports a wrong number of arguments to
+                // the user and replaces the call, this is not an internal error.
+                if self.check_types && fn_decl.args.len() != args.len() {
                     self.report(
                         format!(
                             "incorrect number of arguments, expected {}, got {}",

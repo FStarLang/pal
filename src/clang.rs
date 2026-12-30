@@ -7,10 +7,15 @@ use crate::{
         parse_refine_value_binding, parse_type_name, process_inline_pulse,
     },
     ir::*,
+    pass::merge::{rename_expr_in_place, rename_inline_pulse_in_place, rename_type_in_place},
     vfs::VFS,
 };
 use core::slice;
-use std::{collections::HashSet, rc::Rc, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    str::FromStr,
+};
 
 mod generated {
     use crate::vfs::VFS;
@@ -55,6 +60,8 @@ pub struct Ctx<'a> {
     diagnostics: Diagnostics,
     target_int_widths: TargetIntWidths,
     symbols: crate::pass::linkage::UnitSymbols,
+    /// What the names of renamed locals mean in the annotation parsed next.
+    spec_names: HashMap<Rc<str>, Rc<Ident>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -89,10 +96,12 @@ impl<'a> Ctx<'a> {
                 max_align: 16,
                 excluded_bodies: Default::default(),
                 uses_address_spaces: false,
+                local_names: Vec::new(),
             },
             diagnostics: Diagnostics::empty(),
             target_int_widths: TargetIntWidths::default(),
             symbols: crate::pass::linkage::UnitSymbols::default(),
+            spec_names: HashMap::new(),
         }
     }
 
@@ -232,6 +241,31 @@ impl<'a> Ctx<'a> {
         } else {
             self.mk_ident(name, loc)
         }
+    }
+
+    /// Whether PAL's own declarations, such as `_let`, define `name`.
+    fn declares_name(&self, name: &str) -> bool {
+        self.translation_unit
+            .decls
+            .iter()
+            .any(|d| matches!(&d.val, DeclT::LetDecl(l) if &*l.name.val == name))
+    }
+
+    fn record_local_name(&mut self, function: Rc<SourceInfo>, source: &str, name: &str) {
+        self.translation_unit.local_names.push(LocalName {
+            function: function.location().clone(),
+            name: Rc::from(name),
+            source: Rc::from(source),
+        });
+    }
+
+    fn clear_spec_names(&mut self) {
+        self.spec_names.clear();
+    }
+
+    fn add_spec_name(&mut self, source: &str, name: &str, block_object: bool, loc: Rc<SourceInfo>) {
+        let ident = self.mk_symbol_ident(name, block_object, loc);
+        self.spec_names.insert(Rc::from(source), ident);
     }
 
     fn intern_str(&mut self, s: &str) -> Rc<str> {
@@ -524,13 +558,16 @@ impl<'a> Ctx<'a> {
     fn mk_ghost_stmt(&mut self, loc: Rc<SourceInfo>, idx: u32, snippets: &SnippetMap) -> Rc<Stmt> {
         match snippets.snippets.get(&idx) {
             Some(code) => {
-                let pulse_code = process_inline_pulse(
+                let mut pulse_code = process_inline_pulse(
                     &mut self.diagnostics,
                     &loc,
                     code,
                     snippets,
                     &self.target_int_widths,
                 );
+                if !self.spec_names.is_empty() {
+                    rename_inline_pulse_in_place(&mut pulse_code, &self.spec_names);
+                }
                 mk_ast(loc, StmtT::GhostStmt(Rc::new(pulse_code)))
             }
             None => {
@@ -579,18 +616,62 @@ impl<'a> Ctx<'a> {
 
     fn parse_rvalue(&mut self, loc: Rc<SourceInfo>, idx: u32, snippets: &SnippetMap) -> Rc<Expr> {
         match snippets.snippets.get(&idx) {
-            Some(code) => parse_expr(
-                &mut self.diagnostics,
-                &loc,
-                code,
-                snippets,
-                &self.target_int_widths,
-            ),
+            Some(code) => {
+                let mut expr = parse_expr(
+                    &mut self.diagnostics,
+                    &loc,
+                    code,
+                    snippets,
+                    &self.target_int_widths,
+                );
+                if !self.spec_names.is_empty() {
+                    rename_expr_in_place(Rc::make_mut(&mut expr), &self.spec_names);
+                }
+                expr
+            }
             None => {
                 self.report_diag(loc.clone(), true, "internal error: invalid code snippet");
                 ExprT::Error(TypeT::Error.with_loc(loc.clone())).with_loc(loc)
             }
         }
+    }
+
+    fn mk_type_refine_value(
+        &mut self,
+        loc: Rc<SourceInfo>,
+        ty: Rc<Type>,
+        binding_idx: u32,
+        pred_idx: u32,
+        snippets: &SnippetMap,
+    ) -> Rc<Type> {
+        let binding_code = match snippets.snippets.get(&binding_idx) {
+            Some(code) => code,
+            None => return TypeT::Error.with_loc(loc),
+        };
+        let pred_code = match snippets.snippets.get(&pred_idx) {
+            Some(code) => code,
+            None => return TypeT::Error.with_loc(loc),
+        };
+
+        // We need a mutable Diagnostics for parsing — create a temporary one.
+        // Errors will be lost here, but this is consistent with how other type
+        // attribute helpers work (they report errors via the Ctx later).
+        let mut diagnostics = Diagnostics::empty();
+
+        let (binding_name, binding_type) =
+            match parse_refine_value_binding(&mut diagnostics, &loc, binding_code) {
+                Some(r) => r,
+                None => return TypeT::Error.with_loc(loc),
+            };
+
+        let target_widths = TargetIntWidths::default();
+        let pred = parse_expr(&mut diagnostics, &loc, pred_code, snippets, &target_widths);
+
+        let mut ty = TypeT::RefineValue(ty, binding_name, binding_type, pred).with_loc(loc);
+        if !self.spec_names.is_empty() {
+            rename_type_in_place(Rc::make_mut(&mut ty), &self.spec_names);
+        }
+        ty
     }
 
     fn report_diag(&mut self, loc: Rc<SourceInfo>, is_err: bool, msg: &str) {
@@ -873,38 +954,6 @@ fn mk_type_refine_always(loc: Rc<SourceInfo>, ty: Rc<Type>, p: Rc<Expr>) -> Rc<T
 }
 fn mk_type_refine_uninit(loc: Rc<SourceInfo>, ty: Rc<Type>, p: Rc<Expr>) -> Rc<Type> {
     TypeT::RefineUninit(ty, p).with_loc(loc)
-}
-fn mk_type_refine_value(
-    loc: Rc<SourceInfo>,
-    ty: Rc<Type>,
-    binding_idx: u32,
-    pred_idx: u32,
-    snippets: &SnippetMap,
-) -> Rc<Type> {
-    let binding_code = match snippets.snippets.get(&binding_idx) {
-        Some(code) => code,
-        None => return TypeT::Error.with_loc(loc),
-    };
-    let pred_code = match snippets.snippets.get(&pred_idx) {
-        Some(code) => code,
-        None => return TypeT::Error.with_loc(loc),
-    };
-
-    // We need a mutable Diagnostics for parsing — create a temporary one.
-    // Errors will be lost here, but this is consistent with how other type
-    // attribute helpers work (they report errors via the Ctx later).
-    let mut diagnostics = Diagnostics::empty();
-
-    let (binding_name, binding_type) =
-        match parse_refine_value_binding(&mut diagnostics, &loc, binding_code) {
-            Some(r) => r,
-            None => return TypeT::Error.with_loc(loc),
-        };
-
-    let target_widths = TargetIntWidths::default();
-    let pred = parse_expr(&mut diagnostics, &loc, pred_code, snippets, &target_widths);
-
-    TypeT::RefineValue(ty, binding_name, binding_type, pred).with_loc(loc)
 }
 fn mk_type_plain(loc: Rc<SourceInfo>, ty: Rc<Type>) -> Rc<Type> {
     TypeT::Plain(ty).with_loc(loc)

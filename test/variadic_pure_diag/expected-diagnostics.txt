@@ -1,0 +1,6 @@
+# Expected translation diagnostic substrings
+variadic_pure_diag.c:6: `vsum` is variadic and cannot be _pure
+variadic_pure_diag.c:17: wrong number of arguments to `vsum`: expected 1, got 2
+variadic_pure_diag.c:22: `later` is variadic and cannot be _pure
+variadic_pure_diag.c:24: `defined` is variadic and cannot be _pure
+variadic_pure_diag.c:29: `admitted` is variadic and cannot be _pure

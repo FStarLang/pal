@@ -99,6 +99,9 @@ default promotions) are allowed. Dereferences, member/subscript reads,
 division, signed arithmetic, side effects, and other unsupported extra
 expressions are rejected rather than silently skipping their evaluation.
 Indirect variadic calls and variadic argument extraction are not supported.
+A variadic function cannot be `_pure`, since its result could depend on the
+arguments that are dropped, and a specification cannot pass variadic arguments
+(`test/variadic_pure_diag`).
 
 For example, `read_first(int *first, ...)` may return `*first`, and a caller
 may use `read_first(&a, &b, &c)`. Only `&a` is passed in the generated Pulse
@@ -312,7 +315,7 @@ For `do { ... } while (cond)`, PAL desugars to `while (first || cond)` with a fr
 
 Pulse computes the state after an `if` itself, so an `if` usually needs no annotation. An `_ensures` on an `if` that states ownership (an `_slprop` clause) is the join, and PAL frames in the points-to of every live slot the clause does not name with `$&(x)`.
 
-A pure `_ensures` (anything but `_live`) on an `if` is also emitted as its join. Pulse's own join forgets every fact about a value an arm computed -- a loop inside an arm leaves nothing behind about the locals it moved -- so the clause is what is known after the `if` about the locals the arms write; a local neither arm writes keeps its value and what is known about it, and a walked pointer keeps its `walk_ok`. In it a local is its value after the `if`, and `_old(x)` is a parameter's entry value:
+A pure `_ensures` (anything but `_live`) on an `if` is also emitted as its join. Pulse's own join forgets every fact about a value an arm computed -- a loop inside an arm leaves nothing behind about the locals it moved -- so the clause is what is known after the `if` about the locals the arms write; a local neither arm writes -- by assignment, through a pointer, or by passing it to a parameter that is not `const` -- keeps its value and what is known about it, and a walked pointer keeps its `walk_ok`. In it a local is its value after the `if`, and `_old(x)` is a parameter's entry value:
 
 ```c
 if (n && *p != c)
@@ -340,9 +343,15 @@ A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:`
 
 A label may carry `_ensures` clauses, which hold whenever control reaches it, by a `goto` or by falling through: `finish: _ensures(...)`. PAL checks them at every path into the label, so they accept the same language as `_assert`: array contents of parameters and of locals that alias them, `_length`, quantifiers over memory, `_old(p)[k]` and `_old(p[k])` (`test/label_array_ensures`, after musl's `strlcpy`).
 
-A label that more than one `goto` reaches and whose `_ensures` states more than `_live` is a join, as for a `switch`: the code after it is translated once, and of what the paths into it may change it knows only what the clause says (`test/label_join`). The code after any other label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local of the same name as a variable that code, or the label's `_ensures`, names (a field of the same name, as in `s->n`, does not count): the name there means the outer variable, which PAL reports rather than confuse with the local; rename the local (`test/goto_shadow_reject`, `test/goto_clause_shadow_reject`, `test/goto_shadow`).
+A label that more than one `goto` reaches and whose `_ensures` states more than `_live` is a join, as for a `switch`: the code after it is translated once, and of what the paths into it may change it knows only what the clause says (`test/label_join`). The code after any other label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local when the code after the label declares another of the same name; PAL reports it, and renaming one of them helps (`test/goto_shadow_reject`, `test/goto_shadow`). A local of that block that hides an outer variable is no problem: the code after the label, and the label's `_ensures`, mean the outer one (`test/goto_clause_shadow_reject`).
 
-More generally, a block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
+### Shadowing
+
+A local may have the name of a global, a function, an enumeration constant or a `_let`, and in an `if` arm or a loop body that of a local around it. As in C, the name is the local from its declaration to the end of its block; an annotation means whatever the name means where the annotation stands (`test/local_hides_global`). The generated code calls such a local `x_2`, `x_3` and so on; antiquotations take care of that, and so does raw Pulse that spells a generated name out (`var_x`, `val_x`). The flag of a `_do_while_first` or `_do_while_cond` may not reuse a name that is in scope (`test/do_while_flag_hides_bad`).
+
+A parameter that has the name of a global or a `_let` hides it in the whole function, its contract included, whether or not the function has a body: `_live(g)` and `_old(g)` are the parameter's, and the function is given no access to the global. It is renamed in the generated code in the same way.
+
+A block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
 
 ### Refinements for data types
 
@@ -478,7 +487,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position.
+- `_pure` — function has no effects; callable in spec position. Refused on a variadic function.
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.

@@ -931,6 +931,7 @@ impl PrettyIR for DeclT {
     }
 }
 
+impl_display_using_prettyir!(DeclT);
 impl_display_using_prettyir!(TranslationUnit);
 
 impl PrettyIR for TranslationUnit {

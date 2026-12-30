@@ -1,15 +1,17 @@
 #include "pal.h"
 #include <stdint.h>
 
-static const int private_number = 1;
+/* The block's local is in the way of a name declared only later. */
 int shadowed_annotation(void) {
-    { int private_number = 7; }
-    _ghost_stmt(assert (pure ($(private_number) == 1)));
-    return private_number;
+    { int late_number = 7; }
+    _ghost_stmt(assert (pure ($(late_number) == 1)));
+    return 1;
 }
+static const int late_number = 1;
+static const int private_number = 1;
 int raw_private_reference(void) {
     _ghost_stmt(assert (pure (Global_private_number.var_private_number == 1)));
-    return private_number;
+    return private_number + late_number;
 }
 int static_local(void) {
     static int value;
