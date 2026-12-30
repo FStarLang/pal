@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -155,8 +155,38 @@ fn write_if_changed(path: &PathBuf, contents: &[u8]) {
     std::fs::write(path, contents).unwrap();
 }
 
+/// Puts the source's names back into diagnostics about renamed locals.
+fn restore_local_names(diags: &mut Diagnostics, local_names: &[ir::LocalName]) {
+    for diag in &mut diags.diags {
+        let names: HashMap<&str, &str> = local_names
+            .iter()
+            .filter(|l| {
+                l.function.file_name == diag.loc.file_name
+                    && l.function.range.start <= diag.loc.range.start
+                    && diag.loc.range.start <= l.function.range.end
+            })
+            .map(|l| (&*l.name, &*l.source))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut msg = String::new();
+        let mut rest = diag.msg.as_str();
+        while let Some(c) = rest.chars().next() {
+            let len = rest
+                .find(|d| is_ident(d) != is_ident(c))
+                .unwrap_or(rest.len());
+            let (token, tail) = rest.split_at(len);
+            msg.push_str(names.get(token).unwrap_or(&token));
+            rest = tail;
+        }
+        diag.msg = msg;
+    }
+}
+
 fn serialize_diags(diags: &Diagnostics) -> String {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
 
     // Group diagnostics by source file
     let mut by_file: HashMap<&str, Vec<lsp_types::Diagnostic>> = HashMap::new();
@@ -241,6 +271,7 @@ fn main() {
         max_align: 16,
         excluded_bodies: Default::default(),
         uses_address_spaces: false,
+        local_names: Vec::new(),
     };
     let mut diags = Diagnostics::empty();
     let identities = pass::linkage::identities(&cli.files).unwrap_or_else(|message| {
@@ -362,6 +393,7 @@ fn main() {
         combined_tu.max_align = tu.max_align;
         combined_tu.excluded_bodies.extend(tu.excluded_bodies);
         combined_tu.uses_address_spaces |= tu.uses_address_spaces;
+        combined_tu.local_names.extend(tu.local_names);
     }
     let defined: HashSet<&str> = combined_tu
         .decls
@@ -553,6 +585,7 @@ fn main() {
             }
         }
     }
+    restore_local_names(&mut diags, &combined_tu.local_names);
     if let Some(outdir) = &cli.outdir {
         let outdir = Path::new(&outdir).to_path_buf();
         std::fs::create_dir_all(&outdir).unwrap();
