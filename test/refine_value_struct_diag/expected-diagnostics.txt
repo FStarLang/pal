@@ -1,0 +1,14 @@
+# Expected translation diagnostic substrings
+bit-field `b` has a refinement, which no contract can state
+`Func_elems_value`: its contract is weakened: parameter var_b has a `_refine_value` that cannot be stated there: it is on the elements of field `a` of struct elems, on struct decl
+`Func_elems_body`: its contract is weakened: what parameter var_p points to has a `_refine_value` that cannot be stated there: it is on the elements of field `a` of struct elems, on struct decl
+`Func_scalars_pointer`: its contract is weakened: what parameter var_p points to has a `_refine_value` that cannot be stated there: it is on the elements of field `a` of struct scalars
+`Func_flexible_tail`: its contract is weakened: what parameter var_p points to has a `_refine_value` that cannot be stated there: it is on the elements of field `tail` of struct flexible, on struct decl
+`Func_union_member`: its contract is weakened: what parameter var_p points to has a `_refine_value` that cannot be stated there: it is on member `d` of union
+`Func_owned_buffer`: its contract is weakened: what parameter var_p points to has a `_refine_value` that cannot be stated there: it is on the target of field `q` of struct buffer, on struct decl
+`Func_owned_target`: its contract is weakened: what parameter var_p points to has a `_refine_value` that cannot be stated there: it is on the target of field `q` of struct target
+`Func_scalar_array`: its contract is weakened: a is an array, and the `_refine_value` on the type of its elements cannot be stated of each
+`Func_owner_array`: its contract is weakened: parameter var_a is an array of struct owner, whose refinement is not a proposition about the value of each element
+`Func_owner_return`: its contract is weakened: a `_refine_value` on the type of what is returned states ownership, which a struct returned by value cannot carry
+`Func_elems_return`: its contract is weakened: what is returned has a `_refine_value` that cannot be stated there: it is on the elements of field `a` of struct elems, on struct decl
+`Global_constant`: its contract is weakened: an immutable global is a constant, and the `_refine_value` on struct decl is not stated of it

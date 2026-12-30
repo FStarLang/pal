@@ -365,10 +365,20 @@ PAL generates predicates for compound types (`palow.md`). These can be further e
 | `_refine(p)`                | when the value is initialized             |
 | `_refine_always(p)`         | always, even when uninitialised           |
 | `_refine_uninit(p)`         | only when uninitialised (`_out` parameters) |
-| `_refine_value(bind, pred)` | as `_refine`, but binding name is `bind`  |
+| `_refine_value(T v, pred)`  | as `_refine`, for some value `v` of type `T` that `pred` relates to `this` |
 | `_refines(p)` (on a field)  | as `_refine`, with the struct's other fields in scope by name |
 
 A refinement does *not* change the runtime representation. A pure refinement is stated as a `pure` conjunct beside the ownership of a value of that type, wherever the contract states that ownership (parameter, pointee, return value), at both ends. A refinement cast to `_slprop` is ownership: it is stated in `requires`, and also in `ensures` unless the parameter is `_consumes`.
+
+`_refine_value(T v, pred)` says that `pred` holds for some `v`. On a parameter, a pointer field, a returned value or a typedef of one, `v` is an argument of the generated contract, which a `_letimpure` accessor can read. On a struct declaration, on a scalar or struct field and on what a pointer parameter points to it is `_exists(T v, pred)`, or `exists* v. pred` when `pred` is ownership, stated wherever a `_refine` in the same place is:
+
+```c
+struct _refine_value(uint32_t v, v == this.n && v < 5) small { uint32_t n; };
+
+uint32_t get(struct small *p) _ensures(return < 5) { return p->n; }
+```
+
+`T` is a single type name; `v == e` in `pred` spares the solver from having to find `v`. PAL reports an error where a contract holds a refined value but cannot state its `_refine_value`: on the elements of an array field, of a flexible array member or of an owned buffer, on a member of a union, on a bit-field, on a typedef'd scalar that is the element of an `_array` parameter or the target of an owned pointer field, on an immutable global (except through a field, whose record type has it), and, when it states ownership, on a struct returned by value or in an `_array` (`test/refine_value_struct`, `test/refine_value_struct_bad`, `test/refine_value_struct_diag`).
 
 **On a typedef** — the refinement fires for every use of the typedef.
 
@@ -490,7 +500,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position. Refused on a variadic function. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, `_refine_value`, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
+- `_pure` — function has no effects; callable in spec position. Refused on a variadic function. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, a `_refine_value` on the parameter, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.

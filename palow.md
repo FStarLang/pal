@@ -8241,10 +8241,33 @@ Limitations:
     `ensures`. With no body and something promised, the invariants of a
     struct passed by value are required too, and a refinement a term cannot
     require makes the function an ordinary one; where that one's contract
-    would lose it as well (a `_refine_value` on a struct, refined elements of
-    an array field) it is an error. A function with a body does not require
+    would lose it as well (refined elements of an array field) it is an error. A function with a body does not require
     the struct's invariants: it is checked without them, and may be what they
     are written with. Also, `_plain _refine(p) T x` lost `p` for every
     function, because the clause sits below the `_plain`; it is written on
     the parameter, so it is stated (`pure_refine`, `pure_refine_bad`,
     `pure_refine_diag`).
+116. **A `_refine_value` on a struct is an existential.** One written on a
+    parameter binds an implicit of the contract, but one on a struct's
+    declaration or field was collected and then dropped by every consumer, so
+    `struct _refine_value(uint32_t v, v == this.n && v < 5) S` promised
+    nothing (#704). Each is now the clause `_exists(T v, p)`, made once
+    (`Typedefs::value_clause`) and handed to the code that carries a
+    `_refine`: contracts at both ends, the record's field types, the
+    `seq_forall` of an array's elements, a returned value, a `Pure` type, and
+    -- for these clauses only -- a mutable global. A `v == e` conjunct
+    eliminates the binder, as for any `_exists`. An ownership clause is
+    `exists* v. ...`, a conjunct of its own beside the points-to. The binder
+    is renamed if `this` stands for a parameter of the same name.
+
+    What a `_refine_value` on a pointer parameter's target says is about the
+    pointee, not about the pointer, and is stated of the pointee's value.
+
+    Not every place can carry a clause, and `_refine` itself is silent in
+    some of them. `unstated_value` walks the type of each value a contract
+    holds and finds a `_refine_value` nothing states -- elements of an array
+    field, a union member, the target of an owned pointer field where the
+    ownership predicate has no refinement -- and that is an error. Bit-fields
+    lost their annotations in the frontend; a refined one is now refused,
+    whichever annotation it has (`refine_value_struct`,
+    `refine_value_struct_bad`, `refine_value_struct_diag`).

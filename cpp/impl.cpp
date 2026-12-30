@@ -1048,7 +1048,10 @@ public:
       unsigned width = f->getBitWidthValue();
       builder.field_bitfield(
           ctx.mk_ident(toStr(fieldNameStr(f)), std::move(floc)),
-          trQualType(f->getType(), f->getSourceRange(), liftStructs), width);
+          trTypeAttrs(
+              f->getAttrs(),
+              trQualType(f->getType(), f->getSourceRange(), liftStructs)),
+          width);
       return;
     }
     auto qt = f->getType();
