@@ -237,6 +237,13 @@ cargo run -- --print-ir myfile.c         # dump IR, no files written
 cargo run -- --time-passes -o out/ myfile.c  # per-pass timing
 ```
 
+F\* reports errors at lines of the generated `.fst`, whose `// myfile.c:12`
+comments say which C line each part comes from. In a checkout,
+`test/c-locations.py` adds that C location to F\*'s errors, as `make verify`
+in a test directory does; `python3 test/c-locations.py --dir out/ < fstar.log`
+does it for saved output, given the same `out/` that F\* checked to produce
+the log. See [Internals](doc/internals.md#4-diagnostics).
+
 ### CLI
 
 ```

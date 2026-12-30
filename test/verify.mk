@@ -10,6 +10,14 @@ OUT_DIR    ?= out
 EXPECTED_FAILURES_FILE ?=
 EXPECTED_FAILURE_TEXT_FILE ?=
 
+# F* reports errors at lines of the generated code. F* runs through
+# `c-locations.py`, which adds to each the C line the nearest `// file.c:line`
+# comment above it names. It is used only if it runs, so that an expected
+# failure cannot pass for want of python3, and not at all when this file is
+# copied alone.
+C_LOCATIONS_PY := $(wildcard $(dir $(lastword $(MAKEFILE_LIST)))c-locations.py)
+C_LOCATIONS := $(if $(C_LOCATIONS_PY),$(if $(shell python3 $(C_LOCATIONS_PY) -- true 2>/dev/null && echo ok),python3 $(C_LOCATIONS_PY) --dir $(OUT_DIR) --))
+
 FSTAR = $(FSTAR_EXE) \
 	--cache_checked_modules \
 	--cache_dir $(CACHE_DIR) \
@@ -50,7 +58,7 @@ expected-verification-failures: $(ALL_CHECKED_FILES)
 	@for m in $(EXPECTED_FAILURE_MODULES); do \
 		echo "Expecting verification failure $$m.fst"; \
 		test -f "$(OUT_DIR)/$$m.fst" || exit 1; \
-		if $(FSTAR) $(OUT_DIR)/$$m.fst >$(CACHE_DIR)/$$m.expected-failure.log 2>&1; then \
+		if $(C_LOCATIONS) $(FSTAR) $(OUT_DIR)/$$m.fst >$(CACHE_DIR)/$$m.expected-failure.log 2>&1; then \
 			echo "ERROR: $$m.fst unexpectedly verified"; exit 1; \
 		fi; \
 		if test -f "$(EXPECTED_FAILURE_TEXT_FILE)" && \
@@ -70,7 +78,7 @@ include $(DEPEND)
 
 $(CACHE_DIR)/%.fst.checked:
 	@echo "Verifying $*.fst"
-	$(FSTAR) $<
+	$(C_LOCATIONS) $(FSTAR) $<
 	@touch -c $@
 
 $(CACHE_DIR)/%.fsti.checked:

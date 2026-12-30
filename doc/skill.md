@@ -235,7 +235,14 @@ Pulse ghost-fn body syntax you will write inside `_ghost_stmt(...)`:
 ### 5.2 Debugging a stuck proof
 **From an F* error to the C line.** F* reports errors at a line of the generated
 `.fst`. The nearest `// file.c:123` comment at or above that line names the C
-statement or annotation it was generated from.
+statement or annotation it was generated from. Run F* through
+`$PAL_DIR/test/c-locations.py --dir <outdir> -- <command>` (the repository's
+`test/verify.mk` does) to get that as a `- C location: file.c:123` line under
+each error. For a failure at the end of a block, it names the comment F* was
+under, such as the block's last statement's. Limits: it can be off the
+failing path (an `if` without `else`, an empty body, a `goto` path);
+same-named or relative-`-I` headers clash; an error in an `_include_pulse`
+block gets the block's first line.
 
 Whenever a proof gets stuck carefully try to debug the root issue. Often the fastest way is to work at the level of the F* file. When a proof gets stuck, try to progress the proof by adding the right assert or lemma application to the F* file. Then just rewrite the right Pulse statement in the `_ghost_stmt()` blocks in the C code.
 

@@ -56,6 +56,14 @@ linkage-controls: verify
 	python3 ../check-linkage.py "$(abspath $(C2PULSE))" "$(abspath $(FSTAR_RUN)) --include $(abspath $(PULSE_CACHE))" "$(abspath $(OUT_DIR))" "$(CC)"
 endif
 
+# Where F*'s errors say the C they come from is: see check-c-locations.py.
+ifneq ($(wildcard expected-c-locations.txt),)
+.PHONY: c-locations
+all: c-locations
+c-locations: verify
+	python3 ../check-c-locations.py "$(abspath $(C2PULSE))" "$(abspath $(FSTAR_RUN)) --include $(abspath $(PULSE_CACHE))" "$(CACHE_DIR)"
+endif
+
 translate: $(OUT_DIR)/.stamp
 
 $(OUT_DIR)/.stamp: $(C_FILES) $(H_FILES) $(C2PULSE) pal.h $(wildcard extra_opts pal_opts)

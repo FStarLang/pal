@@ -1,0 +1,51 @@
+# Checked by ../check-c-locations.py after `verify`: F*'s output for each
+# module below, which fails to verify (expected-verification-failures.txt),
+# gives exactly these C locations, from the nearest `// file:line` comment
+# above each error.
+
+# A postcondition, at the `return` or last statement of the path that breaks it.
+Func_ens_ret_bad c_locations.c:16
+Func_ens_void_bad c_locations.c:23
+Func_ens_branch_bad c_locations.c:35
+
+# ... and, after a block that ends the body, at that block's statement.
+FuncImpl_loop_last_bad c_locations.c:229
+Func_if_last_bad c_locations.c:241
+Func_switch_last_bad c_locations.c:251
+
+# A precondition, at the call; an assertion; a loop invariant on entry, at the
+# invariant, and one the body does not keep, at the body's last statement.
+Func_call_bad c_locations.c:48
+Func_assert_bad c_locations.c:55
+FuncImpl_inv_entry_bad c_locations.c:63
+FuncImpl_inv_keep_bad c_locations.c:76
+
+# A label's `_ensures` in the copy of its code a path takes, and at the `goto`
+# of a label that is one join; an `if`'s and a `switch`'s at the end of the arm
+# and the case that break them; a loop's at its `break`.
+Func_label_bad c_locations.c:88
+Func_label_join_bad c_locations.c:98
+Func_if_ens_bad c_locations.c:112
+Func_switch_bad c_locations.c:131
+FuncImpl_loop_ens_bad c_locations.c:152
+
+# An index out of bounds.
+Func_oob_bad c_locations.c:141
+
+# Macros, where they are used: one with an annotation, one over several lines
+# (definition and use), and ones defined in a header.
+Func_macro_assert_bad c_locations.c:172
+Func_macro_lines_bad c_locations.c:178
+Func_hdr_macro_bad c_locations.c:187
+
+# A header's `static inline` function, in the header, in both translation units.
+Func___pal_tu_1c64ba66f4f8014b_hdr_inc_bad c_locations.h:25
+Func___pal_tu_9b908589e2be8892_hdr_inc_bad c_locations.h:25
+
+# A statement over several lines, an overflow, at its first; statements on one
+# line; a failure inside inline Pulse at its statement; a statement after
+# `#line` at its physical line.
+Func_multi_line_bad c_locations.c:202
+Func_one_line_bad c_locations.c:211
+Func_ghost_bad c_locations.c:217
+Func_line_directive_bad c_locations.c:267

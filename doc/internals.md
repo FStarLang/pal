@@ -264,6 +264,23 @@ common; a file outside it, such as a header, goes by its base name.
 does not invalidate the proofs of its callers. The proofs of the moved
 function itself are checked again, since F* hashes the whole file.
 
+[`test/c-locations.py`](../test/c-locations.py) does that lookup: after each
+`* Error N at Module.fst(line,col-...)` or `* Warning` of F*'s output, it adds
+a line `  - C location: swap.c:12` naming the nearest comment at or above F*'s
+line. For a failure at the end of a block, that is the comment F* was under,
+such as the block's last statement's. It filters its input, or runs the
+command after `--`, keeping its output streams, their order and its exit
+status and passing an interrupt, hangup or termination on to it. An error
+that has a C location already, as under another `c-locations.py`, gets no
+second one. `--dir DIR` says where to find a module F* names without a
+directory.
+[`test/verify.mk`](../test/verify.mk) runs F* through it, so `make verify`
+and the test suite show C locations.
+
+Limits: it can be off the failing path (an `if` without `else`, an empty
+body, a `goto` path); same-named or relative-`-I` headers clash; an error in
+an `_include_pulse` block gets the block's first line.
+
 ---
 
 ## 5. Output Structure
