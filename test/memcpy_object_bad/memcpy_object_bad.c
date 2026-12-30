@@ -126,3 +126,41 @@ void bad_too_far(void)
     uint32_t a[2] = {1, 1}, b[4] = {2, 2, 3, 3};
     memcpy(a, b, sizeof(b));
 }
+
+void bad_heap_copy(void) {
+    int32_t s[4] = {1,2,3,4};
+    int32_t *b = calloc(4, sizeof(int32_t));
+    if (!b) return;
+    int32_t *c = b;
+    memcpy(b, s, 4 * sizeof(int32_t));
+    int32_t x = c[1];
+    _assert(x == 0);
+    free(b);
+}
+void bad_heap_loop(void) {
+    int32_t s[4] = {1,2,3,4};
+    int32_t *b = calloc(4, sizeof(int32_t));
+    if (!b) return;
+    for (size_t i = 0; i < 2; i++) _invariant(i <= 2) { memmove(b, s, 4 * sizeof(int32_t)); }
+    int32_t x = b[1];
+    _assert(x == 0);
+    free(b);
+}
+void bad_heap_unwritten(void) {
+    int32_t s[4] = {1,2,3,4};
+    int32_t *b = malloc(4 * sizeof(int32_t));
+    if (!b) return;
+    memcpy(b, s, 2 * sizeof(int32_t));
+    int32_t x = b[3];
+    free(b);
+}
+void bad_heap_kept(void) {
+    int32_t s[4] = {1,2,3,4};
+    int32_t *b = malloc(4 * sizeof(int32_t));
+    if (!b) return;
+    b[3] = 7;
+    memcpy(b, s, 2 * sizeof(int32_t));
+    int32_t x = b[3];
+    _assert(x == 8);
+    free(b);
+}

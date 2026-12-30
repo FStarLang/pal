@@ -13,3 +13,7 @@ Func_bad_switch
 FuncImpl_bad_loop
 Func_bad_goto
 Func_bad_too_far
+Func_bad_heap_copy
+FuncImpl_bad_heap_loop
+Func_bad_heap_unwritten
+Func_bad_heap_kept

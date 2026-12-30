@@ -31127,10 +31127,7 @@ impl<'a> Body<'a> {
                 if !names.contains(n) {
                     continue;
                 }
-                if matches!(
-                    f.as_str(),
-                    "memcpy" | "memmove" | "wmemcpy" | "wmemmove"
-                ) {
+                if matches!(f.as_str(), "memcpy" | "memmove" | "wmemcpy" | "wmemmove") {
                     storage = true;
                 } else if let Some(c) = self.callees.get(f) {
                     let out = c.outs.get(*k) == Some(&true);

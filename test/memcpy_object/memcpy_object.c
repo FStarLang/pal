@@ -137,3 +137,49 @@ void no_write(void)
     look(&a);
     _assert(a == 1);
 }
+
+/* Into a heap block, whichever local holds it. */
+void heap_then_move(void) {
+    int32_t s[4] = {1,2,3,4};
+    int32_t *b = malloc(4 * sizeof(int32_t));
+    if (!b) return;
+    memcpy(b, s, 4 * sizeof(int32_t));
+    int32_t *c = b;
+    b = NULL;
+    int32_t x = c[2];
+    _assert(x == 3);
+    free(c);
+}
+void heap_zeroed(void) {
+    int32_t s[4] = {1,2,3,4};
+    int32_t *b = calloc(4, sizeof(int32_t));
+    if (!b) return;
+    memmove(b, s, 4 * sizeof(int32_t));
+    int32_t x = b[1];
+    _assert(x == 2);
+    free(b);
+}
+void heap_zeroed_loop(void) {
+    int32_t s[4] = {1,2,3,4};
+    int32_t *b = calloc(4, sizeof(int32_t));
+    if (!b) return;
+    for (size_t i = 0; i < 2; i++) _invariant(i <= 2) { memmove(b, s, 4 * sizeof(int32_t)); }
+    free(b);
+}
+void heap_loop(void) {
+    int32_t s[4] = {1,2,3,4};
+    int32_t *b = malloc(4 * sizeof(int32_t));
+    if (!b) return;
+    for (size_t i = 0; i < 2; i++) _invariant(i <= 2) { memcpy(b, s, 4 * sizeof(int32_t)); }
+    free(b);
+}
+void heap_to_heap(void) {
+    int32_t *a = calloc(4, sizeof(int32_t));
+    if (!a) return;
+    int32_t *b = malloc(4 * sizeof(int32_t));
+    if (!b) { free(a); return; }
+    memcpy(b, a, 4 * sizeof(int32_t));
+    int32_t x = b[1];
+    _assert(x == 0);
+    free(b); free(a);
+}
