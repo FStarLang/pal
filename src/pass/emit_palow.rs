@@ -15228,6 +15228,7 @@ fn collect_array_fill_stmts(tds: &Typedefs, ss: &Stmts, out: &mut FillShapes) {
             | StmtT::Break
             | StmtT::Continue
             | StmtT::Goto(..)
+            | StmtT::ScopeEnd(_)
             | StmtT::Error => {}
         }
     }
@@ -15541,8 +15542,14 @@ struct Touched {
     /// access the storage of `g`, although the address still escapes.
     inferring_globals: bool,
     address_args: Option<Rc<HashMap<String, HashSet<usize>>>>,
+    /// When set, the read-only parameters of each function: a pointer passed
+    /// for any other parameter also goes to `through`.
+    const_params: Option<Rc<HashMap<String, Vec<bool>>>>,
     vars: HashSet<String>,
     calls: HashSet<String>,
+    /// The names in each argument of each direct call, with the callee and
+    /// the argument's position; `None` for a call through a pointer.
+    passed_names: HashSet<(Option<String>, usize, String)>,
     /// The functions whose address is taken. Only these need a `__fp`
     /// wrapper, and emitting one for every function would be noise.
     refs: HashSet<String>,
@@ -15565,6 +15572,10 @@ struct Touched {
     /// The named objects whose own address the body takes. Each of them needs
     /// storage, wherever in the body the `&` happens to appear.
     addressed: HashSet<String>,
+    /// The named objects some address into which is taken, so that a pointer
+    /// may stand for them, or for a part of them. An alias's own binding does
+    /// not count: a use of the alias reads as its place.
+    escaped: HashSet<String>,
     /// The names the body declares a local under, in any block.
     declared: HashSet<String>,
     /// The names an object may be changed through: a store's base, the names
@@ -15757,8 +15768,79 @@ fn alias_of(e: &Expr, t: &Touched) -> Option<Rc<Expr>> {
     t.aliases.get(&lvalue_name(inner)?).cloned()
 }
 
+/// Records the pointers an argument may hand to a callee.
+fn touch_passed(callee: Option<&str>, i: usize, a: &Expr, t: &mut Touched) {
+    match &a.val {
+        ExprT::Var(v) => {
+            t.passed_names
+                .insert((callee.map(str::to_string), i, v.val.to_string()));
+        }
+        ExprT::VAttr(_, x) | ExprT::Cast(x, _) => touch_passed(callee, i, x, t),
+        ExprT::BinOp(_, x, y) | ExprT::Cond(_, x, y) => {
+            touch_passed(callee, i, x, t);
+            touch_passed(callee, i, y, t);
+        }
+        _ => {}
+    }
+}
+
+/// The named object an lvalue lies in, reading an alias as its place.
+fn object_of(e: &Expr, t: &Touched) -> Option<String> {
+    if let Some(p) = alias_of(e, t) {
+        return object_of(&p, t);
+    }
+    match &e.val {
+        ExprT::Var(v) => Some(v.val.to_string()),
+        ExprT::Member(x, _) | ExprT::Index(x, _) | ExprT::VAttr(_, x) | ExprT::Cast(x, _) => {
+            object_of(x, t)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a write of a whole object of this type can change a pointer. Bytes
+/// can be any object's; an aggregate without a model can hold anything.
+fn holds_pointer(tds: &Typedefs, ty: &Type) -> bool {
+    match &peel(tds, ty).val {
+        TypeT::Bool | TypeT::Float { .. } | TypeT::SizeT | TypeT::PtrdiffT => false,
+        TypeT::Int { width, .. } => *width == 8,
+        TypeT::FixedArray(t, _) | TypeT::FlexArray(t) => holds_pointer(tds, t),
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => tds
+            .structs
+            .get(&*n.val)
+            .is_none_or(|si| si.fields.iter().any(|f| holds_pointer(tds, &f.ty))),
+        TypeT::TypeRef(TypeRefKind::Union(n)) => tds
+            .unions
+            .get(&*n.val)
+            .is_none_or(|ui| ui.members.iter().any(|m| holds_pointer(tds, &m.ty))),
+        _ => true,
+    }
+}
+
+/// Whether a pointer can be changed through one that a value of this type
+/// holds.
+fn reaches_pointer(tds: &Typedefs, ty: &Type) -> bool {
+    match &peel(tds, ty).val {
+        TypeT::Pointer(to, _) => holds_pointer(tds, to),
+        TypeT::FixedArray(t, _) | TypeT::FlexArray(t) => reaches_pointer(tds, t),
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => tds
+            .structs
+            .get(&*n.val)
+            .is_none_or(|si| si.fields.iter().any(|f| reaches_pointer(tds, &f.ty))),
+        TypeT::TypeRef(TypeRefKind::Union(n)) => tds
+            .unions
+            .get(&*n.val)
+            .is_none_or(|ui| ui.members.iter().any(|m| reaches_pointer(tds, &m.ty))),
+        TypeT::Void | TypeT::Unknown | TypeT::Error => true,
+        _ => false,
+    }
+}
+
 fn touch_expr(e: &Expr, t: &mut Touched) {
     if let Some(p) = alias_of(e, t) {
+        if !matches!(strip_vattr(e).val, ExprT::Deref(_)) {
+            t.escaped.extend(object_of(&p, t));
+        }
         touch_expr(&p, t);
         return;
     }
@@ -15780,6 +15862,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
                 t.cleared.extend(address_root(d));
             }
             for (i, a) in args.iter().enumerate() {
+                touch_passed(Some(&n.val), i, a, t);
                 t.passed.push((n.clone(), i, a.clone()));
                 if t.address_args
                     .as_ref()
@@ -15788,6 +15871,22 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
                     && touch_address_value(a, t)
                 {
                     continue;
+                }
+                if let Some(m) = &t.const_params {
+                    let fixed = m
+                        .get(&*n.val)
+                        .is_some_and(|consts| consts.get(i) == Some(&true));
+                    let mut p = strip_casts(a);
+                    if let (true, ExprT::Ref(x)) = (fixed, &p.val) {
+                        touch_expr(x, t);
+                        continue;
+                    }
+                    while let ExprT::BinOp(BinOp::Add | BinOp::Sub, x, _) = &p.val {
+                        p = strip_casts(x);
+                    }
+                    if !fixed {
+                        t.through.extend(lvalue_name(p));
+                    }
                 }
                 touch_expr(a, t);
             }
@@ -15799,7 +15898,8 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         ExprT::FnPtrCall(f, args) => {
             t.indirect_calls = true;
             touch_expr(f, t);
-            for a in args.iter() {
+            for (i, a) in args.iter().enumerate() {
+                touch_passed(None, i, a, t);
                 t.passed_indirect.push(a.clone());
                 touch_expr(a, t);
             }
@@ -15853,6 +15953,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
             if let Some(n) = lvalue_name(strip_vattr(x)) {
                 t.addressed.insert(n);
             }
+            t.escaped.extend(object_of(x, t));
             touch_write(x, t);
             touch_expr(x, t);
         }
@@ -16393,6 +16494,7 @@ fn touch_stmts(ss: &Stmts, t: &mut Touched) {
             | StmtT::Continue
             | StmtT::Return(None)
             | StmtT::Goto(_)
+            | StmtT::ScopeEnd(_)
             | StmtT::Error => {}
         }
     }
@@ -16463,6 +16565,7 @@ fn mutable_globals(tds: &Typedefs, tu: &TranslationUnit) -> HashMap<String, Slot
                     holds_fn: BTreeMap::new(),
                     holds_block: BTreeMap::new(),
                     scattered: BTreeSet::new(),
+                    ended: None,
                 }
             }
             None => {
@@ -16491,6 +16594,7 @@ fn mutable_globals(tds: &Typedefs, tu: &TranslationUnit) -> HashMap<String, Slot
                     holds_fn: BTreeMap::new(),
                     holds_block: BTreeMap::new(),
                     scattered: BTreeSet::new(),
+                    ended: None,
                 }
             }
         };
@@ -17286,6 +17390,30 @@ pub fn emit_palow(
                     .iter()
                     .map(|a| a.mode == ParamMode::Const)
                     .collect(),
+                keeps: fndecl
+                    .args
+                    .iter()
+                    .map(|a| {
+                        a.name
+                            .as_ref()
+                            .is_some_and(|n| fndecl.ensures.iter().any(|e| keeps_pointee(e, n)))
+                    })
+                    .collect(),
+                arg_tys: fndecl.args.iter().map(|a| a.ty.clone()).collect(),
+                globals: grants
+                    .get(&*fndecl.name.val)
+                    .into_iter()
+                    .flatten()
+                    .chain(explicit.get(&*fndecl.name.val).into_iter().flatten())
+                    .cloned()
+                    .collect(),
+                reaches_container: fndecl
+                    .requires
+                    .iter()
+                    .chain(fndecl.ensures.iter())
+                    .map(|e| e.val.to_string())
+                    .chain(fndecl.args.iter().map(|a| a.ty.val.to_string()))
+                    .any(|s| s.contains("_container_of(")),
                 plain_ptrs: fndecl.args.iter().map(|a| is_plain(&tds, &a.ty)).collect(),
                 arrayptr_args: fndecl
                     .args
@@ -18150,10 +18278,10 @@ struct Slot {
     /// dispatch table is exactly a struct whose fields are code pointers, so
     /// the record has to be per-field rather than per-slot.
     holds_fn: BTreeMap<String, String>,
-    /// Which allocated block a place is known to hold, keyed the same way.
-    /// A block's ownership is tracked under the name of the local the
-    /// allocation was bound to; storing that pointer somewhere else does not
-    /// move the ownership, it only gives the block a second way to be named.
+    /// Which allocated block a place is known to hold the start of, keyed the
+    /// same way, as the block's `tmp` (or `var_<p>`, for a block a parameter
+    /// `p` handed over). The local the allocation was bound to is such a place
+    /// like any other: C may move it, and then it names the block no longer.
     holds_block: BTreeMap<String, String>,
     /// The fields already written, while the slot holds a struct that is being
     /// built one field at a time. Empty means the slot is whole: either
@@ -18161,9 +18289,20 @@ struct Slot {
     /// -- `_scatter_uninit` has run and `_gather` has not -- and the fields
     /// named here hold values while the rest is still storage.
     scattered: BTreeSet<String>,
+    /// Set once the local's C scope has ended before its list has: the name it
+    /// had. Its storage is gone and its `name` and `addr` are empty, so no
+    /// lookup finds it, but it keeps its place because marks into the slots
+    /// are positions.
+    ended: Option<String>,
 }
 
 impl Slot {
+    /// Keep only the notes on what the slot holds whose path satisfies `keep`.
+    fn retain_notes(&mut self, keep: impl Fn(&str) -> bool) {
+        self.holds_fn.retain(|k, _| keep(k));
+        self.holds_block.retain(|k, _| keep(k));
+    }
+
     /// What the slot owns, at a given value.
     fn pts_to(&self, value: &str) -> String {
         match &self.array {
@@ -18187,6 +18326,47 @@ impl Slot {
             format!("{}_repr", self.palow_ty)
         }
     }
+}
+
+/// Where a write lands; see `Body::written_place`.
+#[derive(Default)]
+struct WrittenPlace {
+    /// The slot and the path within it, as in `Slot::holds_fn`.
+    at: Option<(String, String)>,
+    /// The path stops short of the place written.
+    whole: bool,
+    /// Only what lies strictly under the path is written.
+    below: bool,
+    /// Whether the place is reached through a pointer, lies in a union, or is
+    /// written at another type.
+    through: bool,
+    union: bool,
+    cast: bool,
+}
+
+impl WrittenPlace {
+    fn step(&mut self, by: &str) {
+        if !self.whole
+            && let Some((_, path)) = &mut self.at
+        {
+            *path = join_path(path, by);
+        }
+    }
+}
+
+/// Whether a path in a slot leaves it through a pointer.
+fn behind_pointer(path: &str) -> bool {
+    path.split('.').any(|c| c == "*")
+}
+
+/// Whether a write to a field called `field`, or with `None` to anything, may
+/// change what is found at `path`. A bare `*` may be that field.
+fn path_meets(path: &str, field: Option<&str>) -> bool {
+    let Some(field) = field else {
+        return true;
+    };
+    let steps: Vec<&str> = path.split('.').collect();
+    steps.contains(&field) || steps.last() == Some(&"*") || steps.windows(2).any(|w| w == ["*"; 2])
 }
 
 /// One open field focus: where the field is, and how to close it again.
@@ -18216,12 +18396,13 @@ struct FieldFocus {
 /// a stack slot -- with a `freeable` alongside it, which is what `free` spends.
 #[derive(Clone)]
 struct Block {
-    /// The C local holding the pointer.
+    /// The C local the allocation was stored in. Whether it still holds the
+    /// block is `Body::holds`'s to say.
     var: String,
-    /// The name the allocation was bound to. The local is not reassigned while
-    /// the block is tracked, so this names the same pointer the local holds,
-    /// and using it directly avoids a load whose result the frame would then
-    /// have to be re-stated in terms of.
+    /// The name the allocation was bound to: the start of the block, whatever
+    /// the local does. Using it directly for a place that holds the block
+    /// avoids a load whose result the frame would then have to be re-stated in
+    /// terms of.
     tmp: String,
     /// The pointee's Palow type name.
     pn: String,
@@ -18300,6 +18481,8 @@ enum Scattering {
 struct ArrayBlock {
     /// The element count, as a `SizeT.t` term.
     n: String,
+    /// The element's F* type.
+    fty: String,
     /// The element size, as a `SizeT.t` literal.
     esize: String,
     /// The whole block's size in bytes, as a `SizeT.t` term.
@@ -18317,6 +18500,12 @@ struct ArrayBlock {
     /// Whether a cell has been written in the uninitialised view, so that
     /// what the allocator promised is no longer what the block holds.
     written: bool,
+    /// The cells that may hold a value, while each is known by a constant
+    /// index; `None` once any cell may.
+    cells: Option<BTreeSet<u64>>,
+    /// The cells that hold a value on every path, among those stored to by a
+    /// constant index.
+    set: BTreeSet<u64>,
 }
 
 /// A label translated as one Pulse labelled block (`label_block`): its Pulse
@@ -18359,6 +18548,11 @@ struct BranchResult {
     returned: bool,
     /// Whether the arm ends in a call that does not return.
     diverged: bool,
+    /// Whether control never reaches the end of the arm, by a `break` or a
+    /// `continue` for instance.
+    leaves: bool,
+    /// Which enclosing slots' C scopes ended in the arm.
+    ended: Vec<bool>,
     inits: Vec<bool>,
     /// Which fields of each enclosing slot have been written while the slot
     /// is still scattered into uninitialised storage.
@@ -18384,6 +18578,15 @@ struct BranchResult {
     out_params: Vec<String>,
     asserted_uninit: HashSet<(String, String)>,
     asserted_pieces: HashMap<(String, String), bool>,
+}
+
+/// An arm of a branching statement, as far as the allocated blocks go.
+struct BlockArm<'a> {
+    lines: &'a mut Vec<String>,
+    /// The blocks as the arm left them.
+    blocks: &'a [Block],
+    /// Whether the arm ends in a jump, and so does not reach the join.
+    jumps: bool,
 }
 
 fn indent(line: &str) -> String {
@@ -18438,6 +18641,16 @@ struct Callee {
     /// Which parameters are read-only, by position. A literal may be shared
     /// directly with these instead of copied to writable stack storage.
     consts: Vec<bool>,
+    /// Which parameters' pointees a clause `*p == _old(*p)` says are left as
+    /// they were.
+    keeps: Vec<bool>,
+    /// The parameters' types, by position.
+    arg_tys: Vec<Rc<Type>>,
+    /// The mutable globals whose ownership a call hands over.
+    globals: BTreeSet<String>,
+    /// Whether the function speaks of the object enclosing one it is given a
+    /// pointer to.
+    reaches_container: bool,
     /// Which parameters are `_plain`, by position. A literal has no ownership
     /// to give, so its address may only be passed to one of these.
     plain_ptrs: Vec<bool>,
@@ -18552,6 +18765,8 @@ struct OpenOwn {
 struct Body<'a> {
     tds: &'a Typedefs<'a>,
     addressed_locals: HashSet<String>,
+    /// The objects a pointer may stand for; see `Touched::escaped`.
+    escaped: HashSet<String>,
     env: Env,
     /// Functions emitted earlier in this module, by C name. A call to anything
     /// else -- a function defined further down the file, or one whose
@@ -18833,6 +19048,8 @@ struct Body<'a> {
     loop_mark: Option<usize>,
     /// Locals carried as storage, not initialized values, by this loop.
     loop_storage: Vec<usize>,
+    /// The blocks this loop's invariant holds in the uninitialised view.
+    loop_maybes: Vec<String>,
     /// This loop's locals unwritten only on its first arrival (see `loop_`),
     /// and their ghost flag.
     loop_first: Option<(String, Vec<usize>)>,
@@ -18988,6 +19205,25 @@ struct ArrayParam {
     known_len: bool,
 }
 
+/// A statement list without the scope ends it finishes with: whatever closes
+/// the list releases what is left of its locals, those included.
+fn without_final_ends(body: &[Rc<Stmt>]) -> &[Rc<Stmt>] {
+    let n = body
+        .iter()
+        .rposition(|s| !matches!(s.val, StmtT::ScopeEnd(_)))
+        .map_or(0, |i| i + 1);
+    &body[..n]
+}
+
+/// The scope ends a statement list starts with, and the rest of it.
+fn split_ends(body: &[Rc<Stmt>]) -> (&[Rc<Stmt>], &[Rc<Stmt>]) {
+    let n = body
+        .iter()
+        .take_while(|s| matches!(s.val, StmtT::ScopeEnd(_)))
+        .count();
+    body.split_at(n)
+}
+
 /// Whether control leaves the end of this statement list by a jump --
 /// `break`, `continue`, `goto`, `return` -- rather than falling off it:
 /// `None` when that depends on more than the list's shape says.
@@ -19009,6 +19245,7 @@ fn ends_in_jump(body: &Stmts) -> Option<bool> {
             _ => false,
         })
     }
+    let body = without_final_ends(body);
     match body.last().map(|s| &s.val) {
         None => Some(false),
         Some(StmtT::Break | StmtT::Continue | StmtT::Goto(_) | StmtT::Return(_)) => Some(true),
@@ -19228,6 +19465,7 @@ impl<'a> Body<'a> {
                 holds_fn: BTreeMap::new(),
                 holds_block: BTreeMap::new(),
                 scattered: BTreeSet::new(),
+                ended: None,
                 filling: Some((len, BTreeSet::new())),
             });
             return Ok(());
@@ -19256,6 +19494,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
             filling: None,
         });
         Ok(())
@@ -19331,6 +19570,7 @@ impl<'a> Body<'a> {
                 holds_fn: BTreeMap::new(),
                 holds_block: BTreeMap::new(),
                 scattered: BTreeSet::new(),
+                ended: None,
             });
             return;
         }
@@ -19387,6 +19627,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
         });
     }
 
@@ -20276,6 +20517,11 @@ impl<'a> Body<'a> {
             .push(format!("let loc_{} = {}_stack_alloc ();", name, pn));
         self.lines
             .push(format!("{}_write_uninit loc_{} var_{};", pn, name, name));
+        // A block the caller handed over is held here until this changes.
+        let mut holds_block = BTreeMap::new();
+        if self.freeables.contains_key(name) {
+            holds_block.insert(String::new(), format!("var_{}", name));
+        }
         self.slots.push(Slot {
             name: name.to_string(),
             addr: format!("loc_{}", name),
@@ -20287,8 +20533,9 @@ impl<'a> Body<'a> {
             union_arm: None,
             filling: None,
             holds_fn: BTreeMap::new(),
-            holds_block: BTreeMap::new(),
+            holds_block,
             scattered: BTreeSet::new(),
+            ended: None,
         });
         Ok(format!("loc_{}", name))
     }
@@ -20325,6 +20572,7 @@ impl<'a> Body<'a> {
                 if let Some(s) = self.slots.iter().rev().find(|s| s.name == *v.val) {
                     return Ok(s.addr.clone());
                 }
+                self.check_not_ended(&v.val)?;
                 // A C parameter is an ordinary mutable object; Palow passes it
                 // by value, so it only acquires storage if the body asks for
                 // it. It does here, so give it a slot now and copy the
@@ -20365,12 +20613,12 @@ impl<'a> Body<'a> {
                     if self
                         .blocks
                         .iter()
-                        .any(|b| b.var == *v.val && b.checked && !b.freed) =>
+                        .any(|b| self.holds(&v.val, b) && b.checked && !b.freed) =>
                 {
                     let b = self
                         .blocks
                         .iter()
-                        .find(|b| b.var == *v.val && b.checked && !b.freed)
+                        .find(|b| self.holds(&v.val, b) && b.checked && !b.freed)
                         .unwrap();
                     Ok(b.tmp.clone())
                 }
@@ -20419,7 +20667,12 @@ impl<'a> Body<'a> {
                 // `malloc` may fail, so an allocation the source never tested
                 // is genuinely not owned. This is a real difference from the
                 // old model, whose allocator could not return null.
-                ExprT::Var(v) if self.blocks.iter().any(|b| b.var == *v.val && !b.freed) => {
+                ExprT::Var(v)
+                    if self
+                        .blocks
+                        .iter()
+                        .any(|b| self.holds(&v.val, b) && !b.freed) =>
+                {
                     Err(format!(
                         "a dereference of `{}`, whose allocation was not checked for null",
                         v.val
@@ -20544,6 +20797,7 @@ impl<'a> Body<'a> {
                         format!("({} +! ({}sz `SizeT.mul` {}))", a, esize, i)
                     });
                 }
+                self.holds_value(base, Some(idx))?;
                 let mark = self.pending_close.len();
                 let f = self.focus_elem(base, Some(idx), false, false)?;
                 self.lines.extend(f.open_read.iter().cloned());
@@ -20705,12 +20959,12 @@ impl<'a> Body<'a> {
                     if self
                         .blocks
                         .iter()
-                        .any(|b| b.var == *v.val && b.checked && !b.freed) =>
+                        .any(|b| self.holds(&v.val, b) && b.checked && !b.freed) =>
                 {
                     Ok(self
                         .blocks
                         .iter()
-                        .find(|b| b.var == *v.val && b.checked && !b.freed)
+                        .find(|b| self.holds(&v.val, b) && b.checked && !b.freed)
                         .unwrap()
                         .tmp
                         .clone())
@@ -22280,6 +22534,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
         });
         Ok(Some((ff.at, ff.close_read, ff.close_write)))
     }
@@ -22480,21 +22735,29 @@ impl<'a> Body<'a> {
         // focus would be applied to the array itself.
         if let ExprT::Deref(inner) = &strip_vattr(base).val
             && let ExprT::Var(v) = &strip_vattr(inner).val
-            && (self.arrays.contains_key(&v.val.to_string()) || self.walk_owner(&v.val).is_some())
+            && (self.arrays.contains_key(&v.val.to_string())
+                || self.walk_owner(&v.val).is_some()
+                || self.array_block(inner).is_some())
         {
             let inner = inner.clone();
+            self.holds_value(&inner, None)?;
             let f = self.focus_elem(&inner, None, false, false)?;
             // The element has to be *opened* as well as focused: a block whose
             // elements may be uninitialised is owned at the `maybe` view, and
             // a field of one cannot be reached until the element has been
             // turned into a value of its type. Dropping these was how a field
             // of a `calloc`ed struct came out as a focus with nothing under it.
-            self.lines.extend(if writing {
-                f.open_write.clone()
-            } else {
-                f.open_read.clone()
-            });
+            // A write opens it the same way as a read: only a field of the
+            // element changes, so the element has to hold a value already, and
+            // `open_write` is for replacing it whole.
+            self.lines.extend(f.open_read);
             return Ok((f.at, f.close_read, f.close_write));
+        }
+        // `(p + i)->f` on an allocated block is `p[i].f`.
+        if let ExprT::Deref(inner) = &strip_vattr(base).val
+            && let Some(cell) = self.block_cell(inner)
+        {
+            return self.base_addr(&cell, writing);
         }
         // An entry of a constant table is static storage nobody owns, so
         // a read share of it is acquired for the access and dropped after.
@@ -22509,6 +22772,7 @@ impl<'a> Body<'a> {
         if let ExprT::Index(arr, idx) = &strip_vattr(base).val
             && self.is_array_place(arr)
         {
+            self.holds_value(arr, Some(idx))?;
             let mark = self.lines.len();
             let f = self.focus_elem(arr, Some(idx), false, true)?;
             // An element `$unfold-uninit` already opened stays open: the
@@ -22519,14 +22783,122 @@ impl<'a> Body<'a> {
                 self.lines.truncate(mark);
                 return Ok((f.at, Vec::new(), Vec::new()));
             }
-            self.lines.extend(if writing {
-                f.open_write.clone()
-            } else {
-                f.open_read.clone()
-            });
+            self.lines.extend(f.open_read);
             return Ok((f.at, f.close_read, f.close_write));
         }
         Ok((self.addr(base)?, Vec::new(), Vec::new()))
+    }
+
+    /// The allocated array block an expression names, as an index into
+    /// `blocks`.
+    fn array_block(&self, e: &Expr) -> Option<usize> {
+        let at = match &strip_vattr(e).val {
+            ExprT::Var(v) => {
+                let v = self.array_alias(&v.val.to_string());
+                let slot = self.slots.iter().rev().find(|s| s.name == v)?;
+                slot.holds_block.get("").cloned()
+            }
+            _ => self.block_at(e),
+        }?;
+        self.blocks
+            .iter()
+            .position(|b| b.tmp == at && b.checked && !b.freed && b.array.is_some())
+    }
+
+    /// The element of an allocated array block a pointer expression points
+    /// at, `p` or `p + i`, written as a subscript.
+    fn block_cell(&self, p: &Expr) -> Option<Rc<Expr>> {
+        let p = strip_casts(p);
+        let (arr, idx) = match &p.val {
+            ExprT::BinOp(BinOp::Add, a, b) => match self.array_block(strip_casts(a)) {
+                Some(_) => (Rc::new(strip_casts(a).clone()), b.clone()),
+                None => (Rc::new(strip_casts(b).clone()), a.clone()),
+            },
+            _ => {
+                let zero = Rc::new(BigInt::from(0));
+                let ty = TypeT::SizeT.with_loc(p.loc.clone());
+                (
+                    Rc::new(p.clone()),
+                    ExprT::IntLit(zero, ty).with_loc(p.loc.clone()),
+                )
+            }
+        };
+        self.array_block(&arr)?;
+        Some(ExprT::Index(arr, idx).with_loc(p.loc.clone()))
+    }
+
+    /// An access to part of an element needs the whole element to hold a
+    /// value. Refuse one to an element of a `malloc`ed block that nothing has
+    /// stored to.
+    fn holds_value(&self, arr: &Expr, idx: Option<&Expr>) -> Result<(), String> {
+        let Some(b) = self.array_block(arr).map(|i| &self.blocks[i]) else {
+            return Ok(());
+        };
+        let Some(ArrayBlock {
+            filled: false,
+            cells: Some(cells),
+            ..
+        }) = &b.array
+        else {
+            return Ok(());
+        };
+        let k = match idx {
+            None => Some(0),
+            Some(e) => const_index(&strip_casts(e).val),
+        };
+        if self.ghost_names.contains(&b.var)
+            || match k {
+                Some(k) => cells.contains(&k),
+                None => !cells.is_empty(),
+            }
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "an access to part of an element of `{}` that holds no value yet; store the whole \
+             element first{}",
+            b.var,
+            if b.fill == "zeroed" {
+                " (`calloc` gives a value only to elements made of integers, `_Bool`s, and \
+                 arrays and structs of them)"
+                    .to_string()
+            } else {
+                format!(", or allocate `{}` with `calloc`", b.var)
+            }
+        ))
+    }
+
+    /// Record that a store, or a callee that may store, reaches `e`: the
+    /// elements of the array it is in are no longer the ones the array was
+    /// initialised with.
+    fn note_elem_write(&mut self, e: &Expr) {
+        let e = strip_casts(e);
+        if let Some(p) = self.unalias(e) {
+            return self.note_elem_write(&p);
+        }
+        match &e.val {
+            ExprT::Ref(x) | ExprT::Member(x, _) => self.note_elem_write(x),
+            ExprT::Deref(x) | ExprT::Index(x, _) => {
+                let cell = self.block_cell(x);
+                let arr = match cell.as_ref().map(|c| &c.val) {
+                    Some(ExprT::Index(a, _)) => a.clone(),
+                    _ => x.clone(),
+                };
+                if let Some(i) = self.array_block(&arr) {
+                    if let Some(a) = self.blocks[i].array.as_mut() {
+                        a.written = true;
+                    }
+                } else if let ExprT::Ref(y) = &strip_casts(x).val {
+                    self.note_elem_write(y);
+                } else if self
+                    .ty_of(x)
+                    .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::FixedArray(..)))
+                {
+                    self.note_elem_write(x);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Whether this expression names an array whose elements the body can
@@ -22539,7 +22911,7 @@ impl<'a> Body<'a> {
         let v = self.array_alias(&v.val.to_string());
         self.blocks
             .iter()
-            .any(|b| b.var == v && b.checked && !b.freed && b.array.is_some())
+            .any(|b| self.holds(&v, b) && b.checked && !b.freed && b.array.is_some())
             || self.slots.iter().any(|s| s.name == v && s.array.is_some())
             || self.arrays.contains_key(&v)
             || self.walk_owner(&v).is_some()
@@ -23020,7 +23392,7 @@ impl<'a> Body<'a> {
         if self
             .blocks
             .iter()
-            .any(|b| b.var == *v.val && b.checked && !b.freed && b.array.is_some())
+            .any(|b| self.holds(&v.val, b) && b.checked && !b.freed && b.array.is_some())
         {
             return true;
         }
@@ -23053,6 +23425,7 @@ impl<'a> Body<'a> {
                 // the decay copied no elements, and the ownership the
                 // contract granted is the one the subscript needs.
                 let v = self.array_alias(&v.val.to_string());
+                self.check_not_ended(&v)?;
                 // An allocated block is looked at before the pointer local is,
                 // because the local holds the same address and going through it
                 // would mean a load whose result the frame would then have to
@@ -23060,7 +23433,7 @@ impl<'a> Body<'a> {
                 if let Some(b) = self
                     .blocks
                     .iter()
-                    .find(|b| b.var == v && b.checked && !b.freed && b.array.is_some())
+                    .find(|b| self.holds(&v, b) && b.checked && !b.freed && b.array.is_some())
                 {
                     // Once claimed into the initialised view -- handed to a
                     // callee that takes an ordinary or an `_out` array -- the
@@ -23195,11 +23568,11 @@ impl<'a> Body<'a> {
                 // the pointer copied an address and nothing else -- so the
                 // subscript is the same one it would have been through that
                 // name.
-                if let Some(n) = self.block_name(e)
+                if let Some(n) = self.block_at(e)
                     && let Some(b) = self
                         .blocks
                         .iter()
-                        .find(|b| b.var == n && b.checked && !b.freed && b.array.is_some())
+                        .find(|b| b.tmp == n && b.checked && !b.freed && b.array.is_some())
                 {
                     // Once claimed into the initialised view -- handed to a
                     // callee that takes an ordinary or an `_out` array -- the
@@ -23521,9 +23894,17 @@ impl<'a> Body<'a> {
             format!("{}_repr", pn)
         };
         if writing && maybe {
+            let k = i.strip_suffix("sz").and_then(|d| d.parse::<u64>().ok());
             for b in self.blocks.iter_mut().filter(|b| b.tmp == arr && !b.freed) {
                 if let Some(a) = b.array.as_mut() {
                     a.written = true;
+                    a.set.extend(k);
+                    match (k, &mut a.cells) {
+                        (Some(k), Some(cells)) => {
+                            cells.insert(k);
+                        }
+                        _ => a.cells = None,
+                    }
                 }
             }
         }
@@ -24296,7 +24677,11 @@ impl<'a> Body<'a> {
         // would have to be brought into scope to state.
         if let ExprT::VAttr(VAttr::Length, inner) = &e.val {
             if let ExprT::Var(v) = &strip_vattr(inner).val {
-                if let Some(b) = self.blocks.iter().find(|b| b.var == *v.val && !b.freed) {
+                if let Some(b) = self
+                    .blocks
+                    .iter()
+                    .find(|b| self.holds(&v.val, b) && !b.freed)
+                {
                     if let Some(a) = &b.array {
                         return Ok(format!("(SizeT.v {})", a.n));
                     }
@@ -24727,27 +25112,377 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// Forget what was known about the code pointers a store overwrites.
-    /// Storing a whole struct replaces every field in it, so the whole subtree
-    /// under the path goes.
+    /// Forget what was known about the pointers a store may overwrite: those
+    /// in the place itself, and, where the place may have another name, those
+    /// recorded under the other names.
     fn clear_fn_notes(&mut self, lhs: &Expr) {
-        let Some((slot, path)) = self.place_key(lhs) else {
+        if self.no_pointer_notes() {
+            return;
+        }
+        let w = self.written_place(lhs);
+        let ty = self.ty_of(lhs).ok();
+        let holds = ty.as_ref().is_none_or(|t| holds_pointer(self.tds, t));
+        self.forget_place(&w);
+        if !holds && !w.cast {
+            return;
+        }
+        // A store to a single field changes no field of another name.
+        let scalar = ty.is_some_and(|t| {
+            matches!(
+                peel(self.tds, &t).val,
+                TypeT::Pointer(..) | TypeT::FnPtr { .. }
+            )
+        });
+        let field = match &strip_vattr(lhs).val {
+            ExprT::Member(_, f) if scalar && !w.union => Some(f.val.to_string()),
+            _ => None,
+        };
+        self.forget_other_names(&w, field.as_deref());
+    }
+
+    fn no_pointer_notes(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|s| s.holds_fn.is_empty() && s.holds_block.is_empty())
+    }
+
+    /// What every slot is known to hold; see `Slot::holds_fn`.
+    fn pointer_notes(&self) -> Vec<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+        self.slots
+            .iter()
+            .map(|s| (s.holds_fn.clone(), s.holds_block.clone()))
+            .collect()
+    }
+
+    fn restore_pointer_notes(
+        &mut self,
+        notes: Vec<(BTreeMap<String, String>, BTreeMap<String, String>)>,
+    ) {
+        for (slot, (fns, blocks)) in self.slots.iter_mut().zip(notes) {
+            slot.holds_fn = fns;
+            slot.holds_block = blocks;
+        }
+    }
+
+    /// Where a write to an lvalue lands. The path stops at the first
+    /// subscript, whose element it does not say, and at the first union, all
+    /// of whose members share the storage.
+    fn written_place(&self, e: &Expr) -> WrittenPlace {
+        if let Some(p) = self.unalias(e) {
+            return self.written_place(&p);
+        }
+        match &strip_vattr(e).val {
+            ExprT::Var(v) => WrittenPlace {
+                at: Some((v.val.to_string(), String::new())),
+                ..WrittenPlace::default()
+            },
+            ExprT::Member(b, f) => {
+                let mut w = self.written_place(b);
+                let union = self.ty_of(b).is_ok_and(|t| {
+                    matches!(
+                        peel(self.tds, &t).val,
+                        TypeT::TypeRef(TypeRefKind::Union(_))
+                    )
+                });
+                w.union |= union;
+                w.whole |= union;
+                w.step(&f.val);
+                w
+            }
+            ExprT::Index(b, _) => {
+                let mut w = self.written_place(b);
+                w.through |= !self.ty_of(b).is_ok_and(|t| {
+                    matches!(
+                        peel(self.tds, &t).val,
+                        TypeT::FixedArray(..) | TypeT::FlexArray(_)
+                    )
+                });
+                // The pointer subscripted is not itself written.
+                w.below |= !w.whole;
+                w.whole = true;
+                w
+            }
+            ExprT::Deref(b) => {
+                let mut w = self.written_place(b);
+                w.through = true;
+                w.step("*");
+                w
+            }
+            ExprT::Cast(b, _) => {
+                let mut w = self.written_place(b);
+                w.cast = true;
+                w
+            }
+            _ => WrittenPlace {
+                through: true,
+                cast: true,
+                ..WrittenPlace::default()
+            },
+        }
+    }
+
+    /// Forget every note at or under the place itself.
+    fn forget_place(&mut self, w: &WrittenPlace) {
+        let Some((slot, path)) = &w.at else {
             return;
         };
-        let Some(i) = self.slots.iter().rposition(|s| s.name == slot) else {
+        let Some(i) = self.slots.iter().rposition(|s| s.name == *slot) else {
             return;
         };
-        if path.is_empty() {
-            self.slots[i].holds_fn.clear();
-            self.slots[i].holds_block.clear();
-        } else {
-            let under = format!("{}.", path);
-            self.slots[i]
-                .holds_fn
-                .retain(|k, _| *k != path && !k.starts_with(&under));
-            self.slots[i]
-                .holds_block
-                .retain(|k, _| *k != path && !k.starts_with(&under));
+        self.slots[i].retain_notes(|k| {
+            let under = match k.strip_prefix(path.as_str()) {
+                Some("") => !w.below,
+                Some(rest) => path.is_empty() || rest.starts_with('.'),
+                None => false,
+            };
+            !under
+        });
+    }
+
+    /// Forget the notes a write to `w` may falsify under another name. With
+    /// `field`, only a pointer in a field of that name is written.
+    fn forget_other_names(&mut self, w: &WrittenPlace, field: Option<&str>) {
+        if w.through {
+            self.forget_exposed(field);
+        } else if let Some((slot, _)) = &w.at
+            && (self.escaped.contains(slot)
+                || self.slots.iter().any(|s| s.name == *slot && s.global))
+        {
+            for s in &mut self.slots {
+                s.retain_notes(|k| !behind_pointer(k) || !path_meets(k, field));
+            }
+        }
+    }
+
+    /// Forget the notes about memory that a pointer this body does not follow
+    /// may lead to.
+    fn forget_exposed(&mut self, field: Option<&str>) {
+        for s in &mut self.slots {
+            // An address computed from a pointer, `&p[0]`, is not one of `p`.
+            let open = s.global
+                || self.escaped.contains(&s.name)
+                    && (s.palow_ty != "ptr" || self.addressed_locals.contains(&s.name));
+            s.retain_notes(|k| !(open || behind_pointer(k)) || !path_meets(k, field));
+        }
+    }
+
+    /// Forget what a call may overwrite through an argument of type `ty`.
+    /// With `container`, that includes the object the argument points into.
+    fn forget_arg(&mut self, a: &Rc<Expr>, ty: Option<&Type>, read_only: bool, container: bool) {
+        match &strip_casts(a).val {
+            ExprT::Cond(_, x, y) => {
+                self.forget_arg(x, ty, read_only, container);
+                self.forget_arg(y, ty, read_only, container);
+                return;
+            }
+            ExprT::GhostSeq(_, x) => return self.forget_arg(x, ty, read_only, container),
+            _ => {}
+        }
+        let (writes, deep) = match ty.map(|t| &peel(self.tds, t).val) {
+            Some(TypeT::Pointer(to, _)) => (
+                !read_only && holds_pointer(self.tds, to),
+                reaches_pointer(self.tds, to),
+            ),
+            Some(t) => (
+                false,
+                !matches!(t, TypeT::FnPtr { .. })
+                    && ty.is_some_and(|t| reaches_pointer(self.tds, t)),
+            ),
+            None => (true, true),
+        };
+        let place = match &strip_casts(a).val {
+            ExprT::Ref(x) => Some(x.clone()),
+            ExprT::Var(v) => self.aliases.get(&*v.val).cloned(),
+            _ => None,
+        };
+        if let Some(place) = place {
+            if writes || container {
+                let mut w = self.written_place(&place);
+                if container && let Some((_, path)) = &mut w.at {
+                    // The object a pointer points into is not the pointer.
+                    let object = path.rfind('*').map_or(0, |i| i + 1);
+                    if object > 0 || !w.through {
+                        path.truncate(object);
+                        w.below = false;
+                    }
+                }
+                self.forget_place(&w);
+                self.forget_other_names(&w, None);
+            }
+        } else if writes {
+            self.forget_exposed(None);
+        }
+        if deep {
+            self.forget_exposed(None);
+        }
+    }
+
+    /// Forget what a call to a named function may overwrite.
+    fn forget_call(&mut self, name: &str, args: &Exprs) {
+        if self.no_pointer_notes() || self.tds.pure_fns.contains(name) {
+            return;
+        }
+        let Some(c) = self.callees.get(name) else {
+            for a in args.iter() {
+                let ty = self.ty_of(a).ok();
+                self.forget_arg(a, ty.as_deref(), false, false);
+            }
+            return;
+        };
+        let (tys, consts, keeps) = (c.arg_tys.clone(), c.consts.clone(), c.keeps.clone());
+        let container = c.reaches_container || c.spliced_own;
+        // Ownership the contract words itself, or a global, may lead to an
+        // object no argument does.
+        if c.spliced_own || !c.globals.is_empty() {
+            self.forget_exposed(None);
+        }
+        for (i, a) in args.iter().enumerate() {
+            let ty = tys.get(i).cloned().or_else(|| self.ty_of(a).ok());
+            let read_only = consts.get(i) == Some(&true) || keeps.get(i) == Some(&true);
+            self.forget_arg(a, ty.as_deref(), read_only, container);
+        }
+    }
+
+    /// Forget what a call through a pointer of unknown target may overwrite.
+    fn forget_indirect_call(&mut self, f: &Expr, args: &Exprs) {
+        self.forget_exposed(None);
+        let tys = match self.ty_of(f).ok().map(|t| peel(self.tds, &t).val.clone()) {
+            Some(TypeT::FnPtr { args, .. }) => args,
+            _ => Vec::new(),
+        };
+        for (i, a) in args.iter().enumerate() {
+            self.forget_arg(a, tys.get(i).map(|t| &**t), false, true);
+        }
+    }
+
+    /// Forget what evaluating an expression may overwrite, whether or not it
+    /// is evaluated. A name in `shadowed` may not be the one in scope here.
+    fn forget_effects(&mut self, e: &Expr, shadowed: &HashSet<String>) {
+        if self.no_pointer_notes() {
+            return;
+        }
+        let operands: Vec<&Rc<Expr>> = match &e.val {
+            ExprT::PreIncr(x)
+            | ExprT::PostIncr(x)
+            | ExprT::PreDecr(x)
+            | ExprT::PostDecr(x)
+            | ExprT::Free(x)
+            | ExprT::MallocArray(_, x)
+            | ExprT::CallocArray(_, x)
+            | ExprT::MallocFlex(_, x)
+            | ExprT::CallocFlex(_, x)
+            | ExprT::ContainerOf(x, _, _)
+            | ExprT::UnionInit(_, _, x)
+            | ExprT::MemsetZero(_, x)
+            | ExprT::MemsetFill(_, x, _) => vec![x],
+            ExprT::Memset(_, a, b, c) => vec![a, b, c],
+            ExprT::StructInit(_, fs) => fs.iter().map(|(_, x)| x).collect(),
+            ExprT::ArrayInit { elems, .. } => elems.iter().collect(),
+            _ => expr_operands(e),
+        };
+        for x in operands {
+            self.forget_effects(x, shadowed);
+        }
+        match &e.val {
+            ExprT::AssignExpr(x, _)
+            | ExprT::PreIncr(x)
+            | ExprT::PostIncr(x)
+            | ExprT::PreDecr(x)
+            | ExprT::PostDecr(x) => self.clear_fn_notes(x),
+            ExprT::FnCall(n, args) => self.forget_call(&n.val, args),
+            ExprT::FnPtrCall(f, args) => {
+                let known = fp_base(f).is_none_or(|b| !shadowed.contains(&b));
+                match self.target_of(f).filter(|_| known) {
+                    Some(g) => self.forget_call(&g, args),
+                    None => self.forget_indirect_call(f, args),
+                }
+            }
+            ExprT::Memset(ty, p, ..) | ExprT::MemsetZero(ty, p) | ExprT::MemsetFill(ty, p, _) => {
+                let to = TypeT::Pointer(ty.clone(), PointerKind::Ref).with_loc(e.loc.clone());
+                self.forget_arg(p, Some(&*to), false, false);
+            }
+            // The object is gone, so no call may go through what it held.
+            ExprT::Free(p) => {
+                let mut w = self.written_place(strip_casts(p));
+                w.below = true;
+                self.forget_place(&w);
+            }
+            _ => {}
+        }
+    }
+
+    /// Forget what running statements may overwrite.
+    fn forget_stmts(&mut self, ss: &Stmts, shadowed: &HashSet<String>) {
+        let env = self.env.clone();
+        for s in ss.iter() {
+            match &s.val {
+                StmtT::Call(e) | StmtT::Return(Some(e)) | StmtT::Let(_, _, e) => {
+                    self.forget_effects(e, shadowed)
+                }
+                StmtT::DeclStackArray { size, .. } => self.forget_effects(size, shadowed),
+                StmtT::Assign(x, e) => {
+                    self.forget_effects(x, shadowed);
+                    self.forget_effects(e, shadowed);
+                    self.clear_fn_notes(x);
+                }
+                StmtT::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.forget_effects(cond, shadowed);
+                    self.forget_stmts(then_branch, shadowed);
+                    self.forget_stmts(else_branch, shadowed);
+                }
+                StmtT::Match {
+                    scrutinee,
+                    branches,
+                    default_branch,
+                    ..
+                } => {
+                    self.forget_effects(scrutinee, shadowed);
+                    for b in branches.iter() {
+                        self.forget_stmts(&b.body, shadowed);
+                    }
+                    self.forget_stmts(default_branch, shadowed);
+                }
+                StmtT::While { cond, body, .. } => {
+                    self.forget_effects(cond, shadowed);
+                    self.forget_stmts(body, shadowed);
+                }
+                StmtT::GotoBlock { body, .. } => self.forget_stmts(body, shadowed),
+                // A ghost step stores nothing in C, and the notes are about
+                // what the C object holds.
+                StmtT::Decl(..)
+                | StmtT::ScopeEnd(_)
+                | StmtT::Assert(_)
+                | StmtT::GhostStmt(_)
+                | StmtT::Return(None)
+                | StmtT::Break
+                | StmtT::Continue
+                | StmtT::Goto(_)
+                | StmtT::Label { .. }
+                | StmtT::Error => {}
+            }
+            self.env.push_stmt(s);
+        }
+        self.env = env;
+    }
+
+    /// Forget what some iteration of a loop may overwrite. A call through a
+    /// pointer the loop leaves alone is read as a call to its target, which
+    /// is only settled once nothing more is forgotten.
+    fn forget_loop(&mut self, cond: &Rc<Expr>, body: &Stmts) {
+        let mut t = Touched::default();
+        touch_stmts(body, &mut t);
+        loop {
+            let before = self.pointer_notes();
+            self.forget_effects(cond, &t.declared);
+            self.forget_stmts(body, &t.declared);
+            if self.pointer_notes() == before {
+                break;
+            }
         }
     }
 
@@ -24775,13 +25510,8 @@ impl<'a> Body<'a> {
     /// read out here rather than each field being a store of its own.
     fn block_notes(&self, rhs: &Expr) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        if let ExprT::Var(v) = &strip_casts(rhs).val
-            && self
-                .blocks
-                .iter()
-                .any(|b| b.var == *v.val && b.checked && !b.freed)
-        {
-            out.insert(String::new(), v.val.to_string());
+        if let Some(b) = self.block_at(rhs) {
+            out.insert(String::new(), b);
         }
         if let ExprT::StructInit(_, fields) = &strip_vattr(rhs).val {
             for (f, e) in fields.iter() {
@@ -24793,21 +25523,32 @@ impl<'a> Body<'a> {
         out
     }
 
-    /// The local an allocated block is tracked under, given a way of naming
-    /// it: the local itself, or a place this body stored that pointer into.
-    /// Storing a block's address somewhere does not move its ownership, it
-    /// only gives the block a second name.
-    fn block_name(&self, e: &Expr) -> Option<String> {
-        if let ExprT::Var(v) = &strip_vattr(e).val {
-            return Some(v.val.to_string());
+    /// The allocated block a pointer is known to hold the start of; see
+    /// `Slot::holds_block`.
+    fn block_at(&self, e: &Expr) -> Option<String> {
+        let (name, path) = self.place_path(strip_casts(e))?;
+        match self.slots.iter().rev().find(|s| s.name == name) {
+            Some(s) => s.holds_block.get(&path).cloned(),
+            // A parameter without storage is never written.
+            None => (path.is_empty() && self.freeables.contains_key(&name))
+                .then(|| format!("var_{}", name)),
         }
-        let (slot, path) = self.place_key(e)?;
-        let s = self.slots.iter().rev().find(|s| s.name == slot)?;
-        s.holds_block.get(&path).cloned()
     }
 
-    /// Record that a place now holds known functions' addresses.
-    fn note_fn_store(&mut self, lhs: &Expr, rhs: &Expr) {
+    /// Whether the local `v` is known to hold the start of this block.
+    fn holds(&self, v: &str, b: &Block) -> bool {
+        let slot = self.slots.iter().rev().find(|s| s.name == *v);
+        slot.and_then(|s| s.holds_block.get("")) == Some(&b.tmp)
+    }
+
+    /// Record that a place now holds known functions' addresses, or known
+    /// blocks'. The notes are the stored value's from before the store, which
+    /// may overwrite the place the value came from.
+    fn note_fn_store(
+        &mut self,
+        lhs: &Expr,
+        (notes, blocks): (BTreeMap<String, String>, BTreeMap<String, String>),
+    ) {
         let Some((slot, path)) = self.place_key(lhs) else {
             return;
         };
@@ -24816,8 +25557,6 @@ impl<'a> Body<'a> {
         // target is not known has to leave the note cleared rather than let
         // the old one stand -- keeping it would be the one way this could go
         // wrong.
-        let notes = self.fn_notes(rhs);
-        let blocks = self.block_notes(rhs);
         if let Some(i) = self.slots.iter().rposition(|s| s.name == slot) {
             for (k, g) in notes {
                 self.slots[i].holds_fn.insert(join_path(&path, &k), g);
@@ -25112,7 +25851,12 @@ impl<'a> Body<'a> {
         let active = self.active.clone();
         let union_values = self.union_values.clone();
         let outer_in_cond = std::mem::replace(&mut self.in_cond, true);
+        let notes = self.pointer_notes();
         let v = self.rvalue(e);
+        // The arm may not run, so what it stores is not known after the join,
+        // and neither is what it may have overwritten.
+        self.restore_pointer_notes(notes);
+        self.forget_effects(e, &HashSet::new());
         let close = std::mem::take(&mut self.pending_close);
         self.lines.extend(close);
         self.close_own();
@@ -25190,8 +25934,9 @@ impl<'a> Body<'a> {
                 let pn = palow_name(self.tds, &ty)
                     .ok_or_else(|| format!("an assignment to {}", describe(&ty)))?;
                 let v = self.rvalue(rhs)?;
+                let notes = (self.fn_notes(rhs), self.block_notes(rhs));
                 self.store(lhs, &pn, &v)?;
-                self.note_fn_store(lhs, rhs);
+                self.note_fn_store(lhs, notes);
                 Ok(v)
             }
             // Emitted where C evaluates it: in an arm of `&&`, `||` or `?:`,
@@ -25223,6 +25968,7 @@ impl<'a> Body<'a> {
                 self.rvalue(x)
             }
             ExprT::Var(v) => {
+                self.check_not_ended(&v.val)?;
                 if let Some(s) = self.slots.iter().rev().find(|s| s.name == *v.val) {
                     if !s.init {
                         return Err(format!("`{}` is read before it is written", v.val));
@@ -26016,6 +26762,7 @@ impl<'a> Body<'a> {
                 let outer_close = std::mem::take(&mut self.pending_close);
                 let outer_own = std::mem::take(&mut self.own_open);
                 let call = self.call(name, args)?;
+                self.forget_call(&name.val, args);
                 let t = if std::mem::take(&mut self.copied_call) {
                     call
                 } else {
@@ -26084,6 +26831,9 @@ impl<'a> Body<'a> {
             // -- and keeps `is_valid` and the callee syntactically the same
             // term, since slprop matching will not do the reasoning.
             ExprT::FnPtrCall(f, args) => {
+                for a in args.iter() {
+                    self.note_elem_write(a);
+                }
                 // A pointer whose target the emitter does not know is still
                 // callable if the contract said what the code at it does.
                 // `is_valid` is the only thing that can say so, and the
@@ -26188,6 +26938,7 @@ impl<'a> Body<'a> {
                         t, callee, tuple, w
                     ));
                     self.union_values.clear();
+                    self.forget_indirect_call(f, args);
                     // The callee hands the validity back -- it is a fact, not
                     // a resource it uses up. Where the caller keeps the
                     // ownership it came with, the fact goes back into the
@@ -26246,6 +26997,13 @@ impl<'a> Body<'a> {
                         };
                     }
                 }
+                // C does not say whether the pointer is read before or after
+                // the arguments are evaluated.
+                if self.target_of(f).as_ref() != Some(&g) {
+                    return Err(
+                        "a call through a function pointer its arguments may change".to_string()
+                    );
+                }
                 let tuple = match vs.len() {
                     0 => "()".to_string(),
                     1 => vs[0].clone(),
@@ -26273,6 +27031,7 @@ impl<'a> Body<'a> {
                 self.union_values.clear();
                 self.lines
                     .push(format!("drop_is_valid {} {} {};", addr, pre, post));
+                self.forget_call(&g, args);
                 Ok(t)
             }
             // `_container_of` recovers the enclosing structure from a pointer
@@ -26326,6 +27085,26 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// Claim an allocated array into the initialised view.
+    fn claim_block_values(&mut self, i: usize) {
+        let b = &mut self.blocks[i];
+        let (pn, tmp) = (&b.pn, &b.tmp);
+        let Some(ab) = b.array.as_mut() else { return };
+        // Once a cell has been written the zeros are no longer what is there;
+        // every cell is still a `Some`, which is all the claim needs.
+        self.lines.push(match &ab.zero {
+            Some((z, _)) if !ab.written => format!(
+                "array_claim_all {}_repr {} {} {}_alignof (Seq.create (SizeT.v {}) {});",
+                pn, tmp, ab.esize, pn, ab.n, z
+            ),
+            _ => format!(
+                "array_somes {}_repr {} {} {}_alignof;",
+                pn, tmp, ab.esize, pn
+            ),
+        });
+        ab.filled = true;
+    }
+
     /// The F* application for a call to an already-emitted function. Every
     /// argument is translated first, since translating one may emit reads.
     /// `memcpy(d, s, n)` into a heap array that has not been filled yet --
@@ -26353,7 +27132,10 @@ impl<'a> Body<'a> {
         };
         let d = self.array_alias(&d.val.to_string());
         if !self.blocks.iter().any(|b| {
-            b.var == d && b.checked && !b.freed && b.array.as_ref().is_some_and(|a| !a.filled)
+            self.holds(&d, b)
+                && b.checked
+                && !b.freed
+                && b.array.as_ref().is_some_and(|a| !a.filled)
         }) {
             return Ok(None);
         }
@@ -26511,6 +27293,7 @@ impl<'a> Body<'a> {
             {
                 if let Some(a) = b.array.as_mut() {
                     a.written = true;
+                    a.cells = None;
                 }
             }
         }
@@ -26687,6 +27470,29 @@ impl<'a> Body<'a> {
                 loc_tag(name)
             ));
         }
+        // A block's address, `p` or `p + i`, lent to a parameter that owns one
+        // object is the address of that element, `&p[i]`.
+        let args: Exprs = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let one = [&outs, &arr_args, &arrayptr_args, &plain_ptrs, &consumes]
+                    .iter()
+                    .all(|v| v.get(i) != Some(&true));
+                let same = |cell: &Expr| match (self.ty_of(a), self.ty_of(cell)) {
+                    (Ok(p), Ok(c)) => pointee(self.tds, peel(self.tds, &p)).is_some_and(|t| {
+                        palow_name(self.tds, t).is_some()
+                            && palow_name(self.tds, t) == palow_name(self.tds, &c)
+                    }),
+                    _ => false,
+                };
+                match self.block_cell(a).filter(|c| one && same(c)) {
+                    Some(cell) => ExprT::Ref(cell).with_loc(a.loc.clone()),
+                    None => a.clone(),
+                }
+            })
+            .collect();
+        let args = &args;
         let mut out = format!("func_{}", name.val);
         // Read scalar arguments before lending fields: `f(&s->a, s->n)`
         // must read `n` while the enclosing object is still whole. So must
@@ -26846,7 +27652,7 @@ impl<'a> Body<'a> {
                 && outs.get(i) != Some(&true)
                 && let ExprT::Var(v) = &strip_casts(a).val
                 && let Some(bi) = self.blocks.iter().position(|b| {
-                    b.var == *v.val.to_string()
+                    self.holds(&v.val, b)
                         && b.checked
                         && !b.freed
                         && b.array
@@ -26854,24 +27660,7 @@ impl<'a> Body<'a> {
                             .is_some_and(|x| !x.filled && (x.zero.is_some() || x.written))
                 })
             {
-                let (pn, tmp) = (self.blocks[bi].pn.clone(), self.blocks[bi].tmp.clone());
-                let ab = self.blocks[bi].array.clone().unwrap();
-                // Once a cell has been written the zeros are no longer what
-                // is there; every cell is still a `Some`, which is all the
-                // claim needs.
-                self.lines.push(match &ab.zero {
-                    Some((z, _)) if !ab.written => format!(
-                        "array_claim_all {}_repr {} {} {}_alignof (Seq.create (SizeT.v {}) {});",
-                        pn, tmp, ab.esize, pn, ab.n, z
-                    ),
-                    _ => format!(
-                        "array_claim_all_somes {}_repr {} {} {}_alignof;",
-                        pn, tmp, ab.esize, pn
-                    ),
-                });
-                if let Some(x) = self.blocks[bi].array.as_mut() {
-                    x.filled = true;
-                }
+                self.claim_block_values(bi);
             }
             // An *inline* array field is different: the elements are inside
             // the struct, so what the callee needs is not a separate
@@ -27139,6 +27928,11 @@ impl<'a> Body<'a> {
         // arguments are set up, since they are evaluated before the call.
         self.active.clear();
         self.union_values.clear();
+        for (i, a) in args.iter().enumerate() {
+            if consts.get(i) != Some(&true) {
+                self.note_elem_write(a);
+            }
+        }
         for (f, at, w) in follows {
             self.pending_close.push(format!("{} {} {};", f, at, w));
         }
@@ -27628,16 +28422,18 @@ impl<'a> Body<'a> {
     /// simply ownership the contract granted, and giving it away is what the
     /// call is for.
     fn give_away(&mut self, a: &Expr) -> Result<(), String> {
-        let target = self.unalias(a);
-        let Some(name) = lvalue_name(target.as_deref().unwrap_or(a)) else {
-            // Not a name: an ownership-carrying argument that is not an object
-            // this body can stop tracking, because it never started.
+        let Some(at) = self.block_at(a) else {
+            // An ownership-carrying argument that is not a block this body can
+            // stop tracking, because it never started.
             return Ok(());
         };
-        if self.freeables.contains_key(&name) && !self.consumed_freed.insert(name.clone()) {
+        if let Some(name) = at.strip_prefix("var_")
+            && self.freeables.contains_key(name)
+            && !self.consumed_freed.insert(name.to_string())
+        {
             return Err(format!("`{}`, already given up, passed on", name));
         }
-        if let Some(b) = self.blocks.iter_mut().find(|b| b.var == name && !b.freed) {
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.tmp == at && !b.freed) {
             b.freed = true;
         }
         Ok(())
@@ -27815,10 +28611,18 @@ impl<'a> Body<'a> {
         // there is nothing to give up going in; the call is what fills it,
         // which is the step the block has been waiting for.
         if let Some(v) = lvalue_name(strip_casts(a))
-            && let Some(i) = self.blocks.iter().rposition(|b| b.var == v && !b.freed)
+            && let Some(i) = self
+                .blocks
+                .iter()
+                .rposition(|b| self.holds(&v, b) && !b.freed)
             && self.blocks[i].checked
             && !self.blocks[i].init
         {
+            if let Some(a) = self.blocks[i].array.as_ref().filter(|a| a.filled) {
+                let b = &self.blocks[i];
+                let line = unsome_block(&b.pn, &b.tmp, a);
+                self.lines.push(line);
+            }
             self.blocks[i].init = true;
             // An `_out` array comes back full, so the block's view is the
             // plain one from here on -- which is what a later `free` has to
@@ -28102,6 +28906,7 @@ impl<'a> Body<'a> {
                 holds_fn: BTreeMap::new(),
                 holds_block: BTreeMap::new(),
                 scattered: BTreeSet::new(),
+                ended: None,
             });
             return Ok(pn);
         }
@@ -28133,6 +28938,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
         });
         Ok(pn)
     }
@@ -28231,7 +29037,7 @@ impl<'a> Body<'a> {
         } else {
             (rb.pn, true)
         };
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: v.to_string(),
@@ -28316,7 +29122,7 @@ impl<'a> Body<'a> {
         let n = self.rvalue(n)?;
         let tmp = self.fresh(&var.val);
         self.lines.push(format!("let {} = malloc {};", tmp, n));
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: tmp.clone(),
@@ -28419,7 +29225,7 @@ impl<'a> Body<'a> {
         let tmp = self.fresh(&var.val);
         self.lines
             .push(format!("let {} = {} {};", tmp, which, nbytes));
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: tmp.clone(),
@@ -28467,7 +29273,11 @@ impl<'a> Body<'a> {
         if self.in_branch && !self.tail_branch {
             return Err("an allocation inside a branch".to_string());
         }
-        let (Some(pn), Some(esize)) = (palow_name(self.tds, ty), palow_sizeof(self.tds, ty)) else {
+        let (Some(pn), Some(esize), Some(fty)) = (
+            palow_name(self.tds, ty),
+            palow_sizeof(self.tds, ty),
+            fstar_type(self.tds, ty),
+        ) else {
             return Err(format!(
                 "an array allocation of {}",
                 describe(self.tds.resolve(ty))
@@ -28530,13 +29340,13 @@ impl<'a> Body<'a> {
             // range represents it, and not every type does.
             "calloc" => zero_value(self.tds, ty)
                 .ok()
-                .zip(zero_repr_proof(self.tds, ty)),
+                .zip(zero_elem_proof(self.tds, ty)),
             _ => None,
         };
         let tmp = self.fresh(&var.val);
         self.lines
             .push(format!("let {} = {} {};", tmp, which, nbytes));
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: tmp.clone(),
@@ -28554,8 +29364,11 @@ impl<'a> Body<'a> {
             taken: None,
             array: Some(ArrayBlock {
                 n,
+                fty,
                 esize: format!("{}sz", esize),
                 nbytes,
+                cells: zero.is_none().then(BTreeSet::new),
+                set: BTreeSet::new(),
                 zero,
                 filled: false,
                 written: false,
@@ -28584,7 +29397,7 @@ impl<'a> Body<'a> {
         let tmp = self.fresh(&var.val);
         self.lines
             .push(format!("let {} = {} {}_sizeof;", tmp, which, pn));
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: tmp.clone(),
@@ -28633,7 +29446,7 @@ impl<'a> Body<'a> {
                     .blocks
                     .iter()
                     .position(|blk| match &strip_vattr(&cond).val {
-                        ExprT::Var(v) => blk.var == *v.val,
+                        ExprT::Var(v) => self.holds(&v.val, blk),
                         _ => false,
                     })?;
                 return if self.blocks[i].checked {
@@ -28657,7 +29470,7 @@ impl<'a> Body<'a> {
             ExprT::Var(v) => v.val.to_string(),
             _ => return None,
         };
-        let i = self.blocks.iter().position(|blk| blk.var == name)?;
+        let i = self.blocks.iter().position(|blk| self.holds(&name, blk))?;
         if self.blocks[i].checked {
             return None;
         }
@@ -29020,13 +29833,13 @@ impl<'a> Body<'a> {
     /// written is never named: `array_claim_all_somes` asks only that each
     /// one was.
     fn finish_flex(&mut self, e: &Expr) {
-        let Some(name) = self.block_name(e) else {
+        let Some(at) = self.block_at(e) else {
             return;
         };
         let Some(i) = self
             .blocks
             .iter()
-            .position(|b| b.var == name && b.checked && !b.freed && !b.init && b.flex.is_some())
+            .position(|b| b.tmp == at && b.checked && !b.freed && !b.init && b.flex.is_some())
         else {
             return;
         };
@@ -29090,16 +29903,16 @@ impl<'a> Body<'a> {
             self.lines.push(format!("free {};", tmp));
             return Ok(());
         }
-        let Some(name) = self.block_name(arg) else {
-            return Err("a `free` of something other than a local".to_string());
-        };
+        let held = self.block_at(arg);
         // A block the caller handed over: the `_allocated` refinement put a
         // `freeable` in the precondition and `_consumes` says it is not wanted
         // back, so this is the same three statements as below with the
         // parameter's own address in place of the block's.
-        if let Some(pn) = self.freeables.get(&name) {
+        if let Some(name) = held.as_deref().and_then(|b| b.strip_prefix("var_"))
+            && let Some(pn) = self.freeables.get(name)
+        {
             let pn = pn.clone();
-            if !self.consumed_freed.insert(name.clone()) {
+            if !self.consumed_freed.insert(name.to_string()) {
                 return Err(format!("a second `free` of `{}`", name));
             }
             self.lines.push(format!("{}_forget var_{};", pn, name));
@@ -29111,7 +29924,7 @@ impl<'a> Body<'a> {
         let found = self
             .blocks
             .iter()
-            .position(|b| b.var == name && b.checked && !b.freed);
+            .position(|b| held.as_ref() == Some(&b.tmp) && b.checked && !b.freed);
         // No allocation here holds it -- but a contract that spliced its own
         // ownership in can be holding both the extent and the `freeable`, in
         // words the emitter does not read. It cannot say how long the extent
@@ -29123,13 +29936,17 @@ impl<'a> Body<'a> {
             // the ownership `free` needs is the ownership the contract has,
             // and reassembling it is a ghost step the author writes, because
             // only the author knows what was handed out and has come back.
-            if self.in_pieces(arg) && !self.blocks.iter().any(|b| b.var == name) {
+            let name = lvalue_name(strip_casts(arg));
+            let granted = name.as_ref().is_some_and(|n| {
+                !self.freeables.contains_key(n) && !self.blocks.iter().any(|b| b.var == *n)
+            });
+            if granted && self.in_pieces(arg) {
                 let v = self.rvalue(arg)?;
                 self.lines.push(format!("free {};", v));
                 return Ok(());
             }
-            if self.spliced_own
-                && !self.blocks.iter().any(|b| b.var == name)
+            if granted
+                && self.spliced_own
                 && let Ok(ty) = self.ty_of(arg)
                 && let Some(pt) = pointee(self.tds, &ty)
                 && let Some(pn) = palow_name(self.tds, &pt)
@@ -29143,10 +29960,21 @@ impl<'a> Body<'a> {
                 self.lines.push(format!("free {};", v));
                 return Ok(());
             }
-            return Err(format!(
-                "a `free` of `{}`, which does not hold a checked block",
-                name
-            ));
+            return Err(match (held, name) {
+                (Some(_), Some(name)) => {
+                    format!(
+                        "a `free` of `{}`, which does not hold a checked block",
+                        name
+                    )
+                }
+                (Some(_), None) => {
+                    "a `free` of a pointer that does not hold a checked block".to_string()
+                }
+                (None, _) => format!(
+                    "a `free` of a pointer not known to hold the start of an allocated block{}",
+                    shown_at(strip_casts(arg))
+                ),
+            });
         };
         let (tmp, pn, init) = {
             let b = &self.blocks[i];
@@ -29176,6 +30004,7 @@ impl<'a> Body<'a> {
     /// Store into an lvalue, choosing the initialising store when the target
     /// is a slot that has not been written yet.
     fn store(&mut self, lhs: &Expr, pn: &str, value: &str) -> Result<(), String> {
+        self.note_elem_write(lhs);
         // A call whose `rewrites_to` names its postcondition's witnesses
         // returns a value that is a term over them. Stored as it is, the
         // memory's points-to would mention those witnesses too, and when the
@@ -29219,6 +30048,10 @@ impl<'a> Body<'a> {
         // Whatever was known about the code pointers here is stale now; the
         // caller re-establishes it if the store was a decay.
         self.clear_fn_notes(lhs);
+        if self.blocks.iter().any(|b| b.tmp == value) {
+            let block = BTreeMap::from([(String::new(), value.to_string())]);
+            self.note_fn_store(lhs, (BTreeMap::new(), block));
+        }
         let initialising = self
             .place_path(lhs)
             .is_some_and(|key| self.asserted_uninit.remove(&key));
@@ -29307,7 +30140,7 @@ impl<'a> Body<'a> {
                 if let Some(i) = self
                     .blocks
                     .iter()
-                    .position(|b| b.var == *v.val && b.checked && !b.freed)
+                    .position(|b| self.holds(&v.val, b) && b.checked && !b.freed)
                 {
                     let op = if self.blocks[i].init {
                         "write"
@@ -29453,6 +30286,7 @@ impl<'a> Body<'a> {
         ),
         String,
     > {
+        let changed_blocks = body.map(|b| self.changed_blocks(b));
         let named: Exprs = clause
             .iter()
             .chain(extras.iter().flat_map(|x| x.iter()))
@@ -29529,6 +30363,9 @@ impl<'a> Body<'a> {
         let mut walks: HashMap<String, (String, String, String)> = HashMap::new();
         for (i, s) in self.slots.clone().into_iter().enumerate() {
             let s = &s;
+            if s.ended.is_some() {
+                continue;
+            }
             // A struct `_out` parameter's slot is named `*p`; the body
             // touches it through `p`.
             let touch = s.name.strip_prefix('*').unwrap_or(&s.name);
@@ -29597,10 +30434,10 @@ impl<'a> Body<'a> {
             if let Some(b) = self
                 .blocks
                 .iter()
-                .find(|b| b.var == s.name && b.checked && !b.freed)
+                .find(|b| b.var == s.name && self.holds(&s.name, b) && b.checked && !b.freed)
                 && body_touches
                     .as_ref()
-                    .is_some_and(|t| !t.written.contains(&s.name))
+                    .is_some_and(|t| !t.rebound.contains_key(&s.name))
             {
                 let tmp = b.tmp.clone();
                 owns.push(s.pts_to(&tmp));
@@ -29711,12 +30548,12 @@ impl<'a> Body<'a> {
         }
         // A local holding an allocated block is a name for the block's
         // pointer, which is in scope outside the loop and does not change
-        // while the block is tracked. An invariant that talks about what the
+        // while the local holds the block. An invariant that talks about what the
         // block holds needs to say *which* block, and this is the name it
         // says it with -- without it `$(v)` in an author's clause would be a
         // parameter that does not exist.
         for b in &self.blocks {
-            if b.checked && !b.freed && !locals.contains_key(&b.var) {
+            if b.checked && !b.freed && self.holds(&b.var, b) && !locals.contains_key(&b.var) {
                 locals.insert(b.var.clone(), b.tmp.clone());
             }
         }
@@ -29779,6 +30616,16 @@ impl<'a> Body<'a> {
                 }
             }
         }
+        self.frame_blocks(
+            body_touches.as_ref().zip(changed_blocks.as_ref()),
+            &mentioned,
+            &own_clauses,
+            &mut binders,
+            &mut owns,
+            &mut pointees,
+            &mut arrays,
+            &mut maybes,
+        );
         let mut deep: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
         // An explicit branch postcondition, unlike a loop invariant, has no
         // implicit frame. Keep an optional input guarded unless an enclosing
@@ -29934,7 +30781,6 @@ impl<'a> Body<'a> {
             pointees.insert(n.clone(), (Some(b.clone()), Some(b)));
             maybes.insert(n);
         }
-
         let spec = Spec {
             tds: self.tds,
             env: &self.env,
@@ -30084,6 +30930,24 @@ impl<'a> Body<'a> {
         (t, opaque)
     }
 
+    /// The allocated blocks whose contents these statements may change.
+    fn changed_blocks(&self, body: &Stmts) -> HashSet<String> {
+        let consts = self.callees.iter();
+        let mut t = Touched {
+            aliases: self.aliases.clone(),
+            const_params: Some(Rc::new(
+                consts.map(|(n, c)| (n.clone(), c.consts.clone())).collect(),
+            )),
+            ..Touched::default()
+        };
+        touch_stmts(body, &mut t);
+        self.blocks
+            .iter()
+            .filter(|b| self.changes_block(&t, b))
+            .map(|b| b.var.clone())
+            .collect()
+    }
+
     /// The slots the arms of a join may write: those they store into by name,
     /// and those they reach through a pointer or hand to a callee that may
     /// write them. The value such a slot had before is not its value after.
@@ -30130,7 +30994,9 @@ impl<'a> Body<'a> {
             };
             if aggregate(s) {
                 out.insert(n);
-            } else if s.palow_ty == "ptr" && !self.blocks.iter().any(|b| b.var == n && !b.freed) {
+            } else if s.palow_ty == "ptr"
+                && !self.blocks.iter().any(|b| self.holds(&n, b) && !b.freed)
+            {
                 match self.walk_owner(&n) {
                     Some(Ok(o)) => {
                         out.insert(o);
@@ -30210,6 +31076,273 @@ impl<'a> Body<'a> {
         self.loop_with(cond, inv, requires, ensures, body, first)
     }
 
+    /// The locals known to hold block `b`.
+    fn block_names(&self, b: &Block) -> HashSet<String> {
+        self.slots
+            .iter()
+            .filter(|s| self.holds(&s.name, b))
+            .map(|s| s.name.clone())
+            .chain(std::iter::once(b.var.clone()))
+            .chain(
+                self.array_aliases
+                    .keys()
+                    .filter(|q| self.array_alias(q) == b.var)
+                    .cloned(),
+            )
+            .collect()
+    }
+
+    /// Whether the statements `t` summarises may change what block `b` holds:
+    /// by a store through it, or by handing it to a callee that may store.
+    fn changes_block(&self, t: &Touched, b: &Block) -> bool {
+        let names = self.block_names(b);
+        names.iter().any(|n| t.through.contains(n))
+            || t.passed_names.iter().any(|(f, i, n)| {
+                names.contains(n)
+                    && f.as_ref()
+                        .and_then(|f| self.callees.get(f))
+                        .is_none_or(|c| c.consts.get(*i) != Some(&true))
+            })
+    }
+
+    /// A callee that takes an array wants the initialised view, and the call
+    /// claims it. When a loop makes the call, the claim is made before the
+    /// loop, so that every iteration finds the block in the same view: for a
+    /// zeroed block always, since the claim is then exact, and for a written
+    /// one when the loop stores nothing the claim could be waiting for.
+    fn claim_blocks_for_loop(&mut self, iteration: &Stmts) {
+        let mut t = Touched::default();
+        touch_stmts(iteration, &mut t);
+        let changes = self.changed_blocks(iteration);
+        for i in 0..self.blocks.len() {
+            let b = &self.blocks[i];
+            let Some(a) = b.array.as_ref() else { continue };
+            if !b.checked || b.freed || a.filled {
+                continue;
+            }
+            let names = self.block_names(b);
+            let (mut values, mut storage) = (false, false);
+            for (f, k, n) in &t.passed_names {
+                let Some(f) = f else { continue };
+                if !names.contains(n) {
+                    continue;
+                }
+                if matches!(
+                    f.as_str(),
+                    "memcpy" | "memmove" | "wmemcpy" | "wmemmove"
+                ) {
+                    storage = true;
+                } else if let Some(c) = self.callees.get(f) {
+                    let out = c.outs.get(*k) == Some(&true);
+                    storage |= out;
+                    values |= !out && c.arr_args.get(*k) == Some(&true);
+                }
+            }
+            let changed = changes.contains(&b.var);
+            let claim = if a.zero.is_some() && !a.written {
+                values || changed
+            } else {
+                values && a.written && !changed
+            };
+            if claim && !storage {
+                self.claim_block_values(i);
+            }
+        }
+    }
+
+    /// Bring the arms that reach a join to one view of each block. Where some
+    /// of them claimed the values and others did not, those that did give the
+    /// claim up.
+    fn join_block_views(&mut self, arms: Vec<BlockArm>) {
+        let mut arms: Vec<BlockArm> = arms.into_iter().filter(|a| !a.jumps).collect();
+        for b in &mut self.blocks {
+            let Some(now) = b.array.as_mut().filter(|_| !b.freed) else {
+                continue;
+            };
+            let left: Vec<Option<ArrayBlock>> = arms
+                .iter()
+                .map(|arm| {
+                    let left = arm.blocks.iter().find(|o| o.tmp == b.tmp && !o.freed)?;
+                    left.array.clone()
+                })
+                .collect();
+            if left.is_empty() || left.iter().any(Option::is_none) {
+                continue;
+            }
+            let left: Vec<ArrayBlock> = left.into_iter().flatten().collect();
+            now.filled = left.iter().all(|a| a.filled);
+            now.written = left.iter().any(|a| a.written || a.filled != now.filled);
+            now.cells = left[1..].iter().fold(left[0].cells.clone(), |may, a| {
+                may.zip(a.cells.as_ref()).map(|(x, y)| &x | y)
+            });
+            now.set = left[1..]
+                .iter()
+                .fold(left[0].set.clone(), |set, a| &set & &a.set);
+            for (arm, a) in arms.iter_mut().zip(&left) {
+                if a.filled && !now.filled {
+                    arm.lines.push(unsome_block(&b.pn, &b.tmp, a));
+                }
+            }
+        }
+    }
+
+    /// The names a join must bind afresh among those its arms store into. A
+    /// store through a local that holds a block leaves the local alone.
+    fn join_moved(&self, written: HashSet<String>, t: &Touched) -> HashSet<String> {
+        written
+            .into_iter()
+            .filter(|n| {
+                t.rebound.contains_key(n)
+                    || !self
+                        .blocks
+                        .iter()
+                        .any(|b| self.holds(n, b) && b.checked && !b.freed)
+            })
+            .collect()
+    }
+
+    /// Put the blocks an iteration claimed as values back in the view the
+    /// loop's invariant holds them in.
+    fn restore_loop_blocks(&mut self) {
+        for b in &self.blocks {
+            if self.loop_maybes.contains(&b.tmp)
+                && !b.freed
+                && let Some(a) = b.array.as_ref().filter(|a| a.filled)
+            {
+                self.lines.push(unsome_block(&b.pn, &b.tmp, a));
+            }
+        }
+    }
+
+    /// The blocks' part of a frame. The contents of a block the framed
+    /// statements may change are bound afresh: Pulse frames a block left out
+    /// at the contents it had on entry, which a loop that writes it cannot
+    /// re-establish. A block only a clause speaks about keeps its contents,
+    /// under a name the clause can use.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_blocks(
+        &mut self,
+        body: Option<(&Touched, &HashSet<String>)>,
+        mentioned: &Touched,
+        own_clauses: &Exprs,
+        binders: &mut Vec<String>,
+        owns: &mut Vec<String>,
+        pointees: &mut HashMap<String, (Option<String>, Option<String>)>,
+        arrays: &mut HashSet<String>,
+        maybes: &mut HashSet<String>,
+    ) {
+        // A clause that states ownership speaks for every block it names,
+        // through the local or through the generated name.
+        let mut stated: HashSet<String> = HashSet::new();
+        let mut text = String::new();
+        for e in own_clauses.iter() {
+            spliced_names(e, &mut stated);
+            spliced_reads(e, &mut stated);
+            text += &format!("{}\n", e.val);
+        }
+        for b in self.blocks.clone() {
+            let named = self.holds(&b.var, &b);
+            if !b.checked
+                || b.freed
+                || named && stated.contains(&b.var)
+                || mentions_ident(&text, &b.tmp)
+            {
+                continue;
+            }
+            let changed = match (body, &self.join_written) {
+                (Some((_, changed)), _) => changed.contains(&b.var),
+                (None, Some((_, Some(through)))) => {
+                    self.block_names(&b).iter().any(|n| through.contains(n))
+                }
+                (None, _) => true,
+            };
+            if body.is_some() && !changed && !mentioned.vars.contains(&b.var) {
+                continue;
+            }
+            let (fty, held, nbytes) = match &b.array {
+                Some(a) => {
+                    let (repr, fty) = if a.filled {
+                        (format!("{}_repr", b.pn), format!("Seq.seq ({})", a.fty))
+                    } else {
+                        (
+                            format!("(maybe_repr {}_repr (SizeT.v {}))", b.pn, a.esize),
+                            format!("Seq.seq (option ({}))", a.fty),
+                        )
+                    };
+                    let held = format!(
+                        "array_pts_to {} (SizeT.v {}) (SizeT.v {}_alignof) {} 1.0R ",
+                        repr, a.esize, b.pn, b.tmp
+                    );
+                    (fty, held, a.nbytes.clone())
+                }
+                None => {
+                    let ty = self.env.local_type(&b.var);
+                    let Some(fty) = ty
+                        .as_ref()
+                        .and_then(|t| pointee(self.tds, t))
+                        .filter(|p| palow_name(self.tds, p).as_ref() == Some(&b.pn))
+                        .and_then(|p| fstar_type(self.tds, p))
+                    else {
+                        continue;
+                    };
+                    if !b.init
+                        || !b.scattered.is_empty()
+                        || b.flex.is_some()
+                        || b.bytes.is_some()
+                        || b.taken.is_some()
+                    {
+                        continue;
+                    }
+                    (
+                        fty,
+                        format!("{}_pts_to {} 1.0R ", b.pn, b.tmp),
+                        format!("{}_sizeof", b.pn),
+                    )
+                }
+            };
+            let v = if changed {
+                let v = self.fresh("inv_block");
+                binders.push(match &b.array {
+                    // In the binder's type, where Pulse's join of an `if`
+                    // around the loop keeps it.
+                    Some(a) => format!(
+                        "({v}: (s: {fty} {{ Seq.length s == SizeT.v {}{} }}))",
+                        a.n,
+                        held_cells(a)
+                    ),
+                    None => format!("({}: {})", v, fty),
+                });
+                owns.push(format!("{}{}", held, v));
+                v
+            } else {
+                let v = self.fresh("block_val");
+                self.lines
+                    .push(format!("with {}. assert ({}{});", v, held, v));
+                owns.push(format!("{}{}", held, v));
+                v
+            };
+            // Unlike a loop's invariant, a join's is the whole state.
+            if body.is_none() {
+                owns.push(format!("freeable {} {}", b.tmp, nbytes));
+            }
+            // The name in a clause must mean this block, not a local that
+            // shadows it or a pointer the body moves.
+            if named
+                && self.slots.iter().filter(|s| s.name == b.var).count() == 1
+                && !pointees.contains_key(&b.var)
+                && body.is_none_or(|(t, _)| !t.rebound.contains_key(&b.var))
+            {
+                pointees.insert(b.var.clone(), (Some(v.clone()), Some(v)));
+                if let Some(a) = &b.array {
+                    arrays.insert(b.var.clone());
+                    if !a.filled {
+                        maybes.insert(b.var.clone());
+                    }
+                }
+            }
+        }
+    }
+
     fn loop_with(
         &mut self,
         cond: &Expr,
@@ -30249,6 +31382,17 @@ impl<'a> Body<'a> {
             val: StmtT::Call(Rc::new(cond.clone())),
             loc: cond.loc.clone(),
         }));
+        // A cell the body stores to later may hold a value on the next
+        // iteration.
+        for i in 0..self.blocks.len() {
+            let names = self.block_names(&self.blocks[i]);
+            if let Some(a) = self.blocks[i].array.as_mut()
+                && (declares_pointer(self.tds, body) || fills_cells(&iteration, &names))
+            {
+                a.cells = None;
+            }
+        }
+        self.claim_blocks_for_loop(&iteration);
         // The invariant holds a local of `first` as `cond w (value) (storage)`,
         // the flag `w` being set by every way out of an iteration.
         let written = if first.is_empty() {
@@ -30399,12 +31543,27 @@ impl<'a> Body<'a> {
         self.loop_flags.extend(flag.clone());
         let was_mark = self.loop_mark.replace(self.slots.len());
         let outer_storage = std::mem::replace(&mut self.loop_storage, storage);
+        let entry_blocks: HashMap<String, (bool, bool, BTreeSet<u64>)> = self
+            .blocks
+            .iter()
+            .filter_map(|b| {
+                let a = b.array.as_ref()?;
+                Some((b.tmp.clone(), (a.filled, b.init, a.set.clone())))
+            })
+            .collect();
+        let maybe_blocks = entry_blocks
+            .iter()
+            .filter(|(_, (filled, ..))| !filled)
+            .map(|(tmp, _)| tmp.clone())
+            .collect();
+        let outer_maybes = std::mem::replace(&mut self.loop_maybes, maybe_blocks);
         let outer_first = std::mem::replace(
             &mut self.loop_first,
             written.clone().map(|w| (w, first.clone())),
         );
         self.first_flags.extend(written.clone());
         let inits: Vec<bool> = self.slots.iter().map(|s| s.init).collect();
+        let outer_slots = self.slots.clone();
         // A declaration inside the body is in scope for the rest of the body
         // and nowhere else, so the environment is extended as the statements
         // go by and restored at the closing brace, as it is for a branch.
@@ -30427,7 +31586,7 @@ impl<'a> Body<'a> {
                     w, p, q, forget
                 ));
             }
-            let folded = fold_exits(body);
+            let folded = fold_exits(without_final_ends(body));
             // Where the body ends in an `if` one arm of which leaves, the
             // start of its lines and whether `then` is the arm that falls
             // through to the closing brace.
@@ -30455,6 +31614,7 @@ impl<'a> Body<'a> {
             // jump; the closing brace is not reached.
             if !exits(&folded) {
                 self.forget_loop_storage()?;
+                self.restore_loop_blocks();
                 self.close_first();
             }
             if SPLIT_INVARIANTS.load(std::sync::atomic::Ordering::Relaxed)
@@ -30491,6 +31651,7 @@ impl<'a> Body<'a> {
         self.nested_scatter = outer_nested;
         self.prescattered = outer_prescattered;
         self.slots.truncate(mark);
+        self.revive(&outer_slots);
         self.in_branch = was_branch;
         self.tail_branch = was_tail_branch;
         self.in_loop = was_loop;
@@ -30499,6 +31660,17 @@ impl<'a> Body<'a> {
         self.loop_flags.truncate(flags_mark);
         self.loop_mark = was_mark;
         self.loop_storage = outer_storage;
+        self.loop_maybes = outer_maybes;
+        for b in &mut self.blocks {
+            if let Some((filled, init, set)) = entry_blocks.get(&b.tmp)
+                && let Some(a) = b.array.as_mut()
+            {
+                a.written |= a.filled != *filled;
+                a.filled = *filled;
+                a.set = set.clone();
+                b.init = *init;
+            }
+        }
         self.loop_first = outer_first;
         if written.is_some() {
             self.first_flags.pop();
@@ -31636,6 +32808,10 @@ impl<'a> Body<'a> {
 
     fn stmt_inner(&mut self, s: &Stmt) -> Result<(), String> {
         match &s.val {
+            StmtT::ScopeEnd(name) => {
+                self.end_scope(&name.val);
+                Ok(())
+            }
             StmtT::Decl(name, ty) => {
                 if (self.aliases.contains_key(&*name.val.to_string())
                     && !self.stored_aliases.contains(&*name.val.to_string()))
@@ -31704,6 +32880,7 @@ impl<'a> Body<'a> {
                     holds_fn: BTreeMap::new(),
                     holds_block: BTreeMap::new(),
                     scattered: BTreeSet::new(),
+                    ended: None,
                 });
                 Ok(())
             }
@@ -31732,7 +32909,10 @@ impl<'a> Body<'a> {
                 self.lines
                     .push(format!("{}_write_uninit loc_{} {};", pn, name.val, v));
                 let held = self.fn_notes(init);
-                let blocks = self.block_notes(init);
+                let mut blocks = self.block_notes(init);
+                if self.blocks.iter().any(|b| b.tmp == v) {
+                    blocks.insert(String::new(), v);
+                }
                 let slot = self.slots.last_mut().unwrap();
                 slot.init = true;
                 slot.holds_fn = held;
@@ -31859,8 +33039,9 @@ impl<'a> Body<'a> {
                 if let ExprT::Var(n) = &strip_vattr(lhs).val {
                     self.take_block(n, Some(&ty), rhs, &v)?;
                 }
+                let notes = (self.fn_notes(rhs), self.block_notes(rhs));
                 self.store(lhs, &pn, &v)?;
-                self.note_fn_store(lhs, rhs);
+                self.note_fn_store(lhs, notes);
                 self.note_union_store(lhs, rhs);
                 Ok(())
             }
@@ -31878,7 +33059,12 @@ impl<'a> Body<'a> {
                 // A body that diverges says nothing about the code after the
                 // loop: the condition may be false on entry.
                 let outer_diverged = self.diverged;
+                // Each iteration starts from what the ones before it stored,
+                // and the loop may be left before, during or after any of
+                // them.
+                self.forget_loop(cond, body);
                 self.loop_(cond, inv, requires, ensures, body)?;
+                self.forget_loop(cond, body);
                 self.diverged = outer_diverged;
                 self.active.clear();
                 self.union_values.clear();
@@ -31925,6 +33111,7 @@ impl<'a> Body<'a> {
                 };
 
                 let mut arms: Vec<(String, BranchResult)> = Vec::new();
+                let mut arm_blocks: Vec<(Vec<Block>, &Rc<Stmts>)> = Vec::new();
                 // What a case freed is freed after the `switch` only if the
                 // case goes on to it.
                 let mut freed_after: HashSet<String> = entry_freed.clone();
@@ -31942,6 +33129,7 @@ impl<'a> Body<'a> {
                         };
                         restore(self);
                         arms.push((format!("({})", lit), self.branch(&br.body)?));
+                        arm_blocks.push((self.blocks.clone(), &br.body));
                         if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
                             freed_after.extend(self.consumed_freed.drain());
                         }
@@ -31949,6 +33137,7 @@ impl<'a> Body<'a> {
                 }
                 restore(self);
                 arms.push(("_".to_string(), self.branch(default_branch)?));
+                arm_blocks.push((self.blocks.clone(), default_branch));
                 if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
                     freed_after.extend(self.consumed_freed.drain());
                 }
@@ -31958,6 +33147,23 @@ impl<'a> Body<'a> {
                 // diverged has no state to join, as for an `if`. The last
                 // such arm is the reference; if no arm reaches the join, all
                 // of them are compared, as an `if` whose arms both leave does.
+                restore(self);
+                let block_arms = arms
+                    .iter_mut()
+                    .zip(&arm_blocks)
+                    .filter(|((_, a), _)| !(a.returned || a.diverged))
+                    .map(|((_, a), (blocks, body))| BlockArm {
+                        lines: &mut a.lines,
+                        blocks,
+                        jumps: ends_in_jump(body) == Some(true),
+                    })
+                    .collect();
+                self.join_block_views(block_arms);
+                let joined_blocks = self.blocks.clone();
+                let ended = {
+                    let mut arms: Vec<_> = arms.iter_mut().map(|(_, a)| a).collect();
+                    self.join_ended(&mut arms)?
+                };
                 let live: Vec<&BranchResult> = {
                     let l: Vec<&BranchResult> = arms
                         .iter()
@@ -31990,6 +33196,7 @@ impl<'a> Body<'a> {
                     );
                 }
                 restore(self);
+                self.blocks = joined_blocks;
                 self.consumed_freed = freed_after;
                 self.out_params = outs;
                 self.asserted_uninit = last.asserted_uninit.clone();
@@ -32022,6 +33229,9 @@ impl<'a> Body<'a> {
                     }
                 }
                 self.slots.extend(last_extra);
+                for i in ended {
+                    self.end_slot(i);
+                }
 
                 // Pulse infers the join of an `if` but not of a `match`, so
                 // the frame at the join has to be written out. `switch` is the
@@ -32043,6 +33253,7 @@ impl<'a> Body<'a> {
                         changed.insert(s.name.clone());
                     }
                 }
+                let changed = self.join_moved(changed, &t);
                 self.join_written = (!opaque).then_some((changed, Some(t.through)));
                 // With cases that leave, the slots no case writes keep their
                 // values even where the rest is bound afresh, and the join is
@@ -32055,7 +33266,7 @@ impl<'a> Body<'a> {
                         touch_stmts(&b.body, &mut t);
                     }
                     touch_stmts(default_branch, &mut t);
-                    self.join_written = Some((self.join_changed(&t), None));
+                    self.join_written = Some((self.join_moved(self.join_changed(&t), &t), None));
                 }
                 let join = self.frame_slprop(ensures, "a `switch`", "      ");
                 self.join_written = None;
@@ -32132,6 +33343,7 @@ impl<'a> Body<'a> {
                 self.lines.extend(close);
                 self.release_from(self.loop_mark.unwrap_or(self.slots.len()));
                 self.forget_loop_storage()?;
+                self.restore_loop_blocks();
                 self.close_first();
                 if matches!(s.val, StmtT::Break)
                     && let Some(flag) = &self.break_flag
@@ -32387,6 +33599,7 @@ impl<'a> Body<'a> {
                     let noreturn = callee.is_some_and(|c| c.noreturn);
                     let mark = self.seeded.len();
                     let call = self.call(name, args)?;
+                    self.forget_call(&name.val, args);
                     if std::mem::take(&mut self.copied_call) {
                         return Ok(());
                     }
@@ -32414,7 +33627,11 @@ impl<'a> Body<'a> {
                     }
                     Ok(())
                 }
-                ExprT::Free(arg) => self.free(arg),
+                ExprT::Free(arg) => {
+                    self.free(arg)?;
+                    self.forget_effects(e, &HashSet::new());
+                    Ok(())
+                }
                 // An indirect call in statement position still produces a
                 // value; binding it and dropping it is what C does.  So does
                 // an increment, and there discarding the value is the usual
@@ -32439,6 +33656,7 @@ impl<'a> Body<'a> {
                 // array writer. Padding stays owned but unspecified, just as
                 // for the whole-object zero write below.
                 ExprT::Memset(ty, p, value, count) => {
+                    self.forget_effects(e, &HashSet::new());
                     let Some(esize) = palow_sizeof(self.tds, ty) else {
                         return Err(format!("a `memset` of {}", describe(self.tds.resolve(ty))));
                     };
@@ -32468,6 +33686,7 @@ impl<'a> Body<'a> {
                         for b in self.blocks.iter_mut().filter(|b| b.tmp == arr && !b.freed) {
                             if let Some(a) = b.array.as_mut() {
                                 a.written = true;
+                                a.cells = None;
                             }
                         }
                     }
@@ -32547,6 +33766,7 @@ impl<'a> Body<'a> {
                 // only when the bytes encode exactly one value of its type,
                 // and the fill is then a write of that value.
                 ExprT::MemsetFill(ty, p, byte) => {
+                    self.forget_effects(e, &HashSet::new());
                     // An overlay union's value is its bytes, so the fill is
                     // exactly what it then holds, for any byte: the object
                     // must be held whole, and holds the filled bytes after.
@@ -32803,7 +34023,24 @@ impl<'a> Body<'a> {
                         // the block is no longer waiting to be checked.
                         self.blocks[i].checked = false;
                     }
-                } else if let Some((i, _)) = nt {
+                }
+                let mut block_arms = Vec::new();
+                for (arm, blocks, body) in [
+                    (&mut then, &then_blocks, then_branch),
+                    (&mut els, &els_blocks, else_branch),
+                ] {
+                    if !arm.returned && !arm.diverged {
+                        block_arms.push(BlockArm {
+                            lines: &mut arm.lines,
+                            blocks,
+                            jumps: ends_in_jump(body) == Some(true),
+                        });
+                    }
+                }
+                self.join_block_views(block_arms);
+                if surviving.is_none()
+                    && let Some((i, _)) = nt
+                {
                     // The arm that owns the block has to give it back, or the
                     // two arms leave different frames behind and there is
                     // nothing to join.
@@ -32817,6 +34054,7 @@ impl<'a> Body<'a> {
                     self.blocks[i].freed = true;
                     self.blocks[i].checked = false;
                 }
+                let ended = self.join_ended(&mut [&mut then, &mut els])?;
                 // An object the author's `$scattered` put in pieces, with a
                 // field written on only one path: after the join the field is
                 // one the body has not written, read by address from the
@@ -32922,6 +34160,9 @@ impl<'a> Body<'a> {
                     }
                 }
                 self.slots.extend(live_res.extra_slots.iter().cloned());
+                for i in ended {
+                    self.end_slot(i);
+                }
 
                 let (then_pre, else_pre) = match nt {
                     Some((i, null_when_true)) => {
@@ -32938,8 +34179,8 @@ impl<'a> Body<'a> {
                 let pure_join = !states_own && ensures.iter().any(|e| !live_only(e));
                 let join = if pure_join {
                     let (t, opaque) = self.join_touched(&[then_branch, else_branch]);
-                    self.join_written =
-                        Some((self.join_changed(&t), (!opaque).then_some(t.through)));
+                    let moved = self.join_moved(self.join_changed(&t), &t);
+                    self.join_written = Some((moved, (!opaque).then_some(t.through)));
                     let j = self.frame_slprop(ensures, "an `if`", "    ");
                     self.join_written = None;
                     Some(j?)
@@ -33124,7 +34365,7 @@ impl<'a> Body<'a> {
         // nothing: `T x = f(...)` is one followed by the assignment.
         match &s.val {
             StmtT::GhostStmt(code) if witness_hint(code) || at_call_hint(code) => return Ok(()),
-            StmtT::Decl(..) => return Ok(()),
+            StmtT::Decl(..) | StmtT::ScopeEnd(_) => return Ok(()),
             _ => {}
         }
         let tds = self.tds;
@@ -33156,6 +34397,7 @@ impl<'a> Body<'a> {
     }
 
     fn rest(&mut self, stmts: &[Rc<Stmt>]) -> Result<bool, String> {
+        let stmts = without_final_ends(stmts);
         for (i, s) in stmts.iter().enumerate() {
             if self.diverged {
                 return Ok(false);
@@ -33168,7 +34410,7 @@ impl<'a> Body<'a> {
                 ensures,
             } = &s.val
                 && ensures.is_empty()
-                && let [ret] = &stmts[i + 1..]
+                && let (ends, [ret]) = split_ends(&stmts[i + 1..])
                 && let StmtT::Return(Some(e)) = &ret.val
                 && let Some(n) = lvalue_name(cond)
                 && lvalue_name(e).as_ref() == Some(&n)
@@ -33187,6 +34429,7 @@ impl<'a> Body<'a> {
                     // prove the literal against the actual C read on each arm.
                     let finish = |arm: &Stmts, b: bool| {
                         let mut arm = arm.clone();
+                        arm.extend(ends.iter().cloned());
                         let lit = ExprT::BoolLit(b).with_loc(e.loc.clone());
                         let eq =
                             ExprT::BinOp(BinOp::Eq, e.clone(), lit.clone()).with_loc(e.loc.clone());
@@ -33494,7 +34737,7 @@ impl<'a> Body<'a> {
                             mentions_ident(&text, n) || ensures.iter().any(|e| clause_names(e, n))
                         })
                         .map(|n| {
-                            let k = self.slots.iter().filter(|s| s.name == n).count();
+                            let k = self.declared_slots(&n);
                             (n, k)
                         })
                         .collect();
@@ -33526,7 +34769,7 @@ impl<'a> Body<'a> {
                     // mentions must mean what it means at the label, not
                     // that local.
                     for (n, k) in shadowed.iter() {
-                        if self.slots.iter().filter(|s| s.name == *n).count() > *k {
+                        if self.declared_slots(n) > *k {
                             let in_cont =
                                 cont.iter().any(|s| mentions_ident(&s.val.to_string(), n));
                             return Err(format!(
@@ -33853,11 +35096,15 @@ impl<'a> Body<'a> {
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, false);
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
 
+        let outer_slots = self.slots.clone();
+
+        let stmts = without_final_ends(stmts);
         let folded = if self.returns_early() {
             fold_exits(stmts)
         } else {
-            stmts.clone()
+            stmts.to_vec()
         };
+        let leaves = exits(&folded);
         // Where the arm ends in an `if`, the start of its lines and which of
         // its arms fall through.
         let mut tail_if = None;
@@ -33944,6 +35191,11 @@ impl<'a> Body<'a> {
                 lines: std::mem::take(&mut self.lines),
                 returned,
                 diverged,
+                leaves,
+                ended: self.slots[..mark]
+                    .iter()
+                    .map(|s| s.ended.is_some())
+                    .collect(),
                 inits: self.slots[..mark].iter().map(|s| s.init).collect(),
                 scattered: self.slots[..mark]
                     .iter()
@@ -33971,6 +35223,7 @@ impl<'a> Body<'a> {
         self.nested_scatter = outer_nested;
         self.prescattered = outer_prescattered;
         self.slots.truncate(mark);
+        self.revive(&outer_slots);
         for (slot, (init, holds, blocks, scattered)) in self.slots.iter_mut().zip(outer_state) {
             slot.init = init;
             slot.holds_fn = holds;
@@ -34170,59 +35423,200 @@ impl<'a> Body<'a> {
             }
         }
         for i in (mark..self.slots.len()).rev() {
-            let (addr, pn, init, array, global, scattered) = {
-                let s = &self.slots[i];
-                (
-                    s.addr.clone(),
-                    s.palow_ty.clone(),
-                    s.init,
-                    s.array.clone(),
-                    s.global,
-                    s.scattered.clone(),
-                )
-            };
-            // A global's storage outlives the function; the contract hands it
-            // straight back rather than releasing it.
-            if global {
-                continue;
-            }
-            // An array's storage view already covers whatever its elements
-            // hold, so there is nothing to forget first.
-            if let Some((esize, maybe)) = array {
-                if maybe {
-                    self.lines.push(format!(
-                        "array_stack_free {}_repr {} {} {}_alignof;",
-                        pn, addr, esize, pn
-                    ));
-                } else {
-                    self.lines.push(format!(
-                        "array_forget_full {}_repr {} {} {}_alignof;",
-                        pn, addr, esize, pn
-                    ));
-                    self.lines.push(format!("mem_stack_free {};", addr));
-                }
-                continue;
-            }
-            // A struct-typed field left half-built is put back first, so
-            // that what the object holds for it is storage again.
-            let nested = self.unwind_nested(&addr);
-            // A half-built object never became a value, so there is nothing
-            // to forget as a whole: each field that did get written gives its
-            // own value up, and what is left is the storage the slot started
-            // with.
-            if !scattered.is_empty() || nested {
-                let fpn = self.scattered_field_names(i);
-                for (name, p) in fpn {
-                    self.lines
-                        .push(format!("{} ({} +! {}_offsetof_{});", p, addr, pn, name));
-                }
-                self.lines.push(format!("{}_gather_uninit {};", pn, addr));
-            } else if init {
-                self.lines.push(format!("{}_forget {};", pn, addr));
-            }
-            self.lines.push(format!("{}_stack_free {};", pn, addr));
+            self.release_slot(i);
         }
     }
+
+    /// Give back the storage of one local.
+    fn release_slot(&mut self, i: usize) {
+        if self.slots[i].ended.is_some() {
+            return;
+        }
+        let (addr, pn, init, array, global, scattered) = {
+            let s = &self.slots[i];
+            (
+                s.addr.clone(),
+                s.palow_ty.clone(),
+                s.init,
+                s.array.clone(),
+                s.global,
+                s.scattered.clone(),
+            )
+        };
+        // A global's storage outlives the function; the contract hands it
+        // straight back rather than releasing it.
+        if global {
+            return;
+        }
+        // An array's storage view already covers whatever its elements
+        // hold, so there is nothing to forget first.
+        if let Some((esize, maybe)) = array {
+            if maybe {
+                self.lines.push(format!(
+                    "array_stack_free {}_repr {} {} {}_alignof;",
+                    pn, addr, esize, pn
+                ));
+            } else {
+                self.lines.push(format!(
+                    "array_forget_full {}_repr {} {} {}_alignof;",
+                    pn, addr, esize, pn
+                ));
+                self.lines.push(format!("mem_stack_free {};", addr));
+            }
+            return;
+        }
+        // A struct-typed field left half-built is put back first, so
+        // that what the object holds for it is storage again.
+        let nested = self.unwind_nested(&addr);
+        // A half-built object never became a value, so there is nothing
+        // to forget as a whole: each field that did get written gives its
+        // own value up, and what is left is the storage the slot started
+        // with.
+        if !scattered.is_empty() || nested {
+            let fpn = self.scattered_field_names(i);
+            for (name, p) in fpn {
+                self.lines
+                    .push(format!("{} ({} +! {}_offsetof_{});", p, addr, pn, name));
+            }
+            self.lines.push(format!("{}_gather_uninit {};", pn, addr));
+        } else if init {
+            self.lines.push(format!("{}_forget {};", pn, addr));
+        }
+        self.lines.push(format!("{}_stack_free {};", pn, addr));
+    }
+
+    /// The C scope of local `x` is over: release it here, not with the list.
+    fn end_scope(&mut self, x: &str) {
+        let found = self.slots.iter().rposition(|s| s.name == x && !s.global);
+        if let Some(i) = found {
+            self.release_slot(i);
+            self.end_slot(i);
+        }
+    }
+
+    /// Record that slot `i`'s storage is gone, with whatever was tracked
+    /// inside it.
+    fn end_slot(&mut self, i: usize) {
+        let addr = self.slots[i].addr.clone();
+        for (j, s) in self.slots.iter_mut().enumerate() {
+            if j == i || (s.global && mentions_ident(&s.addr, &addr)) {
+                s.ended = Some(std::mem::take(&mut s.name));
+                s.addr.clear();
+                s.array = None;
+                s.union_arm = None;
+                s.filling = None;
+                s.holds_fn.clear();
+                s.holds_block.clear();
+                s.scattered.clear();
+            }
+        }
+        self.union_values.retain(|at, _| !mentions_ident(at, &addr));
+        self.nested_scatter
+            .retain(|at, _| !mentions_ident(at, &addr));
+        self.prescattered.retain(|at| !mentions_ident(at, &addr));
+    }
+
+    /// Bring back the slots a path ended that had not ended in `entry`: that
+    /// path is over, and the code after it is not on it.
+    fn revive(&mut self, entry: &[Slot]) {
+        for (slot, was) in self.slots.iter_mut().zip(entry) {
+            if slot.ended.is_some() && was.ended.is_none() {
+                *slot = was.clone();
+            }
+        }
+    }
+
+    /// The enclosing slots whose C scope is over after a join: those that
+    /// every arm that reaches it ended. An ended slot has no state to compare,
+    /// so the arms' records of it are made to agree.
+    fn join_ended(&self, arms: &mut [&mut BranchResult]) -> Result<Vec<usize>, String> {
+        let mut out = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            if !arms.iter().any(|a| a.ended[i]) || slot.ended.is_some() {
+                continue;
+            }
+            let reach: Vec<usize> = (0..arms.len())
+                .filter(|&k| !(arms[k].returned || arms[k].diverged || arms[k].leaves))
+                .collect();
+            let over = reach.iter().filter(|&&k| arms[k].ended[i]).count();
+            if over != 0 && over != reach.len() {
+                return Err(format!(
+                    "a join only some of whose paths have left the block of local `{}`",
+                    slot.name
+                ));
+            }
+            let state = match reach.first() {
+                Some(&k) if over == 0 => (
+                    arms[k].inits[i],
+                    arms[k].scattered[i].clone(),
+                    arms[k].holds[i].clone(),
+                ),
+                _ => (
+                    slot.init,
+                    slot.scattered.clone(),
+                    (slot.holds_fn.clone(), slot.holds_block.clone()),
+                ),
+            };
+            if over != 0 {
+                out.push(i);
+            }
+            for a in arms.iter_mut().filter(|a| over != 0 || a.ended[i]) {
+                (a.inits[i], a.scattered[i], a.holds[i]) = state.clone();
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many slots the function has under a C name, those whose scope is
+    /// over included.
+    fn declared_slots(&self, n: &str) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| s.name == n || s.ended.as_deref() == Some(n))
+            .count()
+    }
+
+    /// Refuse a use of a local whose C scope is over. Its name cannot be
+    /// written there, so what is left is a pointer that stands for it.
+    fn check_not_ended(&self, n: &str) -> Result<(), String> {
+        if self.slots.iter().any(|s| s.name == n)
+            || !self.slots.iter().any(|s| s.ended.as_deref() == Some(n))
+        {
+            return Ok(());
+        }
+        let what = if n.starts_with("__pal_compound_") {
+            "a compound literal".to_string()
+        } else {
+            format!("local `{}`", n)
+        };
+        Err(format!(
+            "a use of {} through a pointer after the block it belongs to has ended",
+            what
+        ))
+    }
+}
+
+/// What is known of which elements of an allocated array hold a value, as
+/// conjuncts about `s`, its contents. No store takes a value away.
+fn held_cells(a: &ArrayBlock) -> String {
+    if a.filled {
+        String::new()
+    } else if a.zero.is_some() || a.n == format!("{}sz", a.set.len()) {
+        r" /\ all_some s".to_string()
+    } else {
+        a.set
+            .iter()
+            .map(|k| format!(r" /\ Some? (Seq.index s {})", k))
+            .collect()
+    }
+}
+
+/// The step from an allocated array's initialised view to its uninitialised one.
+fn unsome_block(pn: &str, tmp: &str, a: &ArrayBlock) -> String {
+    format!(
+        "array_unsomes {}_repr {} {} {}_alignof;",
+        pn, tmp, a.esize, pn
+    )
 }
 
 fn int_literal(tds: &Typedefs, n: &BigInt, ty: &Type) -> Result<String, String> {
@@ -34641,6 +36035,40 @@ fn zero_repr_proof(tds: &Typedefs, ty: &Type) -> Option<Vec<String>> {
                 return None;
             }
             Some(vec![format!("{}_repr_zero ();", pn)])
+        }
+        _ => None,
+    }
+}
+
+/// `zero_repr_proof` for an element of a `calloc`ed array, which may also be a
+/// struct with array fields. Such a struct has no `_repr_zero`, so its proof
+/// is given field by field.
+fn zero_elem_proof(tds: &Typedefs, ty: &Type) -> Option<Vec<String>> {
+    if let Some(p) = zero_repr_proof(tds, ty) {
+        return Some(p);
+    }
+    if let Some((elem, len)) = flat_array(tds, ty) {
+        let mut p = zero_elem_proof(tds, elem)?;
+        p.push(format!(
+            "array_repr_zeroed {}_repr {} {} {};",
+            palow_name(tds, elem)?,
+            palow_sizeof(tds, elem)?,
+            len,
+            zero_value(tds, elem).ok()?
+        ));
+        return Some(p);
+    }
+    match &peel(tds, ty).val {
+        TypeT::Bool => Some(vec!["encode_zero 1;".to_string()]),
+        TypeT::TypeRef(TypeRefKind::Struct(name)) => {
+            let mut out = Vec::new();
+            for f in &tds.structs.get(&*name.val)?.fields {
+                if f.inv.is_some() {
+                    return None;
+                }
+                out.extend(zero_elem_proof(tds, &f.ty)?);
+            }
+            Some(out)
         }
         _ => None,
     }
@@ -35263,7 +36691,7 @@ fn is_fstar_name(t: &str) -> bool {
 /// The operands of the expression forms a byte-offset field pointer can sit
 /// inside. Anything else is opaque to `byte_field_site`, which then simply
 /// does not look into it.
-fn expr_operands(e: &Rc<Expr>) -> Vec<&Rc<Expr>> {
+fn expr_operands(e: &Expr) -> Vec<&Rc<Expr>> {
     match &e.val {
         ExprT::Deref(x)
         | ExprT::Ref(x)
@@ -36637,6 +38065,22 @@ fn alias_map(
     }
     nullable.retain(|q| out.contains_key(q));
     (out, nullable)
+}
+
+/// Whether a postcondition is `*p == _old(*p)`.
+fn keeps_pointee(e: &Expr, p: &Ident) -> bool {
+    fn is_star(e: &Expr, p: &Ident) -> bool {
+        match &strip_casts(e).val {
+            ExprT::Deref(x) => lvalue_name(x).as_deref() == Some(&*p.val),
+            _ => false,
+        }
+    }
+    let ExprT::BinOp(BinOp::Eq, a, b) = &strip_casts(e).val else {
+        return false;
+    };
+    [(a, b), (b, a)].iter().any(|(now, old)| {
+        is_star(now, p) && matches!(&strip_casts(old).val, ExprT::Old(x) if is_star(x, p))
+    })
 }
 
 /// An expression with its virtual attributes and conversions removed. A
@@ -38293,8 +39737,17 @@ fn emit_body(
         touch_stmts(&defn.body, &mut t);
         !t.calls.is_empty() || t.indirect_calls || t.model_writes
     };
+    let escaped = {
+        let mut t = Touched {
+            aliases: aliases.clone(),
+            ..Touched::default()
+        };
+        touch_stmts(&defn.body, &mut t);
+        t.escaped
+    };
     let mut b = Body {
         tds,
+        escaped,
         addressed_locals: {
             let mut t = Touched::default();
             touch_stmts(&defn.body, &mut t);
@@ -38403,6 +39856,7 @@ fn emit_body(
         mut_lend: false,
         loop_mark: None,
         loop_storage: Vec::new(),
+        loop_maybes: Vec::new(),
         loop_first: None,
         first_plan: None,
         first_flags: Vec::new(),
@@ -38536,6 +39990,7 @@ fn emit_body(
                     holds_fn: BTreeMap::new(),
                     holds_block: BTreeMap::new(),
                     scattered: BTreeSet::new(),
+                    ended: None,
                 });
             }
         }
@@ -38888,7 +40343,9 @@ fn branches_on_return(
     else_branch: &Stmts,
     after: &[Rc<Stmt>],
 ) -> bool {
-    let [ret] = after else { return false };
+    let (_, [ret]) = split_ends(after) else {
+        return false;
+    };
     let StmtT::Return(Some(e)) = &ret.val else {
         return false;
     };
@@ -38897,7 +40354,7 @@ fn branches_on_return(
     };
     lvalue_name(cond).as_ref() == Some(&name)
         || [then_branch, else_branch].iter().all(|arm| {
-            matches!(arm.last().map(|s| &s.val), Some(StmtT::If { cond, .. })
+            matches!(without_final_ends(arm).last().map(|s| &s.val), Some(StmtT::If { cond, .. })
                 if lvalue_name(cond).as_ref() == Some(&name))
         })
 }
@@ -38987,6 +40444,41 @@ fn exits(stmts: &Stmts) -> bool {
             ..
         } => exits(then_branch) && exits(else_branch),
         _ => false,
+    })
+}
+
+/// Whether a statement may store to whole elements of an array that `names`
+/// are the names of, as opposed to a part of one.
+fn fills_cells(body: &Stmts, names: &HashSet<String>) -> bool {
+    let mentions = |s: &Rc<Stmt>| {
+        let mut t = Touched::default();
+        touch_stmts(&vec![s.clone()], &mut t);
+        (!t.vars.is_disjoint(names), t)
+    };
+    body.iter().any(|s| match &s.val {
+        StmtT::If {
+            then_branch,
+            else_branch,
+            ..
+        } => fills_cells(then_branch, names) || fills_cells(else_branch, names),
+        StmtT::Match {
+            branches,
+            default_branch,
+            ..
+        } => {
+            branches.iter().any(|b| fills_cells(&b.body, names))
+                || fills_cells(default_branch, names)
+        }
+        StmtT::While { body, .. } | StmtT::GotoBlock { body, .. } => fills_cells(body, names),
+        StmtT::GhostStmt(_) => true,
+        StmtT::Call(_) => mentions(s).0,
+        StmtT::Assign(l, _) if matches!(strip_vattr(l).val, ExprT::Index(..) | ExprT::Deref(_)) => {
+            mentions(s).0
+        }
+        _ => {
+            let (named, t) = mentions(s);
+            named && (t.indirect_calls || !t.calls.is_empty())
+        }
     })
 }
 
@@ -39751,6 +41243,7 @@ fn stmt_kind(s: &Stmt) -> &'static str {
         StmtT::Assert(..) => "an assertion",
         StmtT::GhostStmt(..) => "inline Pulse",
         StmtT::Goto(..) | StmtT::Label { .. } | StmtT::GotoBlock { .. } => "a `goto`",
+        StmtT::ScopeEnd(_) => "the end of a block",
         StmtT::DeclStackArray { .. } => "a stack array",
         StmtT::Error => "an ill-formed statement",
         StmtT::Decl(..) | StmtT::Let(..) | StmtT::Assign(..) => "this statement",

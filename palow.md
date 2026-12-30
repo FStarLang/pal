@@ -3058,7 +3058,10 @@ Limitations:
    for it: `malloc` and `calloc` take a byte count, so `T *a = malloc(n *
    sizeof(T))` is a sized allocation followed by a claim that the range is an
    array of `T`, and after the claim the state is exactly what a fixed local
-   array already leaves behind. The only genuinely new obligation is `calloc`'s
+   array already leaves behind. A loop's invariant holds such a block, with its
+   contents bound afresh, whenever the loop may change it: left out, it would be
+   framed at the contents it had on entry, which no iteration that stores into it
+   gives back (`test/heap_loop_fill`). The only genuinely new obligation is `calloc`'s
    promise that the storage arrives readable: that needs an all-zero range to
    *be* the encoding of the value zero, which is now a lemma (`encode_zero`)
    and is named explicitly at the claim, since the fact is wanted at `encode 4
@@ -3701,6 +3704,18 @@ Limitations:
    than a load keeps `is_valid` and the callee the same term, which is what
    slprop matching needs.
 
+   A watched store is only good until something else may have written the
+   place, so the record is dropped wherever that can happen (#668): at a call
+   given the place's address at a non-`const` type that can hold a pointer, or
+   given any pointer that may lead there; at a store through a pointer; on
+   both sides of a loop, for everything its condition or body may write; and
+   after an arm of `?:`, `&&` or `||`. Which block a place holds is recorded
+   the same way and dropped with it. A callee that ensures `*p == _old(*p)`
+   is taken at its word: the record of what `p` points at stays. The call is
+   then made through the pointer's current value if a validity is held for
+   it, and refused as "a call through `fp`, whose target is not known here"
+   if not.
+
    The second is that the contract said so. A spliced ownership `_refine` on
    a function-pointer parameter was already taken at its word; a spliced
    `_refine_value` on a pointer is now taken at its word too, and that is
@@ -4280,7 +4295,18 @@ Limitations:
    opening ones dropped, which for an ordinary array is no loss (there is
    nothing to open) and for a block whose elements may be uninitialised is the
    whole step. `a[i].f` on `calloc`ed storage now says `elem_maybe_get` before
-   it says `_focus_f`.
+   it says `_focus_f`. A *store* to `a[i].f` says so too, because it keeps the
+   other fields and so needs the element to hold a value; the write-only view
+   is for replacing an element whole. An element of a `malloc`ed block has no
+   value until it is stored whole, and PAL refuses a partial access before
+   that (`holds_value`). An array element may also be a struct with array and
+   `_Bool` fields, whose zero is proved field by field (`zero_elem_proof`).
+
+   A loop that changes such a block binds its elements in the invariant, at
+   the block's length and with every element still holding a value. What the
+   values are is for the `_invariant` to say. A loop that only reads the block
+   leaves it to Pulse's frame, so the zeros stay known
+   (`test/calloc_field_store`, `test/malloc_field_store_diag`).
 
    The allocator-null deviation shrank at the same time, and not by changing
    the model: where the function returns `void`, testing `malloc`'s result and
@@ -5332,6 +5358,17 @@ Limitations:
    through such a field resolves to the block it names. Both notes are
    cleared by an overwrite and survive a join only where every arm agrees,
    which is what stops a stale name from outliving the thing it named.
+
+   The local a block was allocated into carries that note like any other
+   place, rather than naming the block for good (#703): after `b++` or
+   `b = 0`, `free(b)` freed the recorded block instead of what `b` held. The
+   note names the block by the variable its allocation was bound to, so
+   `c = b; b++; free(c)` still finds it, and so does a field that kept the
+   first block when `b` was given a second. A `free` of a pointer without a
+   note is refused, unless the contract grants the ownership in words of its
+   own; a null test, a dereference or a `_consumes` argument without one is
+   about the pointer's current value. Overwriting the last pointer to a block
+   does not free it: its `freeable` is left over and F\* rejects the function.
 
    A `break` leaves a loop from the middle, and two things have to follow it
    out. The first is the releases: the storage a local declared inside the
@@ -8248,7 +8285,22 @@ Limitations:
     function, because the clause sits below the `_plain`; it is written on
     the parameter, so it is stated (`pure_refine`, `pure_refine_bad`,
     `pure_refine_diag`).
-116. **A `void *` the specification is silent about is not left unchanged.**
+116. **A block's locals end with the block.** The frontend splices a plain
+    block, a `for` header and a `switch` case into the statement list around
+    them, and the emitter released a local where that list ended, so a
+    pointer to a block's local could be read after the block. The frontend
+    now marks the end of such a local's scope (`StmtT::ScopeEnd`): where its
+    block falls through, before a `goto` out of it, and before the copy of a
+    `for`'s increment at a `continue`. `return`, `break` and the end of a
+    list release what is left, as before. The emitter gives the storage back
+    at the marker and keeps the slot as ended: positions into the slots stay
+    valid, joins compare only what is still live, and an alias of an ended
+    local is refused by name.
+
+    Only a local whose address is taken is marked. Nothing can reach the others once their name is out of scope, so
+    releasing them later is not observable, and their translation is
+    unchanged (`test/block_local_dangling_diag`, `test/block_local_addr`).
+117. **A `void *` the specification is silent about is not left unchanged.**
     A function with no body and no contract gets its specification from its
     parameter types, and a `void *` says nothing there: the specification
     was `emp` to `emp`, and a caller kept the value `memcpy(&a, &b, 4)` had
