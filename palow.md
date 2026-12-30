@@ -3701,6 +3701,16 @@ Limitations:
    than a load keeps `is_valid` and the callee the same term, which is what
    slprop matching needs.
 
+   A watched store is only good until something else may have written the
+   place, so the record is dropped wherever that can happen (#668): at a call
+   given the place's address at a non-`const` type that can hold a pointer, or
+   given any pointer that may lead there; at a store through a pointer; on
+   both sides of a loop, for everything its condition or body may write; and
+   after an arm of `?:`, `&&` or `||`. Which block a place holds is recorded
+   the same way and dropped with it. The call is then made through the
+   pointer's current value if a validity is held for it, and refused as "a
+   call through `fp`, whose target is not known here" if not.
+
    The second is that the contract said so. A spliced ownership `_refine` on
    a function-pointer parameter was already taken at its word; a spliced
    `_refine_value` on a pointer is now taken at its word too, and that is
