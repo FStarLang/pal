@@ -3707,9 +3707,11 @@ Limitations:
    given any pointer that may lead there; at a store through a pointer; on
    both sides of a loop, for everything its condition or body may write; and
    after an arm of `?:`, `&&` or `||`. Which block a place holds is recorded
-   the same way and dropped with it. The call is then made through the
-   pointer's current value if a validity is held for it, and refused as "a
-   call through `fp`, whose target is not known here" if not.
+   the same way and dropped with it. A callee that ensures `*p == _old(*p)`
+   is taken at its word: the record of what `p` points at stays. The call is
+   then made through the pointer's current value if a validity is held for
+   it, and refused as "a call through `fp`, whose target is not known here"
+   if not.
 
    The second is that the contract said so. A spliced ownership `_refine` on
    a function-pointer parameter was already taken at its word; a spliced
@@ -5342,6 +5344,17 @@ Limitations:
    through such a field resolves to the block it names. Both notes are
    cleared by an overwrite and survive a join only where every arm agrees,
    which is what stops a stale name from outliving the thing it named.
+
+   The local a block was allocated into carries that note like any other
+   place, rather than naming the block for good (#703): after `b++` or
+   `b = 0`, `free(b)` freed the recorded block instead of what `b` held. The
+   note names the block by the variable its allocation was bound to, so
+   `c = b; b++; free(c)` still finds it, and so does a field that kept the
+   first block when `b` was given a second. A `free` of a pointer without a
+   note is refused, unless the contract grants the ownership in words of its
+   own; a null test, a dereference or a `_consumes` argument without one is
+   about the pointer's current value. Overwriting the last pointer to a block
+   does not free it: its `freeable` is left over and F\* rejects the function.
 
    A `break` leaves a loop from the middle, and two things have to follow it
    out. The first is the releases: the storage a local declared inside the
