@@ -233,6 +233,10 @@ Pulse ghost-fn body syntax you will write inside `_ghost_stmt(...)`:
   (see §7).
 
 ### 5.2 Debugging a stuck proof
+**From an F* error to the C line.** F* reports errors at a line of the generated
+`.fst`. The nearest `// file.c:123` comment at or above that line names the C
+statement or annotation it was generated from.
+
 Whenever a proof gets stuck carefully try to debug the root issue. Often the fastest way is to work at the level of the F* file. When a proof gets stuck, try to progress the proof by adding the right assert or lemma application to the F* file. Then just rewrite the right Pulse statement in the `_ghost_stmt()` blocks in the C code.
 
 After `make translate`, each C entity becomes one F* module. **Read them** — the C
