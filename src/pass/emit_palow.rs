@@ -2078,12 +2078,32 @@ fn resolve_marks(code: &str, files: &[String]) -> String {
 /// How the location comments name each file: relative to the directory the
 /// translated files have in common, so that the output depends neither on where
 /// the sources are checked out nor on where the translator runs. A file outside
-/// it, such as a header from an include path, goes by its base name.
+/// it, such as a header from an include path, goes by its base name. A path is
+/// made absolute and its `..` resolved as written, not through links: Clang
+/// spells a header the way the include path that found it does. Where a `..`
+/// follows a link, that is another file: the path keeps its `..`, and the file
+/// goes by its base name.
 fn mark_files(files: &[Rc<str>], inputs: &[Rc<str>]) -> Vec<String> {
-    use std::path::{Component, Path};
-    let mut dirs = inputs
-        .iter()
-        .map(|f| Path::new(&**f).parent().unwrap_or(Path::new("")));
+    use std::path::{Component, Path, PathBuf};
+    let absolute = |f: &str| {
+        let path = std::path::absolute(f).unwrap_or_else(|_| PathBuf::from(f));
+        let mut lexical = PathBuf::new();
+        for c in path.components() {
+            match c {
+                Component::ParentDir => {
+                    lexical.pop();
+                }
+                c => lexical.push(c),
+            }
+        }
+        if std::fs::canonicalize(&path).ok() == std::fs::canonicalize(&lexical).ok() {
+            lexical
+        } else {
+            path
+        }
+    };
+    let inputs: Vec<PathBuf> = inputs.iter().map(|f| absolute(f)).collect();
+    let mut dirs = inputs.iter().map(|f| f.parent().unwrap_or(Path::new("")));
     let mut root = dirs.next().unwrap_or(Path::new("")).to_path_buf();
     for d in dirs {
         while !d.starts_with(&root) {
@@ -2093,7 +2113,7 @@ fn mark_files(files: &[Rc<str>], inputs: &[Rc<str>]) -> Vec<String> {
     files
         .iter()
         .map(|f| {
-            let path = Path::new(&**f);
+            let path = absolute(f);
             let within = path.strip_prefix(&root).ok().and_then(|p| {
                 p.components()
                     .filter(|c| *c != Component::CurDir)
@@ -2103,13 +2123,23 @@ fn mark_files(files: &[Rc<str>], inputs: &[Rc<str>]) -> Vec<String> {
                     })
                     .collect::<Option<Vec<_>>>()
             });
-            match within {
+            let name = match within {
                 Some(parts) => parts.join("/"),
                 None => path
                     .file_name()
                     .map_or_else(|| f.to_string(), |n| n.to_string_lossy().into_owned()),
             }
-            .replace(char::is_control, "?")
+            // F* ends a `//` comment at any of these, and reads what follows
+            // `// IN F*:` as code.
+            .replace(
+                |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+                "?",
+            );
+            if name.starts_with("IN F*:") {
+                format!("./{}", name)
+            } else {
+                name
+            }
         })
         .collect()
 }
@@ -2195,7 +2225,10 @@ fn render_body(lines: &[String], here: &str) -> String {
         }
         // What a block fails to establish is reported where it closes. That
         // belongs to the block's own last statement, not to one nested in it.
+        // But `} else {` is where an empty or left-out `else` fails: the `if`.
+        let reopens = text.trim_end() == "} else {";
         if text.starts_with('}')
+            && !reopens
             && let Some((d, mark)) = open.iter().find(|(d, _)| *d > depth)
             && *mark != shown
         {
@@ -2205,7 +2238,7 @@ fn render_body(lines: &[String], here: &str) -> String {
         open.retain(|(d, _)| *d <= depth);
         if let Some((_, mark)) = open.last()
             && *mark != shown
-            && !text.starts_with(['{', '}'])
+            && (reopens || !text.starts_with(['{', '}']))
         {
             out += &format!("  {}{}\n", &l[..depth], mark);
             shown = mark;
@@ -17560,11 +17593,18 @@ pub fn emit_palow(
             });
             match body {
                 Ok(TranslatedBody { lines, .. }) => {
-                    out += "{\n";
                     let here = it
                         .origin
                         .as_ref()
                         .map(|o| tds.mark_line(&o.file, o.range.start.line));
+                    // A body with no code fails at its `{`, whichever
+                    // clause it breaks: that is the function's.
+                    if lines.iter().all(|l| l.trim_start().starts_with(MARK))
+                        && let Some(here) = &here
+                    {
+                        out += &format!("{}\n", here);
+                    }
+                    out += "{\n";
                     out += &render_body(&lines, &here.unwrap_or_default());
                     out += "}\n\n";
                 }
@@ -18114,12 +18154,12 @@ mod location_comment_tests {
     {
       // f.c:6
       inner;
+    // f.c:5
     } else {
     };
-    // f.c:5
+  // f.c:4
   } else {
   };
-  // f.c:4
   join;
 ";
         assert_eq!(got, want);

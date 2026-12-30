@@ -258,7 +258,13 @@ error at some line of a `.fst` file, the nearest such comment at or above
 that line is the place to look in the C source:
 
 - The file name is relative to the directory the translated files have in
-common; a file outside it, such as a header, goes by its base name.
+common, whether the include path that found the file is relative or absolute
+(links are taken as written); a file outside it, such as a header, or reached
+through a `..` after a link, goes by its base name. A character that would end
+the comment becomes `?`, and a name F* would read as code (`IN F*:...`) gets a
+leading `./`.
+- An `if` whose `else` is empty or left out fails at its `} else {`, under the
+`if`'s comment; a body with no code fails at its `{`, under the function's.
 - A clause that a macro expands to is located at the macro's definition.
 - `.fsti` files have no comments, so that moving a function to another line
 does not invalidate the proofs of its callers. The proofs of the moved
