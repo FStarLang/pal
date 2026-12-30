@@ -486,7 +486,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position. Refused on a variadic function.
+- `_pure` — function has no effects; callable in spec position. Refused on a variadic function. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, `_refine_value`, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.

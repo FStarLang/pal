@@ -1,0 +1,5 @@
+# Expected translation diagnostic substrings
+`Func_elements`: its contract is weakened: a parameter's struct type has a `_refine_value`
+`Func_bound`: its contract is weakened: a parameter's struct type has a `_refine_value`
+`Func_use_through`: its body is not translated: a call to `through`, which a specification cannot make
+`Func_use_target`: its body is not translated: a call to `target`, which a specification cannot make

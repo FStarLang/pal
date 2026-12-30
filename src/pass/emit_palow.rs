@@ -1743,7 +1743,10 @@ impl<'a> Typedefs<'a> {
                     DeclT::StructDefn(sd)
                         if matches!(
                             sd.refines.val,
-                            TypeT::Refine(..) | TypeT::RefineAlways(..) | TypeT::RefineUninit(..)
+                            TypeT::Refine(..)
+                                | TypeT::RefineAlways(..)
+                                | TypeT::RefineUninit(..)
+                                | TypeT::RefineValue(..)
                         ) =>
                     {
                         Some((sd.name.val.to_string(), sd.refines.clone()))
@@ -2423,10 +2426,38 @@ fn collect_refinements(
 /// The refinements written on a parameter itself, above any `_plain`. A
 /// `_plain` value -- a scalar or a struct passed by value -- says the function
 /// takes the bare value, so what its type would contribute (a typedef's or a
-/// struct's `_refine`, a field's) is not part of the contract.
+/// struct's `_refine`, a field's) is not part of the contract. In
+/// `_plain _refine(p) T x` the clause is below the `_plain` and still written
+/// on the parameter, so the walk goes on until it meets a typedef.
 fn refinements_above_plain(tds: &Typedefs, ty: &Type) -> Result<Refinements, String> {
     match &tds.resolve(ty).val {
-        TypeT::Plain(_) => Ok((Vec::new(), Vec::new(), Vec::new())),
+        TypeT::Plain(t) => {
+            let (mut ps, mut us, mut bs) = (Vec::new(), Vec::new(), Vec::new());
+            let mut t = t;
+            loop {
+                t = match &t.val {
+                    TypeT::Refine(u, p) | TypeT::RefineAlways(u, p) => {
+                        ps.push(p.clone());
+                        u
+                    }
+                    TypeT::RefineUninit(u, p) => {
+                        us.push(p.clone());
+                        u
+                    }
+                    TypeT::RefineValue(u, n, vty, p) => {
+                        bs.push((n.clone(), vty.clone(), p.clone()));
+                        u
+                    }
+                    TypeT::Plain(u) | TypeT::Nullable(u) | TypeT::Overread(u) => u,
+                    _ => break,
+                };
+            }
+            // Innermost first, as in the walk above the `_plain`.
+            ps.reverse();
+            us.reverse();
+            bs.reverse();
+            Ok((ps, us, bs))
+        }
         TypeT::Refine(t, p) | TypeT::RefineAlways(t, p) => {
             let (mut v, u, b) = refinements_above_plain(tds, t)?;
             v.push(p.clone());
@@ -5935,6 +5966,210 @@ fn emit_let_decl(tds: &Typedefs, env: &Env, ld: &LetDecl) -> Result<String, Stri
     ))
 }
 
+/// A pure `_refine` clause about a value, as a proposition in which `this` is
+/// the term `this`. `siblings` are the other fields of the struct when the
+/// value is a field. What the clause needs to be defined comes first in it.
+fn value_clause(
+    tds: &Typedefs,
+    env: &Env,
+    ty: &Type,
+    this: &str,
+    siblings: &[(String, String, Rc<Type>)],
+    p: &Expr,
+) -> Result<String, String> {
+    if refine_states_own(tds, p) {
+        return Err("a `_refine` that states ownership".to_string());
+    }
+    let mut env = env.clone();
+    let mut locals = HashMap::from([("this".to_string(), this.to_string())]);
+    env.push_var_decl(
+        &Rc::<str>::from("this").with_loc(p.loc.clone()),
+        Rc::new(peel(tds, ty).clone()),
+        crate::env::LocalDeclKind::RValue,
+    );
+    for (n, term, sty) in siblings {
+        env.push_var_decl(
+            &Rc::<str>::from(n.as_str()).with_loc(p.loc.clone()),
+            sty.clone(),
+            crate::env::LocalDeclKind::RValue,
+        );
+        locals.insert(n.clone(), term.clone());
+    }
+    let sp = Spec {
+        tds,
+        env: &env,
+        pointees: HashMap::new(),
+        old_vals: HashMap::new(),
+        olds: HashMap::new(),
+        arrays: HashSet::new(),
+        olens: HashMap::new(),
+        owns: HashMap::new(),
+        addrs: HashMap::new(),
+        guarded: HashSet::new(),
+        guards: RefCell::new(Vec::new()),
+        ret: "ret".to_string(),
+        locals,
+        uses: RefCell::new(HashSet::new()),
+        signed_ok: false,
+        valued: RefCell::new(Vec::new()),
+        maybes: HashSet::new(),
+        defined: RefCell::new(Vec::new()),
+        walks: HashMap::new(),
+    };
+    let prop = sp.prop(p, When::Pre)?;
+    let guards = needed_guards(&sp.guards.borrow());
+    Ok(if guards.is_empty() {
+        format!("({})", prop)
+    } else {
+        format!(r"({} /\ {})", guards, prop)
+    })
+}
+
+/// The invariants a struct value `this` has from its declaration and its
+/// fields, one result per clause. Empty for any other type, and for a value
+/// taken `_plain`.
+fn struct_value_clauses(
+    tds: &Typedefs,
+    env: &Env,
+    ty: &Type,
+    this: &str,
+) -> Vec<Result<String, String>> {
+    if is_plain(tds, ty) || is_plain_chain(ty) {
+        return Vec::new();
+    }
+    let mut out: Vec<Result<String, String>> = struct_refines(tds, ty)
+        .iter()
+        .map(|p| value_clause(tds, env, ty, this, &[], p))
+        .collect();
+    for field in field_refines(tds, ty) {
+        let mut at = this.to_string();
+        for parent in &field.parents {
+            at = format!("({}).fld_{}", at, parent);
+        }
+        let siblings: Vec<(String, String, Rc<Type>)> = tds
+            .structs
+            .get(&field.container)
+            .into_iter()
+            .flat_map(|si| si.fields.iter())
+            .filter(|g| g.name != field.field)
+            .map(|g| {
+                let term = format!("(({}).fld_{})", at, g.name);
+                (g.name.clone(), term, g.ty.clone())
+            })
+            .collect();
+        let fthis = format!("({}).fld_{}", at, field.field);
+        out.push(value_clause(
+            tds,
+            env,
+            &field.ty,
+            &fthis,
+            &siblings,
+            &field.clause,
+        ));
+    }
+    out
+}
+
+/// Whether a struct value of this type has a refinement `struct_value_clauses`
+/// does not see: a `_refine_value` or `_refine_uninit`, or one on the elements
+/// of an array field or, with `targets`, on what a pointer field points at. An
+/// ordinary function's contract states only the last kind, with the ownership.
+fn hides_refinement(tds: &Typedefs, ty: &Type, targets: bool) -> bool {
+    let other = |r: Result<Refinements, String>| {
+        r.map_or(true, |(_, us, bs)| !us.is_empty() || !bs.is_empty())
+    };
+    let TypeT::TypeRef(TypeRefKind::Struct(n)) = &peel(tds, ty).val else {
+        return false;
+    };
+    if tds
+        .refined_structs
+        .get(&*n.val)
+        .is_some_and(|r| other(refinements(tds, r)))
+    {
+        return true;
+    }
+    let Some(si) = tds.structs.get(&*n.val) else {
+        return false;
+    };
+    si.fields.iter().any(|f| {
+        if other(field_refinements(tds, &f.ty)) {
+            return true;
+        }
+        if is_plain(tds, &f.ty) || is_plain_chain(&f.ty) {
+            return false;
+        }
+        match &peel(tds, &f.ty).val {
+            TypeT::Pointer(t, _) => targets && (refined(tds, t) || refined_pointee(tds, &f.ty)),
+            TypeT::FixedArray(t, _) => {
+                refined(tds, t)
+                    || !struct_refines(tds, t).is_empty()
+                    || !field_refines(tds, t).is_empty()
+                    || hides_refinement(tds, t, targets)
+            }
+            _ => hides_refinement(tds, &f.ty, targets),
+        }
+    })
+}
+
+/// What the `_refine`s on a `_pure` function's parameter `this` require of a
+/// call, or why they cannot be stated of a term.
+///
+/// `assumed` says that the function has no body and promises something. Every
+/// refinement then has to be here: one left out would extend the promise to
+/// arguments the author excluded. Otherwise ownership, the invariants of a
+/// struct type and what a pointer points at may be left out. They are: such a
+/// function may be what the invariant is written with, and then cannot require
+/// it.
+fn pure_param_clauses(
+    tds: &Typedefs,
+    env: &Env,
+    ty: &Type,
+    this: &str,
+    assumed: bool,
+) -> Result<Vec<String>, String> {
+    let pt = pointee(tds, ty);
+    let plain = is_plain(tds, ty) || is_plain_chain(ty);
+    let (ps, us, bs) = if plain && pt.is_none() {
+        refinements_above_plain(tds, ty)?
+    } else {
+        collect_refinements(tds, ty, false, false)?
+    };
+    if !us.is_empty() || !bs.is_empty() {
+        return Err(format!(
+            "parameter {} carries a `_refine_uninit` or `_refine_value`",
+            this
+        ));
+    }
+    let refused = |why| format!("the `_refine` on parameter {}: {}", this, why);
+    let mut out = Vec::new();
+    for p in &ps {
+        match value_clause(tds, env, ty, this, &[], p) {
+            Ok(c) => out.push(c),
+            Err(_) if !assumed && refine_states_own(tds, p) => {}
+            Err(why) => return Err(refused(why)),
+        }
+    }
+    if !assumed {
+        return Ok(out);
+    }
+    if let Some(pt) = pt
+        && !plain
+        && (refined(tds, pt) || refined_pointee(tds, ty))
+    {
+        return Err(format!("parameter {} points to a refined type", this));
+    }
+    if !plain && hides_refinement(tds, ty, true) {
+        return Err(format!(
+            "parameter {} is a struct with a refinement that cannot be stated of its value",
+            this
+        ));
+    }
+    for c in struct_value_clauses(tds, env, ty, this) {
+        out.push(c.map_err(refused)?);
+    }
+    Ok(out)
+}
+
 /// Build the F* definition for one `_pure` C function, or explain why we
 /// cannot.
 ///
@@ -6011,6 +6246,48 @@ fn emit_pure_fn(
     let req = clause(&sp, &decl.requires)?;
     let ens = clause(&sp, &decl.ensures)?;
 
+    let own_name = format!("func_{}", decl.name.val);
+    let names_itself = |c: &String| {
+        c.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .any(|w| w == own_name)
+    };
+    // The result satisfies its type's refinements, as an ordinary function's
+    // does. One that cannot be stated is not promised.
+    let mut promised: Vec<String> = Vec::new();
+    if pointee(tds, &decl.ret_type).is_none() {
+        let (ps, _, _) = refinements(tds, &decl.ret_type)?;
+        promised = ps
+            .iter()
+            .map(|p| value_clause(tds, env, &decl.ret_type, &sp.ret, &[], p))
+            .chain(struct_value_clauses(tds, env, &decl.ret_type, &sp.ret))
+            .filter_map(|c| c.ok())
+            .filter(|c| !names_itself(c))
+            .collect();
+    }
+    // The parameters' refinements are part of the `requires`, and come first:
+    // the clauses after them may need them to be well typed.
+    let assumed = body.is_none() && !(decl.ensures.is_empty() && promised.is_empty());
+    let mut refines: Vec<String> = Vec::new();
+    for (i, arg) in decl.args.iter().enumerate() {
+        let this = match &arg.name {
+            Some(n) => format!("var_{}", n.val),
+            None => format!("arg_{}", i),
+        };
+        refines.extend(pure_param_clauses(tds, env, &arg.ty, &this, assumed)?);
+    }
+    if refines.iter().any(names_itself) {
+        return Err("a parameter's `_refine` calls it".to_string());
+    }
+    let conj = |mut cs: Vec<String>, p: String| {
+        if cs.is_empty() || p != "True" {
+            cs.push(p);
+        }
+        cs.join(r" /\ ")
+    };
+    let refined_args = !refines.is_empty();
+    let req = conj(refines, req);
+    let ens = conj(promised, ens);
+
     let dec = match &decl.decreases {
         Some(d) => {
             sp.guards.borrow_mut().clear();
@@ -6022,7 +6299,7 @@ fn emit_pure_fn(
     // The body of a `_let` is checked under its own `requires`, so signed
     // arithmetic there has somewhere to discharge its overflow obligation --
     // unlike a contract, which is a claim about a boundary and has nothing.
-    sp.signed_ok = !decl.requires.is_empty();
+    sp.signed_ok = !decl.requires.is_empty() || refined_args;
     let value = match body {
         Some(b) => Some(pure_body(&mut sp, b)?),
         None => None,
@@ -16276,9 +16553,25 @@ pub fn emit_palow(
             // mentions it is lost.
             Err(why) => {
                 tds.pure_fns.remove(&*fndecl.name.val.to_string());
+                // The `fn`'s contract would be assumed without a refinement it
+                // does not state either.
+                let lost = body.is_none()
+                    && !fndecl.ensures.is_empty()
+                    && fndecl.args.iter().any(|a| {
+                        !is_plain(&tds, &a.ty)
+                            && !is_plain_chain(&a.ty)
+                            && hides_refinement(&tds, pointee(&tds, &a.ty).unwrap_or(&a.ty), false)
+                    });
                 format!(
-                    "(* `{}` is not an F* definition: {} *)\n\n",
-                    fndecl.name.val, why
+                    "(* `{}` is not an F* definition: {} *)\n{}\n",
+                    fndecl.name.val,
+                    why,
+                    if lost {
+                        "(* contract dropped: a parameter's struct type has a `_refine_value`, \
+                         a `_refine_uninit` or refined array elements, which cannot be stated *)\n"
+                    } else {
+                        ""
+                    }
                 )
             }
         };
