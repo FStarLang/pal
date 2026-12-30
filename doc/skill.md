@@ -291,6 +291,8 @@ the field's plus a "hole"), the read or write, and an `unfocus_f`. Writing every
 field of fresh storage one by one (after `malloc`, or into an `_out` parameter)
 is tracked too: PAL scatters the uninitialised object, fills each field, and
 gathers it once the last one is written. You normally write none of these steps.
+Elements of a `malloc`ed *array* are not tracked by field: store the whole element
+first, or allocate with `calloc`.
 
 When you *do* take an object apart in your own ghost code, tell PAL with
 `$scattered(...)` / `$gathered(...)` / `$released(...)` (§5.1); otherwise the next access is

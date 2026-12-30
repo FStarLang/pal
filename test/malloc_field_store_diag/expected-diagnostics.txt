@@ -1,0 +1,5 @@
+# Expected translation diagnostic substrings
+part of an element of `m` that holds no value yet; store the whole element first, or allocate `m` with `calloc`
+part of an element of `o` that holds no value yet
+part of an element of `l` that holds no value yet
+part of an element of `z` that holds no value yet; store the whole element first (`calloc` gives a value only to

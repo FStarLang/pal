@@ -4293,7 +4293,18 @@ Limitations:
    opening ones dropped, which for an ordinary array is no loss (there is
    nothing to open) and for a block whose elements may be uninitialised is the
    whole step. `a[i].f` on `calloc`ed storage now says `elem_maybe_get` before
-   it says `_focus_f`.
+   it says `_focus_f`. A *store* to `a[i].f` says so too, because it keeps the
+   other fields and so needs the element to hold a value; the write-only view
+   is for replacing an element whole. An element of a `malloc`ed block has no
+   value until it is stored whole, and PAL refuses a partial access before
+   that (`holds_value`). An array element may also be a struct with array and
+   `_Bool` fields, whose zero is proved field by field (`zero_elem_proof`).
+
+   A loop that changes such a block binds its elements in the invariant, at
+   the block's length and with every element still holding a value. What the
+   values are is for the `_invariant` to say. A loop that only reads the block
+   leaves it to Pulse's frame, so the zeros stay known
+   (`test/calloc_field_store`, `test/malloc_field_store_diag`).
 
    The allocator-null deviation shrank at the same time, and not by changing
    the model: where the function returns `void`, testing `malloc`'s result and
