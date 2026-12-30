@@ -99,6 +99,9 @@ default promotions) are allowed. Dereferences, member/subscript reads,
 division, signed arithmetic, side effects, and other unsupported extra
 expressions are rejected rather than silently skipping their evaluation.
 Indirect variadic calls and variadic argument extraction are not supported.
+A variadic function cannot be `_pure`, since its result could depend on the
+arguments that are dropped, and a specification cannot pass variadic arguments
+(`test/variadic_pure_diag`).
 
 For example, `read_first(int *first, ...)` may return `*first`, and a caller
 may use `read_first(&a, &b, &c)`. Only `&a` is passed in the generated Pulse
@@ -339,7 +342,7 @@ A conditional with no `if` of its own has nowhere to carry an `_ensures`: a `?:`
 
 A label may carry `_ensures` clauses, which hold whenever control reaches it, by a `goto` or by falling through: `finish: _ensures(...)`. PAL checks them at every path into the label, so they accept the same language as `_assert`: array contents of parameters and of locals that alias them, `_length`, quantifiers over memory, `_old(p)[k]` and `_old(p[k])` (`test/label_array_ensures`, after musl's `strlcpy`).
 
-The code after a label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local of the same name as a variable that code names: the name there means the outer variable, which PAL reports rather than confuse with the local; rename the local (`test/goto_shadow_reject`, `test/goto_shadow`).
+A label that more than one `goto` reaches and whose `_ensures` states more than `_live` is a join, as for a `switch`: the code after it is translated once, and of what the paths into it may change it knows only what the clause says (`test/label_join`). The code after any other label is translated at each `goto` to it, so a `goto` may not leave a block that declares a local of the same name as a variable that code, or the label's `_ensures`, names (a field of the same name, as in `s->n`, does not count): the name there means the outer variable, which PAL reports rather than confuse with the local; rename the local (`test/goto_shadow_reject`, `test/goto_clause_shadow_reject`, `test/goto_shadow`).
 
 More generally, a block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
 
@@ -477,7 +480,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, `_refine_value`, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
+- `_pure` — function has no effects; callable in spec position. Refused on a variadic function. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, `_refine_value`, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.

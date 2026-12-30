@@ -4721,6 +4721,25 @@ public:
     }
   }
 
+  // Calls drop variadic arguments, so a `_pure` variadic function would be a
+  // function of its named parameters alone, and calls that differ only in the
+  // rest would be equal. `fnSignature` leaves such a function impure.
+  void rejectVariadicPure(FunctionDecl *FD) {
+    if (!FD->isVariadic())
+      return;
+    for (auto *ann : FD->specific_attrs<AnnotateAttr>()) {
+      if (ann->isInherited() || ann->getAnnotation() != "pal-pure" ||
+          ann->args_size() != 0)
+        continue;
+      ctx.report_diag(
+          getRange(FD->getSourceRange()), true,
+          toStr("`" + FD->getNameAsString() +
+                "` is variadic and cannot be _pure: PAL does not model "
+                "variadic arguments, which its result may depend on"));
+      return;
+    }
+  }
+
   // The signature and contract of `FD`, under the name `ident`. A linker
   // alias borrows the signature of the declaration that carries the
   // contract, which may belong to a different function.
@@ -4824,7 +4843,8 @@ public:
         builder.decreases(std::move(dec.value()));
       }
       if (auto ann = dyn_cast<AnnotateAttr>(attr);
-          ann && ann->getAnnotation() == "pal-pure" && ann->args_size() == 0) {
+          ann && ann->getAnnotation() == "pal-pure" && ann->args_size() == 0 &&
+          !FD->isVariadic()) {
         builder.set_pure();
       }
       if (auto ann = dyn_cast<AnnotateAttr>(attr);
@@ -4999,6 +5019,8 @@ public:
           return {};
         }
       }
+
+      rejectVariadicPure(FD);
 
       if (auto *old = aliasTarget(FD)) {
         handleFnAlias(FD, old);
