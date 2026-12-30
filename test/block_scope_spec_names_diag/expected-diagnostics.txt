@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+a specification cannot name `K`, an enumerator declared in a function; declare it at file scope

@@ -3058,7 +3058,10 @@ Limitations:
    for it: `malloc` and `calloc` take a byte count, so `T *a = malloc(n *
    sizeof(T))` is a sized allocation followed by a claim that the range is an
    array of `T`, and after the claim the state is exactly what a fixed local
-   array already leaves behind. The only genuinely new obligation is `calloc`'s
+   array already leaves behind. A loop's invariant holds such a block, with its
+   contents bound afresh, whenever the loop may change it: left out, it would be
+   framed at the contents it had on entry, which no iteration that stores into it
+   gives back (`test/heap_loop_fill`). The only genuinely new obligation is `calloc`'s
    promise that the storage arrives readable: that needs an all-zero range to
    *be* the encoding of the value zero, which is now a lemma (`encode_zero`)
    and is named explicitly at the claim, since the fact is wanted at `encode 4
@@ -3700,6 +3703,16 @@ Limitations:
    the store means the address is the decay, and passing the decay rather
    than a load keeps `is_valid` and the callee the same term, which is what
    slprop matching needs.
+
+   A watched store is only good until something else may have written the
+   place, so the record is dropped wherever that can happen (#668): at a call
+   given the place's address at a non-`const` type that can hold a pointer, or
+   given any pointer that may lead there; at a store through a pointer; on
+   both sides of a loop, for everything its condition or body may write; and
+   after an arm of `?:`, `&&` or `||`. Which block a place holds is recorded
+   the same way and dropped with it. The call is then made through the
+   pointer's current value if a validity is held for it, and refused as "a
+   call through `fp`, whose target is not known here" if not.
 
    The second is that the contract said so. A spliced ownership `_refine` on
    a function-pointer parameter was already taken at its word; a spliced
@@ -8243,3 +8256,34 @@ Limitations:
     but both are written from the one signature string. The declaration, too,
     is written only when used; a body that calls itself opens it
     (`test/mutual_recursion`).
+115. **A `_pure` function's refinements are in its `Pure` type.** A `_refine`
+    on a parameter, written there or on its typedef, was dropped from the F\*
+    signature. For a function with no body that signature is an `assume val`,
+    so its `ensures` was assumed of arguments the author had excluded, which
+    can be `false` (#665). The clauses are now the first conjuncts of the
+    `requires`, and the refinements of the result's type are in the
+    `ensures`. With no body and something promised, the invariants of a
+    struct passed by value are required too, and a refinement a term cannot
+    require makes the function an ordinary one; where that one's contract
+    would lose it as well (a `_refine_value` on a struct, refined elements of
+    an array field) it is an error. A function with a body does not require
+    the struct's invariants: it is checked without them, and may be what they
+    are written with. Also, `_plain _refine(p) T x` lost `p` for every
+    function, because the clause sits below the `_plain`; it is written on
+    the parameter, so it is stated (`pure_refine`, `pure_refine_bad`,
+    `pure_refine_diag`).
+116. **A block's locals end with the block.** The frontend splices a plain
+    block, a `for` header and a `switch` case into the statement list around
+    them, and the emitter released a local where that list ended, so a
+    pointer to a block's local could be read after the block. The frontend
+    now marks the end of such a local's scope (`StmtT::ScopeEnd`): where its
+    block falls through, before a `goto` out of it, and before the copy of a
+    `for`'s increment at a `continue`. `return`, `break` and the end of a
+    list release what is left, as before. The emitter gives the storage back
+    at the marker and keeps the slot as ended: positions into the slots stay
+    valid, joins compare only what is still live, and an alias of an ended
+    local is refused by name.
+
+    Only a local whose address is taken is marked. Nothing can reach the others once their name is out of scope, so
+    releasing them later is not observable, and their translation is
+    unchanged (`test/block_local_dangling_diag`, `test/block_local_addr`).

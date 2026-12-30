@@ -122,6 +122,32 @@ void malloced(int32_t c)
     free(p);
 }
 
+// Only what every path stored is known to hold a value in the loop.
+void one_arm_then_loop(int32_t c)
+{
+    struct s *p = malloc(4 * sizeof(struct s));
+    if (p == NULL) return;
+    p[1] = (struct s){ 1, 2 };
+    if (c == 0) { p[0] = (struct s){ 1, 2 }; }
+    for (size_t i = 0; i < 4; i++) _invariant(i <= 4) { p[1].b = 8; }
+    p[1].a = 1;
+    free(p);
+}
+
+void switch_then_loop(int32_t c)
+{
+    struct s *p = calloc(4, sizeof(struct s));
+    if (p == NULL) return;
+    switch (c) _ensures(c == c) {
+    case 0: p[1].b = 3; break;
+    case 1: p[2].a = 4; break;
+    default: break;
+    }
+    for (size_t i = 0; i < 4; i++) _invariant(i <= 4) { p[i].b = 8; }
+    p[3].a = 1;
+    free(p);
+}
+
 void other_field_bad(void)
 {
     struct s *p = calloc(4, sizeof(struct s));

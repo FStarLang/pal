@@ -3,8 +3,8 @@ use num_bigint::BigInt;
 use crate::{
     diag::{Diagnostic, DiagnosticLevel, Diagnostics},
     hauntedc::{
-        SnippetMap, TargetIntWidths, parse_expr, parse_ghost_arg_binding, parse_let_signature,
-        parse_refine_value_binding, parse_type_name, process_inline_pulse,
+        BlockName, SnippetMap, SpecContext, TargetIntWidths, parse_expr, parse_ghost_arg_binding,
+        parse_let_signature, parse_refine_value_binding, parse_type_name, process_inline_pulse,
     },
     ir::*,
     pass::merge::{rename_expr_in_place, rename_inline_pulse_in_place, rename_type_in_place},
@@ -58,7 +58,7 @@ pub struct Ctx<'a> {
     interned_strs: HashSet<Rc<str>>,
     translation_unit: TranslationUnit,
     diagnostics: Diagnostics,
-    target_int_widths: TargetIntWidths,
+    spec_ctx: SpecContext,
     symbols: crate::pass::linkage::UnitSymbols,
     /// What the names of renamed locals mean in the annotation parsed next.
     spec_names: HashMap<Rc<str>, Rc<Ident>>,
@@ -99,7 +99,7 @@ impl<'a> Ctx<'a> {
                 local_names: Vec::new(),
             },
             diagnostics: Diagnostics::empty(),
-            target_int_widths: TargetIntWidths::default(),
+            spec_ctx: SpecContext::default(),
             symbols: crate::pass::linkage::UnitSymbols::default(),
             spec_names: HashMap::new(),
         }
@@ -158,7 +158,37 @@ impl<'a> Ctx<'a> {
     }
 
     fn set_target_int_widths(&mut self, widths: TargetIntWidths) {
-        self.target_int_widths = widths;
+        self.spec_ctx.widths = widths;
+    }
+
+    /// The declarations of the enclosing function visible at the next
+    /// specification: this starts the list over, and the `add_block_*`
+    /// functions extend it.
+    fn clear_block_names(&mut self) {
+        self.spec_ctx.block_tags.clear();
+        self.spec_ctx.block_names.clear();
+    }
+
+    fn add_block_tag(&mut self, name: &str, ty: Rc<Type>) {
+        self.spec_ctx.block_tags.insert(name.into(), ty);
+    }
+
+    fn add_block_typedef(&mut self, name: &str, ty: Rc<Type>) {
+        self.spec_ctx
+            .block_names
+            .insert(name.into(), BlockName::Typedef(ty));
+    }
+
+    fn add_block_object(&mut self, name: &str) {
+        self.spec_ctx
+            .block_names
+            .insert(name.into(), BlockName::Object);
+    }
+
+    fn add_block_enumerator(&mut self, name: &str) {
+        self.spec_ctx
+            .block_names
+            .insert(name.into(), BlockName::Enumerator);
     }
 
     fn set_pointer_size(&mut self, size: u64) {
@@ -420,7 +450,7 @@ impl<'a> Ctx<'a> {
                     &loc,
                     code,
                     snippets,
-                    &self.target_int_widths,
+                    &self.spec_ctx,
                 );
                 let module_name: Rc<str> = Rc::from(module_name);
                 self.translation_unit.decls.push(Ast {
@@ -485,7 +515,7 @@ impl<'a> Ctx<'a> {
             &loc,
             sig_code,
             snippets,
-            &self.target_int_widths,
+            &self.spec_ctx,
         ) {
             Some(result) => result,
             None => return,
@@ -496,7 +526,7 @@ impl<'a> Ctx<'a> {
             &loc,
             body_code,
             snippets,
-            &self.target_int_widths,
+            &self.spec_ctx,
         );
 
         self.translation_unit.decls.push(Ast {
@@ -546,7 +576,7 @@ impl<'a> Ctx<'a> {
             &loc,
             body_code,
             snippets,
-            &self.target_int_widths,
+            &self.spec_ctx,
         );
 
         self.translation_unit.decls.push(Ast {
@@ -563,7 +593,7 @@ impl<'a> Ctx<'a> {
                     &loc,
                     code,
                     snippets,
-                    &self.target_int_widths,
+                    &self.spec_ctx,
                 );
                 if !self.spec_names.is_empty() {
                     rename_inline_pulse_in_place(&mut pulse_code, &self.spec_names);
@@ -599,12 +629,9 @@ impl<'a> Ctx<'a> {
     ) {
         match snippets.snippets.get(&idx) {
             Some(code) => {
-                if let Some((name, ty)) = parse_ghost_arg_binding(
-                    &mut self.diagnostics,
-                    &loc,
-                    code,
-                    &self.target_int_widths,
-                ) {
+                if let Some((name, ty)) =
+                    parse_ghost_arg_binding(&mut self.diagnostics, &loc, code, &self.spec_ctx)
+                {
                     builder.ghost_arg(name, ty);
                 }
             }
@@ -617,13 +644,8 @@ impl<'a> Ctx<'a> {
     fn parse_rvalue(&mut self, loc: Rc<SourceInfo>, idx: u32, snippets: &SnippetMap) -> Rc<Expr> {
         match snippets.snippets.get(&idx) {
             Some(code) => {
-                let mut expr = parse_expr(
-                    &mut self.diagnostics,
-                    &loc,
-                    code,
-                    snippets,
-                    &self.target_int_widths,
-                );
+                let mut expr =
+                    parse_expr(&mut self.diagnostics, &loc, code, snippets, &self.spec_ctx);
                 if !self.spec_names.is_empty() {
                     rename_expr_in_place(Rc::make_mut(&mut expr), &self.spec_names);
                 }
@@ -644,29 +666,25 @@ impl<'a> Ctx<'a> {
         pred_idx: u32,
         snippets: &SnippetMap,
     ) -> Rc<Type> {
-        let binding_code = match snippets.snippets.get(&binding_idx) {
-            Some(code) => code,
-            None => return TypeT::Error.with_loc(loc),
+        let (Some(binding_code), Some(pred_code)) = (
+            snippets.snippets.get(&binding_idx),
+            snippets.snippets.get(&pred_idx),
+        ) else {
+            self.report_diag(loc.clone(), true, "internal error: invalid code snippet");
+            return TypeT::Error.with_loc(loc);
         };
-        let pred_code = match snippets.snippets.get(&pred_idx) {
-            Some(code) => code,
-            None => return TypeT::Error.with_loc(loc),
+        let Some((binding_name, binding_type)) =
+            parse_refine_value_binding(&mut self.diagnostics, &loc, binding_code, &self.spec_ctx)
+        else {
+            return TypeT::Error.with_loc(loc);
         };
-
-        // We need a mutable Diagnostics for parsing — create a temporary one.
-        // Errors will be lost here, but this is consistent with how other type
-        // attribute helpers work (they report errors via the Ctx later).
-        let mut diagnostics = Diagnostics::empty();
-
-        let (binding_name, binding_type) =
-            match parse_refine_value_binding(&mut diagnostics, &loc, binding_code) {
-                Some(r) => r,
-                None => return TypeT::Error.with_loc(loc),
-            };
-
-        let target_widths = TargetIntWidths::default();
-        let pred = parse_expr(&mut diagnostics, &loc, pred_code, snippets, &target_widths);
-
+        let pred = parse_expr(
+            &mut self.diagnostics,
+            &loc,
+            pred_code,
+            snippets,
+            &self.spec_ctx,
+        );
         let mut ty = TypeT::RefineValue(ty, binding_name, binding_type, pred).with_loc(loc);
         if !self.spec_names.is_empty() {
             rename_type_in_place(Rc::make_mut(&mut ty), &self.spec_names);
@@ -1334,6 +1352,9 @@ fn mk_assert(loc: Rc<SourceInfo>, v: Rc<Expr>) -> Rc<Stmt> {
 }
 fn mk_goto(loc: Rc<SourceInfo>, label: Rc<Ident>) -> Rc<Stmt> {
     mk_ast(loc, StmtT::Goto(label))
+}
+fn mk_scope_end(loc: Rc<SourceInfo>, name: Rc<Ident>) -> Rc<Stmt> {
+    mk_ast(loc, StmtT::ScopeEnd(name))
 }
 fn mk_label(loc: Rc<SourceInfo>, label: Rc<Ident>, ensures: Exprs) -> Rc<Stmt> {
     StmtT::Label {

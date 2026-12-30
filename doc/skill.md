@@ -250,7 +250,8 @@ Naming conventions you will meet constantly:
 
 - **`var_X`** — a parameter `X`'s value (an F* value; pointers are `ptr`).
 - **`loc_X`** — the stack address of local `X`; the body reads it with
-  `T_read loc_X` into a fresh `tmpN_X`.
+  `T_read loc_X` into a fresh `tmpN_X`. Its ownership is gone once `X`'s C
+  block has ended.
 - **`val_X`** — the erased value behind pointer parameter `X` at entry;
   **`val_X'`** the one at exit. **`perm_X`** is the permission of a `const`
   parameter; **`own_X`** the `struct_T_own_spec` of what its pointers reach.
@@ -386,6 +387,10 @@ Key facts:
   `i` both become `inv_i`). So `_live(x)` is unnecessary (it is translated to
   `True`), and an `_invariant` usually only needs the *pure* facts:
   `_invariant(i <= n && acc == i * y)`.
+- **A loop that fills a `malloc`ed block** needs no clause for a later
+  `free(b)`. To pass the block to an `_array` parameter or return it, say which
+  cells are written: `_invariant(_forall(size_t j, j < k ==> b[j] == 0))`
+  (`test/heap_loop_fill`).
 - **Ownership PAL does not generate goes in an slprop invariant**:
   `_invariant(_inline_pulse(Helpers_X.loop_inv $(obj) $(i)))` — for example a
   helper predicate over an `_arrayptr` range, or your own struct invariant.
@@ -483,6 +488,12 @@ if (use_fast)
 { op = fast_op; } else { op = slow_op; }
 ```
 
+- **A function pointer's target is known only while nothing may have written
+  it.** A plain `fp = g; fp(x)` needs no annotation. After `set(&fp)`, or in a
+  loop that also assigns `fp`, PAL no longer knows the target and refuses the
+  call ("whose target is not known here"). Store to `fp` again before calling,
+  pass it as a pointer to `const`, or have the contract state its `is_valid`
+  (`test/fnptr_known_target`, `test/fnptr_out_param`).
 - **The join of a condition that is a call** is fine: PAL binds the call to a
   name first, which is what lets Pulse reduce the `match` inside each arm.
 - **A `match cond with | true -> … | false -> …` that a later step cannot

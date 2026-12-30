@@ -1,0 +1,10 @@
+Func_bad_struct
+Func_bad_union
+Func_bad_typedef
+Func_bad_cast
+Func_bad_binder
+FuncImpl_bad_invariant
+Func_bad_if
+Func_bad_label
+Func_bad_ghost
+Func_bad_variable

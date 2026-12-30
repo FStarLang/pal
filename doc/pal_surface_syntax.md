@@ -109,6 +109,10 @@ call. See `test/variadic_call/variadic_call.c`.
 
 ## Syntax for specifications
 
+### Names in specifications
+
+A specification names what C would name where it stands. In a function body, a struct or union tag, or a typedef, that a block declares hides a file-scope one from its declaration to the end of the block, in every annotation and in antiquotations; before the declaration, after the block, and in the function's own contract, the file-scope one is meant. Types a block declares can be named even if they hide nothing (`test/block_scope_spec_names`, `test/block_scope_spec_names_bad`). A block-scope variable, parameter or function hides a typedef too, so its name is then not a type. An enumerator declared in a function cannot be named in a specification; PAL reports it, so declare it at file scope (`test/block_scope_spec_names_diag`).
+
 ### Annotating function arguments
 For every function, PAL by default adds pre and post conditions for every argument: the precondition requires ownership of what the argument points at, and the postcondition returns it (with an existentially quantified new value). The default fits most cases; the annotations below override it. Pointers are `ptr`, and ownership is stated with the predicate generated for the pointee's type (`int32_t_pts_to`, `struct_s_pts_to`, `array_pts_to`, ...). For `T *x` the default is
 
@@ -221,6 +225,7 @@ Inside `_invariant`:
 - Parameters and locals are in scope by name; there is no `this`. `_old(x)` is the value at function entry.
 - `_live(x)` is accepted but unnecessary (the frame is generated).
 - A local array (`size_t bs[4] = { 0 };`, or one cleared by `memset(bs, 0, sizeof bs)`) is named by its current contents, as an `_array` parameter is: `bs[i]` reads element `i`, with `i < 4` a well-formedness guard. The same holds in an `_assert`, an `if`'s `_ensures` and a label's `_ensures`. For an array declared without an initializer, reading `bs[i]` also claims that element has been written (`test/local_array_spec`, `test/local_array_spec_bad`).
+- A local holding a checked `malloc`/`calloc` block is named the same way: `b[i]` for an array of them, with `b._length` its length, and `*b` for a single initialized object. The invariant keeps the length, and the contents only of a block the loop does not change; what a loop's stores leave in the cells is for a clause to say. Freeing the block needs nothing. Passing it to an `_array` parameter, or returning it, needs every cell written, so after a loop that fills a `malloc`ed block the clause is needed: `_invariant(_forall(size_t j, j < k ==> b[j] == 0))` also claims the cells below `k` are written (`test/heap_loop_fill`, `test/heap_loop_fill_bad`). Without it F* rejects the call, at `array_somes`.
 - Ownership PAL does not generate — a helper predicate, part of an array named through an `_arrayptr` — goes in an slprop clause: `_invariant(_inline_pulse(Helpers.claim $(lo) $`arr))`. `` $`name `` there is quantified by the invariant (see `test/arrayptrs`).
 
 #### Pointers walked through an array
@@ -353,6 +358,8 @@ A local may have the name of a global, a function, an enumeration constant or a 
 A parameter that has the name of a global or a `_let` hides it in the whole function, its contract included, whether or not the function has a body: `_live(g)` and `_old(g)` are the parameter's, and the function is given no access to the global. It is renamed in the generated code in the same way.
 
 A block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
+
+A local's lifetime is its block's, as in C: once control leaves the block -- by its end, `break`, `continue`, `goto` or `return` -- PAL has given up the ownership of a local whose address was taken, and of a compound literal, so a pointer to it can no longer be dereferenced, passed on as an owned pointer, or used in a clause (`test/block_local_dangling_diag`). Declare the object outside the block when a pointer to it is used after the block. A local whose address is never taken is released at the end of the enclosing function, `if` arm or loop body, which no C code can tell apart. `test/block_local_addr` has the uses that verify.
 
 ### Refinements for data types
 
@@ -488,7 +495,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position. Refused on a variadic function.
+- `_pure` — function has no effects; callable in spec position. Refused on a variadic function. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, `_refine_value`, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.
