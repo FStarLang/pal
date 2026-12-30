@@ -33,9 +33,18 @@ def run(command, directory, log_name, success=True):
     return proc.returncode
 
 
-def manifest(out):
+def manifest(out, renamed=None):
+    """Hash the generated modules. `renamed` is a translated file's name and the
+    one the reference has for it, which only the `// file.c:line` comments show."""
+    def content(path):
+        if renamed is None:
+            return path.read_bytes()
+        name, original = (re.escape(renamed[0]).encode(), renamed[1].encode())
+        return re.sub(rb"(?m)^( *// )" + name + rb"(:\d+)$",
+                      lambda m: m[1] + original + m[2], path.read_bytes())
+
     return {
-        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+        p.name: hashlib.sha256(content(p)).hexdigest()
         for pattern in ("*.fst", "*.fsti") for p in out.glob(pattern)
     }
 
@@ -90,14 +99,14 @@ if sites.exists():
         assert len(observed) == 2 * int(count)
 
 
-def check_case(name, inputs, compare=True, native=False, two_private=False):
+def check_case(name, inputs, compare=True, native=False, two_private=False, renamed=None):
     case = work / name
     case.mkdir(parents=True, exist_ok=True)
     out = case / "out"
     run([pal, "--outdir", str(out), *map(str, inputs)], case, "translate.log")
     diagnostics = json.loads((out / "diagnostics.json").read_text())
     assert not any(d["severity"] == 1 for ds in diagnostics.values() for d in ds), diagnostics
-    generated = manifest(out)
+    generated = manifest(out, renamed)
     if len(inputs) > 1:
         check_proof_reuse(out)
     if compare:
@@ -144,7 +153,8 @@ for root_name in ("root-a", "different/depth/root-b"):
     alias = tree / "alias.c"
     if not alias.is_symlink():
         alias.symlink_to(inputs[0].name)
-    check_case(root_name + "/alias", [alias, *inputs[1:]], two_private=identical)
+    check_case(root_name + "/alias", [alias, *inputs[1:]], two_private=identical,
+               renamed=(alias.name, inputs[0].name))
     case = work / root_name / "duplicate-alias"
     case.mkdir(exist_ok=True)
     run([pal, "--outdir", str(case / "out"), str(inputs[0]), str(alias)], case, "reject.log", success=False)

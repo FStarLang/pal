@@ -1677,9 +1677,26 @@ struct Typedefs<'a> {
     ptr_bytes: u64,
     /// See [`TranslationUnit::uses_address_spaces`].
     uses_address_spaces: bool,
+    /// The source files location markers refer to, by index. See [`MARK`].
+    files: RefCell<Vec<Rc<str>>>,
 }
 
 impl<'a> Typedefs<'a> {
+    /// The location marker for the line `loc` starts on.
+    fn mark(&self, loc: &SourceInfo) -> String {
+        let l = loc.location();
+        self.mark_line(&l.file_name, l.range.start.line)
+    }
+
+    fn mark_line(&self, file: &Rc<str>, line: u32) -> String {
+        let mut files = self.files.borrow_mut();
+        let i = files.iter().position(|f| f == file).unwrap_or_else(|| {
+            files.push(file.clone());
+            files.len() - 1
+        });
+        format!("{}{}:{}", MARK, i, line)
+    }
+
     fn check_literal_layout(&self, name: &str) -> Result<(), String> {
         if self.sized_flex_tails.contains(name) {
             return Err(format!(
@@ -1710,6 +1727,7 @@ impl<'a> Typedefs<'a> {
         Typedefs {
             ptr_bytes: tu.pointer_size,
             uses_address_spaces: tu.uses_address_spaces,
+            files: RefCell::new(Vec::new()),
             typedefs: m,
             structs: HashMap::new(),
             unions: HashMap::new(),
@@ -2010,6 +2028,201 @@ fn split_loc_tag(said: &str) -> (String, Option<Location>) {
             range,
         }),
     )
+}
+
+/// A location marker: a line of its own holding `MARK`, the index of a source
+/// file and a line number, which `resolve_marks` turns into `// swap.c:12`.
+///
+/// F* reports errors against the generated file and cannot be told to report
+/// them elsewhere, so the nearest comment above an error is what leads back to
+/// the C. The file is a number until the very end because the passes over
+/// finished modules (`module_opens`, `drop_unused_interfaces`) read every word
+/// of the text, and a word of a file name could be taken for a definition's.
+const MARK: &str = "//\u{1}";
+
+/// The text without its location markers. An interface has none: they would
+/// make every caller depend on which line its callee is on.
+fn strip_marks(code: &str) -> String {
+    code.split_inclusive('\n')
+        .filter(|l| !l.trim_start().starts_with(MARK))
+        .collect()
+}
+
+/// Spell out the location markers. One that repeats the location already in
+/// force, or that another follows at once, says nothing and is dropped.
+fn resolve_marks(code: &str, files: &[String]) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut shown: Option<(usize, u32)> = None;
+    let mut pending: Option<(&str, (usize, u32))> = None;
+    for line in code.split_inclusive('\n') {
+        let text = line.trim_start();
+        let mark = text.strip_prefix(MARK).and_then(|m| {
+            let (file, at) = m.trim_end().split_once(':')?;
+            Some((file.parse().ok()?, at.parse().ok()?))
+        });
+        if let Some(mark) = mark {
+            pending = Some((&line[..line.len() - text.len()], mark));
+            continue;
+        }
+        if let Some((indent, mark)) = pending.take()
+            && shown != Some(mark)
+        {
+            out += &format!("{}// {}:{}\n", indent, files[mark.0], mark.1);
+            shown = Some(mark);
+        }
+        out += line;
+    }
+    out
+}
+
+/// How the location comments name each file: relative to the directory the
+/// translated files have in common, so that the output depends neither on where
+/// the sources are checked out nor on where the translator runs. A file outside
+/// it, such as a header from an include path, goes by its base name.
+fn mark_files(files: &[Rc<str>], inputs: &[Rc<str>]) -> Vec<String> {
+    use std::path::{Component, Path};
+    let mut dirs = inputs
+        .iter()
+        .map(|f| Path::new(&**f).parent().unwrap_or(Path::new("")));
+    let mut root = dirs.next().unwrap_or(Path::new("")).to_path_buf();
+    for d in dirs {
+        while !d.starts_with(&root) {
+            root.pop();
+        }
+    }
+    files
+        .iter()
+        .map(|f| {
+            let path = Path::new(&**f);
+            let within = path.strip_prefix(&root).ok().and_then(|p| {
+                p.components()
+                    .filter(|c| *c != Component::CurDir)
+                    .map(|c| match c {
+                        Component::Normal(n) => Some(n.to_string_lossy()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+            });
+            match within {
+                Some(parts) => parts.join("/"),
+                None => path
+                    .file_name()
+                    .map_or_else(|| f.to_string(), |n| n.to_string_lossy().into_owned()),
+            }
+            .replace(char::is_control, "?")
+        })
+        .collect()
+}
+
+/// `items` conjoined with `op`, with a location marker above each one that
+/// comes from another line than the one before it. `marks` has the marker of
+/// each item the author wrote; any other is at `here`, or, where that is empty,
+/// wherever the last one was. `gap` separates items from the same line and
+/// `sep`, a line break and an indent, sets off a marker.
+///
+/// The first item's marker is returned rather than written, since it has to go
+/// above whatever the caller puts in front of the text.
+fn join_marked(
+    items: &[String],
+    marks: &HashMap<String, String>,
+    here: &str,
+    at: &mut String,
+    (op, gap, sep): (&str, &str, &str),
+) -> (Option<String>, String) {
+    let mut lead = None;
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let mark = marks.get(item).map_or(here, String::as_str);
+        let moved = !mark.is_empty() && mark != at;
+        if moved {
+            *at = mark.to_string();
+        }
+        if i == 0 {
+            lead = moved.then(|| mark.to_string());
+        } else if moved {
+            out += &format!("{}{}{}{}", op, sep, mark, sep);
+        } else {
+            out += &format!("{}{}", op, gap);
+        }
+        out += item;
+    }
+    (lead, out)
+}
+
+/// An annotation's `owns ** pure (props)`, one conjunct to a line, with
+/// location markers. `quant` is whether an `exists*` line precedes the text.
+fn marked_frame(
+    owns: &[String],
+    props: &[String],
+    marks: &HashMap<String, String>,
+    here: &str,
+    quant: bool,
+    sep: &str,
+) -> String {
+    let mut at = here.to_string();
+    let (lead, mut body) = join_marked(owns, marks, here, &mut at, (" **", sep, sep));
+    if owns.is_empty() {
+        body = "emp".to_string();
+    }
+    if let Some(m) = lead {
+        body = format!("{}{}{}{}", if quant { "" } else { sep }, m, sep, body);
+    }
+    if !props.is_empty() {
+        let inner = format!("{}  ", sep);
+        let (lead, text) = join_marked(props, marks, here, &mut at, (" /\\", " ", &inner));
+        let lead = lead.map(|m| format!("{}{}", sep, m)).unwrap_or_default();
+        body = format!("{} **{}{}pure ({})", body, lead, sep, text);
+    }
+    body
+}
+
+/// A function body's lines, with the location markers put where they are
+/// needed. A marker covers what follows it at its own indentation or deeper, so
+/// what comes after a nested block closes gets its statement's marker again:
+/// the nearest comment above a line is always the right one. `here` covers what
+/// precedes the first statement.
+fn render_body(lines: &[String], here: &str) -> String {
+    let mut out = String::new();
+    let mut open: Vec<(usize, &str)> = vec![(0, here)];
+    let mut shown = "";
+    for l in lines {
+        let text = l.trim_start();
+        let depth = l.len() - text.len();
+        if text.starts_with(MARK) {
+            open.retain(|(d, _)| *d < depth);
+            open.push((depth, text));
+            continue;
+        }
+        // What a block fails to establish is reported where it closes. That
+        // belongs to the block's own last statement, not to one nested in it.
+        if text.starts_with('}')
+            && let Some((d, mark)) = open.iter().find(|(d, _)| *d > depth)
+            && *mark != shown
+        {
+            out += &format!("  {:d$}{}\n", "", mark, d = *d);
+            shown = mark;
+        }
+        open.retain(|(d, _)| *d <= depth);
+        if let Some((_, mark)) = open.last()
+            && *mark != shown
+            && !text.starts_with(['{', '}'])
+        {
+            out += &format!("  {}{}\n", &l[..depth], mark);
+            shown = mark;
+        }
+        out += &format!("  {}\n", l);
+        // An annotation spans several lines and marks its own clauses.
+        if let Some(m) = l.lines().map(str::trim).rfind(|t| t.starts_with(MARK)) {
+            shown = m;
+        }
+    }
+    if !lines.is_empty()
+        && let Some((_, mark)) = open.first()
+        && *mark != shown
+    {
+        out += &format!("  {}\n", mark);
+    }
+    out
 }
 
 /// The C declaration a generated module stands for.
@@ -7866,6 +8079,17 @@ fn emit_fn(
         defined: RefCell::new(Vec::new()),
         walks: HashMap::new(),
     };
+    // Where each clause the author wrote is, by the text it became. What
+    // happens to the clauses between here and the finished contract moves them
+    // around but does not rewrite them.
+    let here = tds.mark(&decl.name.loc);
+    let clause_marks: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    let mark_clause = |text: String, e: &Expr| {
+        clause_marks
+            .borrow_mut()
+            .entry(text)
+            .or_insert_with(|| tds.mark(&e.loc));
+    };
     let translate = |es: &Exprs, w: When| -> Result<Vec<String>, String> {
         es.iter()
             .map(|e| {
@@ -7882,11 +8106,13 @@ fn emit_fn(
                     .filter(|(v, _)| mentions_ident(&p, v))
                     .map(|(_, ptr)| format!("not (is_null {})", ptr))
                     .collect();
-                Ok(if nonnull.is_empty() {
+                let p = if nonnull.is_empty() {
                     p
                 } else {
                     format!("({} ==> ({}))", nonnull.join(" /\\ "), p)
-                })
+                };
+                mark_clause(format!("pure ({})", p), e);
+                Ok(p)
             })
             .collect()
     };
@@ -8466,7 +8692,9 @@ fn emit_fn(
                 if let Ok(t) = t
                     && clean
                 {
-                    post_rewrites.push(format!("rewrites_to {} ({})", ret_name, t));
+                    let t = format!("rewrites_to {} ({})", ret_name, t);
+                    mark_clause(t.clone(), &e);
+                    post_rewrites.push(t);
                     continue;
                 }
             }
@@ -8490,7 +8718,11 @@ fn emit_fn(
                 // author is entitled to write one whose top level is an `if`
                 // or an `exists*`. Without parentheses such a clause would
                 // swallow everything stated after it, or be refused outright.
-                Ok(t) => into.push(format!("({})", t)),
+                Ok(t) => {
+                    let t = format!("({})", t);
+                    mark_clause(t.clone(), e);
+                    into.push(t);
+                }
                 Err(why) => {
                     slprop_err.get_or_insert(why);
                 }
@@ -8934,10 +9166,12 @@ fn emit_fn(
         // right of a `**`. Separate clauses also read better when one of them
         // is a page of hand-written ownership.
         for clause in &req {
-            out += &format!("  requires {}\n", clause);
+            let marks = clause_marks.borrow();
+            let mark = marks.get(clause).unwrap_or(&here);
+            out += &format!("  {}\n  requires {}\n", mark, clause);
         }
     }
-    out += &format!("  returns  {} : {}\n", ret_name, ret);
+    out += &format!("  {}\n  returns  {} : {}\n", here, ret_name, ret);
 
     let mut bodies: Vec<String> = fresh.iter().map(|(_, _, s)| s.clone()).collect();
     bodies.extend(owned_post.iter().cloned());
@@ -8963,10 +9197,25 @@ fn emit_fn(
             rest = &rest[i + 4..];
         }
     }
+    let sep = if fresh.is_empty() {
+        "\n           "
+    } else {
+        "\n             "
+    };
+    let (lead, clauses) = join_marked(
+        &bodies,
+        &clause_marks.borrow(),
+        &here,
+        &mut here.clone(),
+        (" **", sep, sep),
+    );
+    if let Some(m) = lead {
+        out += &format!("  {}\n", m);
+    }
     if bodies.is_empty() {
         out += "  ensures  emp\n";
     } else if fresh.is_empty() {
-        out += &format!("  ensures  {}\n", bodies.join(" **\n           "));
+        out += &format!("  ensures  {}\n", clauses);
     } else {
         let binders: Vec<String> = fresh
             .iter()
@@ -8975,7 +9224,7 @@ fn emit_fn(
         out += &format!(
             "  ensures  exists* {}.\n             {}\n",
             binders.join(" "),
-            bodies.join(" **\n             ")
+            clauses
         );
     }
     // A `decreases` is part of the definition, not of the contract: an
@@ -9051,7 +9300,7 @@ fn emit_fn(
             piece_types.contains(&sn).then_some(name)
         })
         .collect();
-    let iface = out.clone();
+    let iface = strip_marks(&out);
     if let Some(d) = &decreases {
         out += &format!("  decreases ({})\n", d);
     }
@@ -17234,9 +17483,11 @@ pub fn emit_palow(
             match body {
                 Ok(TranslatedBody { lines, .. }) => {
                     out += "{\n";
-                    for l in &lines {
-                        out += &format!("  {}\n", l);
-                    }
+                    let here = it
+                        .origin
+                        .as_ref()
+                        .map(|o| tds.mark_line(&o.file, o.range.start.line));
+                    out += &render_body(&lines, &here.unwrap_or_default());
                     out += "}\n\n";
                 }
                 // A declaration with no definition in this translation unit
@@ -17335,11 +17586,22 @@ pub fn emit_palow(
     if let Some(ch) = emit_array_fill_helpers(&tds, tu, &chunks) {
         chunks.insert(fill_at, ch);
     }
+    for ch in &mut chunks {
+        // What the compiler declares itself is on no line.
+        if let Some(o) = &ch.origin
+            && o.range.start.line > 0
+            && !ch.code.is_empty()
+        {
+            let mark = tds.mark_line(&o.file, o.range.start.line);
+            ch.code.insert_str(0, &format!("{}\n", mark));
+        }
+    }
     let mut modules = into_modules(chunks, &ifaces, &decl_only, &private, target.as_deref());
     drop_unused_interfaces(&mut modules);
+    let files = mark_files(&tds.files.borrow(), &tu.main_file_names);
     for m in &mut modules {
         if let Some(c) = &m.code {
-            m.code = Some(widen_sizet_literals(c));
+            m.code = Some(resolve_marks(&widen_sizet_literals(c), &files));
         }
         if let Some(i) = &m.iface {
             m.iface = Some(widen_sizet_literals(i));
@@ -17723,6 +17985,85 @@ fn drop_unused_interfaces(modules: &mut Vec<PalowModule>) {
         m.iface = None;
         m.code.is_some()
     });
+}
+
+#[cfg(test)]
+mod location_comment_tests {
+    use super::*;
+
+    fn body(lines: &[&str]) -> String {
+        let lines: Vec<String> = lines
+            .iter()
+            .map(|l| l.replace('@', &format!("{}0:", MARK)))
+            .collect();
+        let here = format!("{}0:1", MARK);
+        resolve_marks(&render_body(&lines, &here), &["f.c".to_owned()])
+    }
+
+    #[test]
+    fn nearest_comment_above_is_the_statement() {
+        let got = body(&[
+            "setup;",
+            "@2",
+            "@3",
+            "one;",
+            "@3",
+            "same_line;",
+            "@4",
+            "if (a)",
+            "{",
+            "  @5",
+            "  if (b)",
+            "  {",
+            "    @6",
+            "    inner;",
+            "  } else {",
+            "  };",
+            "} else {",
+            "};",
+            "join;",
+        ]);
+        let want = "  // f.c:1
+  setup;
+  // f.c:3
+  one;
+  same_line;
+  // f.c:4
+  if (a)
+  {
+    // f.c:5
+    if (b)
+    {
+      // f.c:6
+      inner;
+    } else {
+    };
+    // f.c:5
+  } else {
+  };
+  // f.c:4
+  join;
+";
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_body_ending_in_a_block_ends_at_its_own_statement() {
+        let lines = ["@2", "{", "  @3", "  inner;", "};"];
+        let lines = lines.map(|l| l.replace('@', &format!("{}0:", MARK)));
+        let code = format!("{}}}\n", render_body(&lines, ""));
+        let got = resolve_marks(&code, &["f.c".to_owned()]);
+        assert!(got.ends_with("inner;\n  };\n  // f.c:2\n}\n"), "{got}");
+    }
+
+    #[test]
+    fn file_names_do_not_depend_on_the_checkout() {
+        let rc = |fs: &[&str]| fs.iter().map(|f| Rc::from(*f)).collect::<Vec<Rc<str>>>();
+        let files = rc(&["/w/src/a/x.c", "/w/src/b/x.c", "/w/include/h.h"]);
+        let inputs = rc(&["/w/src/a/x.c", "/w/src/b/x.c"]);
+        assert_eq!(mark_files(&files, &inputs), ["a/x.c", "b/x.c", "h.h"]);
+        assert_eq!(mark_files(&rc(&["./x.c"]), &rc(&["x.c"])), ["x.c"]);
+    }
 }
 
 #[cfg(test)]
@@ -18335,6 +18676,11 @@ struct Body<'a> {
     self_rec: Option<String>,
     uses: HashSet<String>,
     lines: Vec<String>,
+    /// The location marker of the statement being translated.
+    here: String,
+    /// The location marker of each clause of a loop or join annotation, by the
+    /// text it became.
+    clause_marks: HashMap<String, String>,
     /// C locals with a stack slot, in allocation order.
     slots: Vec<Slot>,
     /// Pointer parameters declared `_out`: they arrive holding storage rather
@@ -23818,6 +24164,7 @@ impl<'a> Body<'a> {
         }
         for e in parts {
             let mark = self.lines.len();
+            self.lines.push(self.tds.mark(&e.loc));
             match self.stmt_assertion(e) {
                 Ok(p) if p.starts_with("pure (") => {
                     self.lines.push(format!("assert ({});", p));
@@ -29997,7 +30344,9 @@ impl<'a> Body<'a> {
             // how an author talks about storage the loop is filling -- would
             // swallow everything the emitter states after it, and Pulse
             // rejects it outright where it appears after a `**`.
-            owns.push(format!("({})", spec.inline_pulse(code, When::Pre)?));
+            let own = format!("({})", spec.inline_pulse(code, When::Pre)?);
+            self.clause_marks.insert(own.clone(), self.tds.mark(&e.loc));
+            owns.push(own);
         }
         let mut props: Vec<String> = Vec::new();
         for e in prop_clauses.iter() {
@@ -30009,11 +30358,13 @@ impl<'a> Body<'a> {
             if p == "True" && guards.is_empty() {
                 continue;
             }
-            props.push(if guards.is_empty() {
+            let p = if guards.is_empty() {
                 p
             } else {
                 format!(r"({} /\ {})", guards, p)
-            });
+            };
+            self.clause_marks.insert(p.clone(), self.tds.mark(&e.loc));
+            props.push(p);
         }
         let mut groups: Vec<String> = Vec::new();
         for g in extras {
@@ -30173,14 +30524,14 @@ impl<'a> Body<'a> {
         } else {
             format!("exists* {}.{}", binders.join(" "), sep)
         };
-        let mut body = if owns.is_empty() {
-            "emp".to_string()
-        } else {
-            owns.join(&format!(" **{}", sep))
-        };
-        if !props.is_empty() {
-            body = format!("{} **{}pure ({})", body, sep, props.join(r" /\ "));
-        }
+        let body = marked_frame(
+            &owns,
+            &props,
+            &self.clause_marks,
+            "",
+            !binders.is_empty(),
+            &sep,
+        );
         Ok(format!("{}{}", quant, body))
     }
 
@@ -30474,6 +30825,7 @@ impl<'a> Body<'a> {
         first: Vec<usize>,
     ) -> Result<(), String> {
         let breaks = has_break(body);
+        let here = self.here.clone();
 
         // A loop's `_requires` is the part of its invariant a `break` does not
         // have to re-establish, and its `_ensures` is what a `break` has to
@@ -30551,8 +30903,16 @@ impl<'a> Body<'a> {
                 flag
             ));
             props.push("Pulse.Lib.Core.loop_requires_marker (inv_broke == false)".to_string());
-            props.push(format!("(inv_broke == false ==> {})", groups[0]));
-            props.push(format!("(inv_broke == true ==> {})", groups[1]));
+            for (state, group, clauses) in [
+                ("false", &groups[0], requires),
+                ("true", &groups[1], ensures),
+            ] {
+                let p = format!("(inv_broke == {} ==> {})", state, group);
+                if let Some(e) = clauses.first() {
+                    self.clause_marks.insert(p.clone(), self.tds.mark(&e.loc));
+                }
+                props.push(p);
+            }
             Some(flag)
         } else {
             None
@@ -30691,7 +31051,7 @@ impl<'a> Body<'a> {
             // through to the closing brace.
             let mut tail_if = None;
             for (k, s) in folded.iter().enumerate() {
-                self.at_call_step(s)?;
+                self.begin_stmt(s)?;
                 if matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     break;
@@ -30788,14 +31148,14 @@ impl<'a> Body<'a> {
         } else {
             format!("exists* {}.\n      ", binders.join(" "))
         };
-        let mut body = if owns.is_empty() {
-            "emp".to_string()
-        } else {
-            owns.join(" **\n      ")
-        };
-        if !props.is_empty() {
-            body = format!("{} **\n      pure ({})", body, props.join(" /\\ "));
-        }
+        let body = marked_frame(
+            &owns,
+            &props,
+            &self.clause_marks,
+            &here,
+            !binders.is_empty(),
+            "\n      ",
+        );
         self.lines.push(format!("  invariant {}{}", quant, body));
         // Pulse's `while` carries, implicitly, that the condition is false on
         // the way out. A `break` leaves from the middle, where the condition
@@ -33433,6 +33793,14 @@ impl<'a> Body<'a> {
     /// here rather than handed back; what comes back is only whether there is
     /// one. That is what lets a returning `if` be a value in its own right,
     /// which is what a chain of early returns needs.
+    /// What comes before each statement of a block, whichever way the statement
+    /// itself is translated.
+    fn begin_stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        self.here = self.tds.mark(&s.loc);
+        self.lines.push(self.here.clone());
+        self.at_call_step(s)
+    }
+
     /// Starts the statement after a pending `pal_at_call` hint, or reports
     /// that the previous one did not take it.
     fn at_call_step(&mut self, s: &Stmt) -> Result<(), String> {
@@ -33487,7 +33855,7 @@ impl<'a> Body<'a> {
             if self.diverged {
                 return Ok(false);
             }
-            self.at_call_step(s)?;
+            self.begin_stmt(s)?;
             if let StmtT::If {
                 cond,
                 then_branch,
@@ -34198,7 +34566,7 @@ impl<'a> Body<'a> {
                 if self.diverged {
                     break;
                 }
-                self.at_call_step(s)?;
+                self.begin_stmt(s)?;
                 if k + 1 == folded.len() {
                     tail_if = tail_if_arms(s).map(|arms| (self.lines.len(), arms));
                 }
@@ -38777,6 +39145,8 @@ fn emit_body(
         callees,
         diverged: false,
         lines: array_facts,
+        here: String::new(),
+        clause_marks: HashMap::new(),
         // A granted global is a slot the function did not allocate and must
         // not release. Seeding them first means a local of the same name
         // shadows the global, exactly as C says, because every slot lookup

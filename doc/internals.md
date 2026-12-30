@@ -250,6 +250,20 @@ the generated Pulse output back to positions in the original C file.
 This is written to `source_range_info.json` alongside the `.fst`
 output.
 
+F* cannot be told to report an error at a location other than the one in
+the file it checks, so the generated `.fst` files also carry comments such
+as `// swap.c:12`, giving the C line of the declaration, contract clause,
+loop invariant clause or statement that the code below comes from. For an
+error at some line of a `.fst` file, the nearest such comment at or above
+that line is the place to look in the C source:
+
+- The file name is relative to the directory the translated files have in
+common; a file outside it, such as a header, goes by its base name.
+- A clause that a macro expands to is located at the macro's definition.
+- `.fsti` files have no comments, so that moving a function to another line
+does not invalidate the proofs of its callers. The proofs of the moved
+function itself are checked again, since F* hashes the whole file.
+
 ---
 
 ## 5. Output Structure
