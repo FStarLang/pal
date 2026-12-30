@@ -1,0 +1,12 @@
+# Expected translation diagnostic substrings
+`Func_at_local`: its body is not translated: a call to `fill`, which has no contract and may write through its `void *` parameter `d`; give `fill` a contract saying what it writes
+`Func_at_element`: its body is not translated: a call to `fill`, which has no contract
+`Func_at_field`: its body is not translated: a call to `fill`, which has no contract
+`Func_forwarded`: its body is not translated: a call to `fill`, which has no contract
+`Func_at_pointer`: its body is not translated: a call to `fill`, which has no contract
+`Func_copy_other_type`: its body is not translated: a `memcpy` PAL cannot translate: the two objects differ in type, or it copies part of one
+`Func_copy_part`: its body is not translated: a `memcpy` PAL cannot translate: the two objects differ in type, or it copies part of one
+`Func_copy_middle`: its body is not translated: a `memmove` PAL cannot translate: it copies part of an array from its middle
+`Func_copy_same_object`: its body is not translated: a `memcpy` PAL cannot translate: the source and the destination are in one object
+`Func_copy_odd_size`: its body is not translated: a `memcpy` PAL cannot translate: its size is not a multiple of 4 bytes
+`Func_copy_alias`: its body is not translated: a `memcpy` PAL cannot translate: the length of an array it copies is not known here
