@@ -109,6 +109,10 @@ call. See `test/variadic_call/variadic_call.c`.
 
 ## Syntax for specifications
 
+### Names in specifications
+
+A specification names what C would name where it stands. In a function body, a struct or union tag, or a typedef, that a block declares hides a file-scope one from its declaration to the end of the block, in every annotation and in antiquotations; before the declaration, after the block, and in the function's own contract, the file-scope one is meant. Types a block declares can be named even if they hide nothing (`test/block_scope_spec_names`, `test/block_scope_spec_names_bad`). A block-scope variable, parameter or function hides a typedef too, so its name is then not a type. An enumerator declared in a function cannot be named in a specification; PAL reports it, so declare it at file scope (`test/block_scope_spec_names_diag`).
+
 ### Annotating function arguments
 For every function, PAL by default adds pre and post conditions for every argument: the precondition requires ownership of what the argument points at, and the postcondition returns it (with an existentially quantified new value). The default fits most cases; the annotations below override it. Pointers are `ptr`, and ownership is stated with the predicate generated for the pointee's type (`int32_t_pts_to`, `struct_s_pts_to`, `array_pts_to`, ...). For `T *x` the default is
 
