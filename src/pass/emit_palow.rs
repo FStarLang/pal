@@ -1743,7 +1743,10 @@ impl<'a> Typedefs<'a> {
                     DeclT::StructDefn(sd)
                         if matches!(
                             sd.refines.val,
-                            TypeT::Refine(..) | TypeT::RefineAlways(..) | TypeT::RefineUninit(..)
+                            TypeT::Refine(..)
+                                | TypeT::RefineAlways(..)
+                                | TypeT::RefineUninit(..)
+                                | TypeT::RefineValue(..)
                         ) =>
                     {
                         Some((sd.name.val.to_string(), sd.refines.clone()))
@@ -2423,10 +2426,38 @@ fn collect_refinements(
 /// The refinements written on a parameter itself, above any `_plain`. A
 /// `_plain` value -- a scalar or a struct passed by value -- says the function
 /// takes the bare value, so what its type would contribute (a typedef's or a
-/// struct's `_refine`, a field's) is not part of the contract.
+/// struct's `_refine`, a field's) is not part of the contract. In
+/// `_plain _refine(p) T x` the clause is below the `_plain` and still written
+/// on the parameter, so the walk goes on until it meets a typedef.
 fn refinements_above_plain(tds: &Typedefs, ty: &Type) -> Result<Refinements, String> {
     match &tds.resolve(ty).val {
-        TypeT::Plain(_) => Ok((Vec::new(), Vec::new(), Vec::new())),
+        TypeT::Plain(t) => {
+            let (mut ps, mut us, mut bs) = (Vec::new(), Vec::new(), Vec::new());
+            let mut t = t;
+            loop {
+                t = match &t.val {
+                    TypeT::Refine(u, p) | TypeT::RefineAlways(u, p) => {
+                        ps.push(p.clone());
+                        u
+                    }
+                    TypeT::RefineUninit(u, p) => {
+                        us.push(p.clone());
+                        u
+                    }
+                    TypeT::RefineValue(u, n, vty, p) => {
+                        bs.push((n.clone(), vty.clone(), p.clone()));
+                        u
+                    }
+                    TypeT::Plain(u) | TypeT::Nullable(u) | TypeT::Overread(u) => u,
+                    _ => break,
+                };
+            }
+            // Innermost first, as in the walk above the `_plain`.
+            ps.reverse();
+            us.reverse();
+            bs.reverse();
+            Ok((ps, us, bs))
+        }
         TypeT::Refine(t, p) | TypeT::RefineAlways(t, p) => {
             let (mut v, u, b) = refinements_above_plain(tds, t)?;
             v.push(p.clone());
@@ -5935,6 +5966,210 @@ fn emit_let_decl(tds: &Typedefs, env: &Env, ld: &LetDecl) -> Result<String, Stri
     ))
 }
 
+/// A pure `_refine` clause about a value, as a proposition in which `this` is
+/// the term `this`. `siblings` are the other fields of the struct when the
+/// value is a field. What the clause needs to be defined comes first in it.
+fn value_clause(
+    tds: &Typedefs,
+    env: &Env,
+    ty: &Type,
+    this: &str,
+    siblings: &[(String, String, Rc<Type>)],
+    p: &Expr,
+) -> Result<String, String> {
+    if refine_states_own(tds, p) {
+        return Err("a `_refine` that states ownership".to_string());
+    }
+    let mut env = env.clone();
+    let mut locals = HashMap::from([("this".to_string(), this.to_string())]);
+    env.push_var_decl(
+        &Rc::<str>::from("this").with_loc(p.loc.clone()),
+        Rc::new(peel(tds, ty).clone()),
+        crate::env::LocalDeclKind::RValue,
+    );
+    for (n, term, sty) in siblings {
+        env.push_var_decl(
+            &Rc::<str>::from(n.as_str()).with_loc(p.loc.clone()),
+            sty.clone(),
+            crate::env::LocalDeclKind::RValue,
+        );
+        locals.insert(n.clone(), term.clone());
+    }
+    let sp = Spec {
+        tds,
+        env: &env,
+        pointees: HashMap::new(),
+        old_vals: HashMap::new(),
+        olds: HashMap::new(),
+        arrays: HashSet::new(),
+        olens: HashMap::new(),
+        owns: HashMap::new(),
+        addrs: HashMap::new(),
+        guarded: HashSet::new(),
+        guards: RefCell::new(Vec::new()),
+        ret: "ret".to_string(),
+        locals,
+        uses: RefCell::new(HashSet::new()),
+        signed_ok: false,
+        valued: RefCell::new(Vec::new()),
+        maybes: HashSet::new(),
+        defined: RefCell::new(Vec::new()),
+        walks: HashMap::new(),
+    };
+    let prop = sp.prop(p, When::Pre)?;
+    let guards = needed_guards(&sp.guards.borrow());
+    Ok(if guards.is_empty() {
+        format!("({})", prop)
+    } else {
+        format!(r"({} /\ {})", guards, prop)
+    })
+}
+
+/// The invariants a struct value `this` has from its declaration and its
+/// fields, one result per clause. Empty for any other type, and for a value
+/// taken `_plain`.
+fn struct_value_clauses(
+    tds: &Typedefs,
+    env: &Env,
+    ty: &Type,
+    this: &str,
+) -> Vec<Result<String, String>> {
+    if is_plain(tds, ty) || is_plain_chain(ty) {
+        return Vec::new();
+    }
+    let mut out: Vec<Result<String, String>> = struct_refines(tds, ty)
+        .iter()
+        .map(|p| value_clause(tds, env, ty, this, &[], p))
+        .collect();
+    for field in field_refines(tds, ty) {
+        let mut at = this.to_string();
+        for parent in &field.parents {
+            at = format!("({}).fld_{}", at, parent);
+        }
+        let siblings: Vec<(String, String, Rc<Type>)> = tds
+            .structs
+            .get(&field.container)
+            .into_iter()
+            .flat_map(|si| si.fields.iter())
+            .filter(|g| g.name != field.field)
+            .map(|g| {
+                let term = format!("(({}).fld_{})", at, g.name);
+                (g.name.clone(), term, g.ty.clone())
+            })
+            .collect();
+        let fthis = format!("({}).fld_{}", at, field.field);
+        out.push(value_clause(
+            tds,
+            env,
+            &field.ty,
+            &fthis,
+            &siblings,
+            &field.clause,
+        ));
+    }
+    out
+}
+
+/// Whether a struct value of this type has a refinement `struct_value_clauses`
+/// does not see: a `_refine_value` or `_refine_uninit`, or one on the elements
+/// of an array field or, with `targets`, on what a pointer field points at. An
+/// ordinary function's contract states only the last kind, with the ownership.
+fn hides_refinement(tds: &Typedefs, ty: &Type, targets: bool) -> bool {
+    let other = |r: Result<Refinements, String>| {
+        r.map_or(true, |(_, us, bs)| !us.is_empty() || !bs.is_empty())
+    };
+    let TypeT::TypeRef(TypeRefKind::Struct(n)) = &peel(tds, ty).val else {
+        return false;
+    };
+    if tds
+        .refined_structs
+        .get(&*n.val)
+        .is_some_and(|r| other(refinements(tds, r)))
+    {
+        return true;
+    }
+    let Some(si) = tds.structs.get(&*n.val) else {
+        return false;
+    };
+    si.fields.iter().any(|f| {
+        if other(field_refinements(tds, &f.ty)) {
+            return true;
+        }
+        if is_plain(tds, &f.ty) || is_plain_chain(&f.ty) {
+            return false;
+        }
+        match &peel(tds, &f.ty).val {
+            TypeT::Pointer(t, _) => targets && (refined(tds, t) || refined_pointee(tds, &f.ty)),
+            TypeT::FixedArray(t, _) => {
+                refined(tds, t)
+                    || !struct_refines(tds, t).is_empty()
+                    || !field_refines(tds, t).is_empty()
+                    || hides_refinement(tds, t, targets)
+            }
+            _ => hides_refinement(tds, &f.ty, targets),
+        }
+    })
+}
+
+/// What the `_refine`s on a `_pure` function's parameter `this` require of a
+/// call, or why they cannot be stated of a term.
+///
+/// `assumed` says that the function has no body and promises something. Every
+/// refinement then has to be here: one left out would extend the promise to
+/// arguments the author excluded. Otherwise ownership, the invariants of a
+/// struct type and what a pointer points at may be left out. They are: such a
+/// function may be what the invariant is written with, and then cannot require
+/// it.
+fn pure_param_clauses(
+    tds: &Typedefs,
+    env: &Env,
+    ty: &Type,
+    this: &str,
+    assumed: bool,
+) -> Result<Vec<String>, String> {
+    let pt = pointee(tds, ty);
+    let plain = is_plain(tds, ty) || is_plain_chain(ty);
+    let (ps, us, bs) = if plain && pt.is_none() {
+        refinements_above_plain(tds, ty)?
+    } else {
+        collect_refinements(tds, ty, false, false)?
+    };
+    if !us.is_empty() || !bs.is_empty() {
+        return Err(format!(
+            "parameter {} carries a `_refine_uninit` or `_refine_value`",
+            this
+        ));
+    }
+    let refused = |why| format!("the `_refine` on parameter {}: {}", this, why);
+    let mut out = Vec::new();
+    for p in &ps {
+        match value_clause(tds, env, ty, this, &[], p) {
+            Ok(c) => out.push(c),
+            Err(_) if !assumed && refine_states_own(tds, p) => {}
+            Err(why) => return Err(refused(why)),
+        }
+    }
+    if !assumed {
+        return Ok(out);
+    }
+    if let Some(pt) = pt
+        && !plain
+        && (refined(tds, pt) || refined_pointee(tds, ty))
+    {
+        return Err(format!("parameter {} points to a refined type", this));
+    }
+    if !plain && hides_refinement(tds, ty, true) {
+        return Err(format!(
+            "parameter {} is a struct with a refinement that cannot be stated of its value",
+            this
+        ));
+    }
+    for c in struct_value_clauses(tds, env, ty, this) {
+        out.push(c.map_err(refused)?);
+    }
+    Ok(out)
+}
+
 /// Build the F* definition for one `_pure` C function, or explain why we
 /// cannot.
 ///
@@ -6011,6 +6246,48 @@ fn emit_pure_fn(
     let req = clause(&sp, &decl.requires)?;
     let ens = clause(&sp, &decl.ensures)?;
 
+    let own_name = format!("func_{}", decl.name.val);
+    let names_itself = |c: &String| {
+        c.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .any(|w| w == own_name)
+    };
+    // The result satisfies its type's refinements, as an ordinary function's
+    // does. One that cannot be stated is not promised.
+    let mut promised: Vec<String> = Vec::new();
+    if pointee(tds, &decl.ret_type).is_none() {
+        let (ps, _, _) = refinements(tds, &decl.ret_type)?;
+        promised = ps
+            .iter()
+            .map(|p| value_clause(tds, env, &decl.ret_type, &sp.ret, &[], p))
+            .chain(struct_value_clauses(tds, env, &decl.ret_type, &sp.ret))
+            .filter_map(|c| c.ok())
+            .filter(|c| !names_itself(c))
+            .collect();
+    }
+    // The parameters' refinements are part of the `requires`, and come first:
+    // the clauses after them may need them to be well typed.
+    let assumed = body.is_none() && !(decl.ensures.is_empty() && promised.is_empty());
+    let mut refines: Vec<String> = Vec::new();
+    for (i, arg) in decl.args.iter().enumerate() {
+        let this = match &arg.name {
+            Some(n) => format!("var_{}", n.val),
+            None => format!("arg_{}", i),
+        };
+        refines.extend(pure_param_clauses(tds, env, &arg.ty, &this, assumed)?);
+    }
+    if refines.iter().any(names_itself) {
+        return Err("a parameter's `_refine` calls it".to_string());
+    }
+    let conj = |mut cs: Vec<String>, p: String| {
+        if cs.is_empty() || p != "True" {
+            cs.push(p);
+        }
+        cs.join(r" /\ ")
+    };
+    let refined_args = !refines.is_empty();
+    let req = conj(refines, req);
+    let ens = conj(promised, ens);
+
     let dec = match &decl.decreases {
         Some(d) => {
             sp.guards.borrow_mut().clear();
@@ -6022,7 +6299,7 @@ fn emit_pure_fn(
     // The body of a `_let` is checked under its own `requires`, so signed
     // arithmetic there has somewhere to discharge its overflow obligation --
     // unlike a contract, which is a claim about a boundary and has nothing.
-    sp.signed_ok = !decl.requires.is_empty();
+    sp.signed_ok = !decl.requires.is_empty() || refined_args;
     let value = match body {
         Some(b) => Some(pure_body(&mut sp, b)?),
         None => None,
@@ -14667,6 +14944,7 @@ fn collect_array_fill_stmts(tds: &Typedefs, ss: &Stmts, out: &mut FillShapes) {
             | StmtT::Break
             | StmtT::Continue
             | StmtT::Goto(..)
+            | StmtT::ScopeEnd(_)
             | StmtT::Error => {}
         }
     }
@@ -15906,6 +16184,7 @@ fn touch_stmts(ss: &Stmts, t: &mut Touched) {
             | StmtT::Continue
             | StmtT::Return(None)
             | StmtT::Goto(_)
+            | StmtT::ScopeEnd(_)
             | StmtT::Error => {}
         }
     }
@@ -15976,6 +16255,7 @@ fn mutable_globals(tds: &Typedefs, tu: &TranslationUnit) -> HashMap<String, Slot
                     holds_fn: BTreeMap::new(),
                     holds_block: BTreeMap::new(),
                     scattered: BTreeSet::new(),
+                    ended: None,
                 }
             }
             None => {
@@ -16004,6 +16284,7 @@ fn mutable_globals(tds: &Typedefs, tu: &TranslationUnit) -> HashMap<String, Slot
                     holds_fn: BTreeMap::new(),
                     holds_block: BTreeMap::new(),
                     scattered: BTreeSet::new(),
+                    ended: None,
                 }
             }
         };
@@ -16357,9 +16638,25 @@ pub fn emit_palow(
             // mentions it is lost.
             Err(why) => {
                 tds.pure_fns.remove(&*fndecl.name.val.to_string());
+                // The `fn`'s contract would be assumed without a refinement it
+                // does not state either.
+                let lost = body.is_none()
+                    && !fndecl.ensures.is_empty()
+                    && fndecl.args.iter().any(|a| {
+                        !is_plain(&tds, &a.ty)
+                            && !is_plain_chain(&a.ty)
+                            && hides_refinement(&tds, pointee(&tds, &a.ty).unwrap_or(&a.ty), false)
+                    });
                 format!(
-                    "(* `{}` is not an F* definition: {} *)\n\n",
-                    fndecl.name.val, why
+                    "(* `{}` is not an F* definition: {} *)\n{}\n",
+                    fndecl.name.val,
+                    why,
+                    if lost {
+                        "(* contract dropped: a parameter's struct type has a `_refine_value`, \
+                         a `_refine_uninit` or refined array elements, which cannot be stated *)\n"
+                    } else {
+                        ""
+                    }
                 )
             }
         };
@@ -17573,6 +17870,11 @@ struct Slot {
     /// -- `_scatter_uninit` has run and `_gather` has not -- and the fields
     /// named here hold values while the rest is still storage.
     scattered: BTreeSet<String>,
+    /// Set once the local's C scope has ended before its list has: the name it
+    /// had. Its storage is gone and its `name` and `addr` are empty, so no
+    /// lookup finds it, but it keeps its place because marks into the slots
+    /// are positions.
+    ended: Option<String>,
 }
 
 impl Slot {
@@ -17820,6 +18122,11 @@ struct BranchResult {
     returned: bool,
     /// Whether the arm ends in a call that does not return.
     diverged: bool,
+    /// Whether control never reaches the end of the arm, by a `break` or a
+    /// `continue` for instance.
+    leaves: bool,
+    /// Which enclosing slots' C scopes ended in the arm.
+    ended: Vec<bool>,
     inits: Vec<bool>,
     /// Which fields of each enclosing slot have been written while the slot
     /// is still scattered into uninitialised storage.
@@ -18448,6 +18755,25 @@ struct ArrayParam {
     known_len: bool,
 }
 
+/// A statement list without the scope ends it finishes with: whatever closes
+/// the list releases what is left of its locals, those included.
+fn without_final_ends(body: &[Rc<Stmt>]) -> &[Rc<Stmt>] {
+    let n = body
+        .iter()
+        .rposition(|s| !matches!(s.val, StmtT::ScopeEnd(_)))
+        .map_or(0, |i| i + 1);
+    &body[..n]
+}
+
+/// The scope ends a statement list starts with, and the rest of it.
+fn split_ends(body: &[Rc<Stmt>]) -> (&[Rc<Stmt>], &[Rc<Stmt>]) {
+    let n = body
+        .iter()
+        .take_while(|s| matches!(s.val, StmtT::ScopeEnd(_)))
+        .count();
+    body.split_at(n)
+}
+
 /// Whether control leaves the end of this statement list by a jump --
 /// `break`, `continue`, `goto`, `return` -- rather than falling off it:
 /// `None` when that depends on more than the list's shape says.
@@ -18469,6 +18795,7 @@ fn ends_in_jump(body: &Stmts) -> Option<bool> {
             _ => false,
         })
     }
+    let body = without_final_ends(body);
     match body.last().map(|s| &s.val) {
         None => Some(false),
         Some(StmtT::Break | StmtT::Continue | StmtT::Goto(_) | StmtT::Return(_)) => Some(true),
@@ -18688,6 +19015,7 @@ impl<'a> Body<'a> {
                 holds_fn: BTreeMap::new(),
                 holds_block: BTreeMap::new(),
                 scattered: BTreeSet::new(),
+                ended: None,
                 filling: Some((len, BTreeSet::new())),
             });
             return Ok(());
@@ -18716,6 +19044,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
             filling: None,
         });
         Ok(())
@@ -18791,6 +19120,7 @@ impl<'a> Body<'a> {
                 holds_fn: BTreeMap::new(),
                 holds_block: BTreeMap::new(),
                 scattered: BTreeSet::new(),
+                ended: None,
             });
             return;
         }
@@ -18847,6 +19177,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
         });
     }
 
@@ -19749,6 +20080,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
         });
         Ok(format!("loc_{}", name))
     }
@@ -19785,6 +20117,7 @@ impl<'a> Body<'a> {
                 if let Some(s) = self.slots.iter().rev().find(|s| s.name == *v.val) {
                     return Ok(s.addr.clone());
                 }
+                self.check_not_ended(&v.val)?;
                 // A C parameter is an ordinary mutable object; Palow passes it
                 // by value, so it only acquires storage if the body asks for
                 // it. It does here, so give it a slot now and copy the
@@ -21740,6 +22073,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
         });
         Ok(Some((ff.at, ff.close_read, ff.close_write)))
     }
@@ -22513,6 +22847,7 @@ impl<'a> Body<'a> {
                 // the decay copied no elements, and the ownership the
                 // contract granted is the one the subscript needs.
                 let v = self.array_alias(&v.val.to_string());
+                self.check_not_ended(&v)?;
                 // An allocated block is looked at before the pointer local is,
                 // because the local holds the same address and going through it
                 // would mean a load whose result the frame would then have to
@@ -24522,6 +24857,7 @@ impl<'a> Body<'a> {
                 // A ghost step stores nothing in C, and the notes are about
                 // what the C object holds.
                 StmtT::Decl(..)
+                | StmtT::ScopeEnd(_)
                 | StmtT::Assert(_)
                 | StmtT::GhostStmt(_)
                 | StmtT::Return(None)
@@ -25029,6 +25365,7 @@ impl<'a> Body<'a> {
                 self.rvalue(x)
             }
             ExprT::Var(v) => {
+                self.check_not_ended(&v.val)?;
                 if let Some(s) = self.slots.iter().rev().find(|s| s.name == *v.val) {
                     if !s.init {
                         return Err(format!("`{}` is read before it is written", v.val));
@@ -27764,6 +28101,7 @@ impl<'a> Body<'a> {
                 holds_fn: BTreeMap::new(),
                 holds_block: BTreeMap::new(),
                 scattered: BTreeSet::new(),
+                ended: None,
             });
             return Ok(pn);
         }
@@ -27795,6 +28133,7 @@ impl<'a> Body<'a> {
             holds_fn: BTreeMap::new(),
             holds_block: BTreeMap::new(),
             scattered: BTreeSet::new(),
+            ended: None,
         });
         Ok(pn)
     }
@@ -29196,6 +29535,9 @@ impl<'a> Body<'a> {
         let mut walks: HashMap<String, (String, String, String)> = HashMap::new();
         for (i, s) in self.slots.clone().into_iter().enumerate() {
             let s = &s;
+            if s.ended.is_some() {
+                continue;
+            }
             // A struct `_out` parameter's slot is named `*p`; the body
             // touches it through `p`.
             let touch = s.name.strip_prefix('*').unwrap_or(&s.name);
@@ -30320,6 +30662,7 @@ impl<'a> Body<'a> {
         );
         self.first_flags.extend(written.clone());
         let inits: Vec<bool> = self.slots.iter().map(|s| s.init).collect();
+        let outer_slots = self.slots.clone();
         // A declaration inside the body is in scope for the rest of the body
         // and nowhere else, so the environment is extended as the statements
         // go by and restored at the closing brace, as it is for a branch.
@@ -30342,7 +30685,7 @@ impl<'a> Body<'a> {
                     w, p, q, forget
                 ));
             }
-            let folded = fold_exits(body);
+            let folded = fold_exits(without_final_ends(body));
             // Where the body ends in an `if` one arm of which leaves, the
             // start of its lines and whether `then` is the arm that falls
             // through to the closing brace.
@@ -30407,6 +30750,7 @@ impl<'a> Body<'a> {
         self.nested_scatter = outer_nested;
         self.prescattered = outer_prescattered;
         self.slots.truncate(mark);
+        self.revive(&outer_slots);
         self.in_branch = was_branch;
         self.tail_branch = was_tail_branch;
         self.in_loop = was_loop;
@@ -31562,6 +31906,10 @@ impl<'a> Body<'a> {
 
     fn stmt_inner(&mut self, s: &Stmt) -> Result<(), String> {
         match &s.val {
+            StmtT::ScopeEnd(name) => {
+                self.end_scope(&name.val);
+                Ok(())
+            }
             StmtT::Decl(name, ty) => {
                 if (self.aliases.contains_key(&*name.val.to_string())
                     && !self.stored_aliases.contains(&*name.val.to_string()))
@@ -31630,6 +31978,7 @@ impl<'a> Body<'a> {
                     holds_fn: BTreeMap::new(),
                     holds_block: BTreeMap::new(),
                     scattered: BTreeSet::new(),
+                    ended: None,
                 });
                 Ok(())
             }
@@ -31905,6 +32254,10 @@ impl<'a> Body<'a> {
                     .collect();
                 self.join_block_views(block_arms);
                 let joined_blocks = self.blocks.clone();
+                let ended = {
+                    let mut arms: Vec<_> = arms.iter_mut().map(|(_, a)| a).collect();
+                    self.join_ended(&mut arms)?
+                };
                 let live: Vec<&BranchResult> = {
                     let l: Vec<&BranchResult> = arms
                         .iter()
@@ -31970,6 +32323,9 @@ impl<'a> Body<'a> {
                     }
                 }
                 self.slots.extend(last_extra);
+                for i in ended {
+                    self.end_slot(i);
+                }
 
                 // Pulse infers the join of an `if` but not of a `match`, so
                 // the frame at the join has to be written out. `switch` is the
@@ -32791,6 +33147,7 @@ impl<'a> Body<'a> {
                     self.blocks[i].freed = true;
                     self.blocks[i].checked = false;
                 }
+                let ended = self.join_ended(&mut [&mut then, &mut els])?;
                 // An object the author's `$scattered` put in pieces, with a
                 // field written on only one path: after the join the field is
                 // one the body has not written, read by address from the
@@ -32896,6 +33253,9 @@ impl<'a> Body<'a> {
                     }
                 }
                 self.slots.extend(live_res.extra_slots.iter().cloned());
+                for i in ended {
+                    self.end_slot(i);
+                }
 
                 let (then_pre, else_pre) = match nt {
                     Some((i, null_when_true)) => {
@@ -33090,7 +33450,7 @@ impl<'a> Body<'a> {
         // nothing: `T x = f(...)` is one followed by the assignment.
         match &s.val {
             StmtT::GhostStmt(code) if witness_hint(code) || at_call_hint(code) => return Ok(()),
-            StmtT::Decl(..) => return Ok(()),
+            StmtT::Decl(..) | StmtT::ScopeEnd(_) => return Ok(()),
             _ => {}
         }
         let tds = self.tds;
@@ -33122,6 +33482,7 @@ impl<'a> Body<'a> {
     }
 
     fn rest(&mut self, stmts: &[Rc<Stmt>]) -> Result<bool, String> {
+        let stmts = without_final_ends(stmts);
         for (i, s) in stmts.iter().enumerate() {
             if self.diverged {
                 return Ok(false);
@@ -33134,7 +33495,7 @@ impl<'a> Body<'a> {
                 ensures,
             } = &s.val
                 && ensures.is_empty()
-                && let [ret] = &stmts[i + 1..]
+                && let (ends, [ret]) = split_ends(&stmts[i + 1..])
                 && let StmtT::Return(Some(e)) = &ret.val
                 && let Some(n) = lvalue_name(cond)
                 && lvalue_name(e).as_ref() == Some(&n)
@@ -33153,6 +33514,7 @@ impl<'a> Body<'a> {
                     // prove the literal against the actual C read on each arm.
                     let finish = |arm: &Stmts, b: bool| {
                         let mut arm = arm.clone();
+                        arm.extend(ends.iter().cloned());
                         let lit = ExprT::BoolLit(b).with_loc(e.loc.clone());
                         let eq =
                             ExprT::BinOp(BinOp::Eq, e.clone(), lit.clone()).with_loc(e.loc.clone());
@@ -33460,7 +33822,7 @@ impl<'a> Body<'a> {
                             mentions_ident(&text, n) || ensures.iter().any(|e| clause_names(e, n))
                         })
                         .map(|n| {
-                            let k = self.slots.iter().filter(|s| s.name == n).count();
+                            let k = self.declared_slots(&n);
                             (n, k)
                         })
                         .collect();
@@ -33492,7 +33854,7 @@ impl<'a> Body<'a> {
                     // mentions must mean what it means at the label, not
                     // that local.
                     for (n, k) in shadowed.iter() {
-                        if self.slots.iter().filter(|s| s.name == *n).count() > *k {
+                        if self.declared_slots(n) > *k {
                             let in_cont =
                                 cont.iter().any(|s| mentions_ident(&s.val.to_string(), n));
                             return Err(format!(
@@ -33819,11 +34181,15 @@ impl<'a> Body<'a> {
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, false);
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
 
+        let outer_slots = self.slots.clone();
+
+        let stmts = without_final_ends(stmts);
         let folded = if self.returns_early() {
             fold_exits(stmts)
         } else {
-            stmts.clone()
+            stmts.to_vec()
         };
+        let leaves = exits(&folded);
         // Where the arm ends in an `if`, the start of its lines and which of
         // its arms fall through.
         let mut tail_if = None;
@@ -33910,6 +34276,11 @@ impl<'a> Body<'a> {
                 lines: std::mem::take(&mut self.lines),
                 returned,
                 diverged,
+                leaves,
+                ended: self.slots[..mark]
+                    .iter()
+                    .map(|s| s.ended.is_some())
+                    .collect(),
                 inits: self.slots[..mark].iter().map(|s| s.init).collect(),
                 scattered: self.slots[..mark]
                     .iter()
@@ -33937,6 +34308,7 @@ impl<'a> Body<'a> {
         self.nested_scatter = outer_nested;
         self.prescattered = outer_prescattered;
         self.slots.truncate(mark);
+        self.revive(&outer_slots);
         for (slot, (init, holds, blocks, scattered)) in self.slots.iter_mut().zip(outer_state) {
             slot.init = init;
             slot.holds_fn = holds;
@@ -34136,58 +34508,176 @@ impl<'a> Body<'a> {
             }
         }
         for i in (mark..self.slots.len()).rev() {
-            let (addr, pn, init, array, global, scattered) = {
-                let s = &self.slots[i];
-                (
-                    s.addr.clone(),
-                    s.palow_ty.clone(),
-                    s.init,
-                    s.array.clone(),
-                    s.global,
-                    s.scattered.clone(),
-                )
-            };
-            // A global's storage outlives the function; the contract hands it
-            // straight back rather than releasing it.
-            if global {
-                continue;
-            }
-            // An array's storage view already covers whatever its elements
-            // hold, so there is nothing to forget first.
-            if let Some((esize, maybe)) = array {
-                if maybe {
-                    self.lines.push(format!(
-                        "array_stack_free {}_repr {} {} {}_alignof;",
-                        pn, addr, esize, pn
-                    ));
-                } else {
-                    self.lines.push(format!(
-                        "array_forget_full {}_repr {} {} {}_alignof;",
-                        pn, addr, esize, pn
-                    ));
-                    self.lines.push(format!("mem_stack_free {};", addr));
-                }
-                continue;
-            }
-            // A struct-typed field left half-built is put back first, so
-            // that what the object holds for it is storage again.
-            let nested = self.unwind_nested(&addr);
-            // A half-built object never became a value, so there is nothing
-            // to forget as a whole: each field that did get written gives its
-            // own value up, and what is left is the storage the slot started
-            // with.
-            if !scattered.is_empty() || nested {
-                let fpn = self.scattered_field_names(i);
-                for (name, p) in fpn {
-                    self.lines
-                        .push(format!("{} ({} +! {}_offsetof_{});", p, addr, pn, name));
-                }
-                self.lines.push(format!("{}_gather_uninit {};", pn, addr));
-            } else if init {
-                self.lines.push(format!("{}_forget {};", pn, addr));
-            }
-            self.lines.push(format!("{}_stack_free {};", pn, addr));
+            self.release_slot(i);
         }
+    }
+
+    /// Give back the storage of one local.
+    fn release_slot(&mut self, i: usize) {
+        if self.slots[i].ended.is_some() {
+            return;
+        }
+        let (addr, pn, init, array, global, scattered) = {
+            let s = &self.slots[i];
+            (
+                s.addr.clone(),
+                s.palow_ty.clone(),
+                s.init,
+                s.array.clone(),
+                s.global,
+                s.scattered.clone(),
+            )
+        };
+        // A global's storage outlives the function; the contract hands it
+        // straight back rather than releasing it.
+        if global {
+            return;
+        }
+        // An array's storage view already covers whatever its elements
+        // hold, so there is nothing to forget first.
+        if let Some((esize, maybe)) = array {
+            if maybe {
+                self.lines.push(format!(
+                    "array_stack_free {}_repr {} {} {}_alignof;",
+                    pn, addr, esize, pn
+                ));
+            } else {
+                self.lines.push(format!(
+                    "array_forget_full {}_repr {} {} {}_alignof;",
+                    pn, addr, esize, pn
+                ));
+                self.lines.push(format!("mem_stack_free {};", addr));
+            }
+            return;
+        }
+        // A struct-typed field left half-built is put back first, so
+        // that what the object holds for it is storage again.
+        let nested = self.unwind_nested(&addr);
+        // A half-built object never became a value, so there is nothing
+        // to forget as a whole: each field that did get written gives its
+        // own value up, and what is left is the storage the slot started
+        // with.
+        if !scattered.is_empty() || nested {
+            let fpn = self.scattered_field_names(i);
+            for (name, p) in fpn {
+                self.lines
+                    .push(format!("{} ({} +! {}_offsetof_{});", p, addr, pn, name));
+            }
+            self.lines.push(format!("{}_gather_uninit {};", pn, addr));
+        } else if init {
+            self.lines.push(format!("{}_forget {};", pn, addr));
+        }
+        self.lines.push(format!("{}_stack_free {};", pn, addr));
+    }
+
+    /// The C scope of local `x` is over: release it here, not with the list.
+    fn end_scope(&mut self, x: &str) {
+        let found = self.slots.iter().rposition(|s| s.name == x && !s.global);
+        if let Some(i) = found {
+            self.release_slot(i);
+            self.end_slot(i);
+        }
+    }
+
+    /// Record that slot `i`'s storage is gone, with whatever was tracked
+    /// inside it.
+    fn end_slot(&mut self, i: usize) {
+        let addr = self.slots[i].addr.clone();
+        for (j, s) in self.slots.iter_mut().enumerate() {
+            if j == i || (s.global && mentions_ident(&s.addr, &addr)) {
+                s.ended = Some(std::mem::take(&mut s.name));
+                s.addr.clear();
+                s.array = None;
+                s.union_arm = None;
+                s.filling = None;
+                s.holds_fn.clear();
+                s.holds_block.clear();
+                s.scattered.clear();
+            }
+        }
+        self.union_values.retain(|at, _| !mentions_ident(at, &addr));
+        self.nested_scatter
+            .retain(|at, _| !mentions_ident(at, &addr));
+        self.prescattered.retain(|at| !mentions_ident(at, &addr));
+    }
+
+    /// Bring back the slots a path ended that had not ended in `entry`: that
+    /// path is over, and the code after it is not on it.
+    fn revive(&mut self, entry: &[Slot]) {
+        for (slot, was) in self.slots.iter_mut().zip(entry) {
+            if slot.ended.is_some() && was.ended.is_none() {
+                *slot = was.clone();
+            }
+        }
+    }
+
+    /// The enclosing slots whose C scope is over after a join: those that
+    /// every arm that reaches it ended. An ended slot has no state to compare,
+    /// so the arms' records of it are made to agree.
+    fn join_ended(&self, arms: &mut [&mut BranchResult]) -> Result<Vec<usize>, String> {
+        let mut out = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            if !arms.iter().any(|a| a.ended[i]) || slot.ended.is_some() {
+                continue;
+            }
+            let reach: Vec<usize> = (0..arms.len())
+                .filter(|&k| !(arms[k].returned || arms[k].diverged || arms[k].leaves))
+                .collect();
+            let over = reach.iter().filter(|&&k| arms[k].ended[i]).count();
+            if over != 0 && over != reach.len() {
+                return Err(format!(
+                    "a join only some of whose paths have left the block of local `{}`",
+                    slot.name
+                ));
+            }
+            let state = match reach.first() {
+                Some(&k) if over == 0 => (
+                    arms[k].inits[i],
+                    arms[k].scattered[i].clone(),
+                    arms[k].holds[i].clone(),
+                ),
+                _ => (
+                    slot.init,
+                    slot.scattered.clone(),
+                    (slot.holds_fn.clone(), slot.holds_block.clone()),
+                ),
+            };
+            if over != 0 {
+                out.push(i);
+            }
+            for a in arms.iter_mut().filter(|a| over != 0 || a.ended[i]) {
+                (a.inits[i], a.scattered[i], a.holds[i]) = state.clone();
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many slots the function has under a C name, those whose scope is
+    /// over included.
+    fn declared_slots(&self, n: &str) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| s.name == n || s.ended.as_deref() == Some(n))
+            .count()
+    }
+
+    /// Refuse a use of a local whose C scope is over. Its name cannot be
+    /// written there, so what is left is a pointer that stands for it.
+    fn check_not_ended(&self, n: &str) -> Result<(), String> {
+        if self.slots.iter().any(|s| s.name == n)
+            || !self.slots.iter().any(|s| s.ended.as_deref() == Some(n))
+        {
+            return Ok(());
+        }
+        let what = if n.starts_with("__pal_compound_") {
+            "a compound literal".to_string()
+        } else {
+            format!("local `{}`", n)
+        };
+        Err(format!(
+            "a use of {} through a pointer after the block it belongs to has ended",
+            what
+        ))
     }
 }
 
@@ -38518,6 +39008,7 @@ fn emit_body(
                     holds_fn: BTreeMap::new(),
                     holds_block: BTreeMap::new(),
                     scattered: BTreeSet::new(),
+                    ended: None,
                 });
             }
         }
@@ -38676,7 +39167,9 @@ fn branches_on_return(
     else_branch: &Stmts,
     after: &[Rc<Stmt>],
 ) -> bool {
-    let [ret] = after else { return false };
+    let (_, [ret]) = split_ends(after) else {
+        return false;
+    };
     let StmtT::Return(Some(e)) = &ret.val else {
         return false;
     };
@@ -38685,7 +39178,7 @@ fn branches_on_return(
     };
     lvalue_name(cond).as_ref() == Some(&name)
         || [then_branch, else_branch].iter().all(|arm| {
-            matches!(arm.last().map(|s| &s.val), Some(StmtT::If { cond, .. })
+            matches!(without_final_ends(arm).last().map(|s| &s.val), Some(StmtT::If { cond, .. })
                 if lvalue_name(cond).as_ref() == Some(&name))
         })
 }
@@ -39539,6 +40032,7 @@ fn stmt_kind(s: &Stmt) -> &'static str {
         StmtT::Assert(..) => "an assertion",
         StmtT::GhostStmt(..) => "inline Pulse",
         StmtT::Goto(..) | StmtT::Label { .. } | StmtT::GotoBlock { .. } => "a `goto`",
+        StmtT::ScopeEnd(_) => "the end of a block",
         StmtT::DeclStackArray { .. } => "a stack array",
         StmtT::Error => "an ill-formed statement",
         StmtT::Decl(..) | StmtT::Let(..) | StmtT::Assign(..) => "this statement",
