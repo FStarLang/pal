@@ -389,6 +389,10 @@ Key facts:
   `i` both become `inv_i`). So `_live(x)` is unnecessary (it is translated to
   `True`), and an `_invariant` usually only needs the *pure* facts:
   `_invariant(i <= n && acc == i * y)`.
+- **A loop that fills a `malloc`ed block** needs no clause for a later
+  `free(b)`. To pass the block to an `_array` parameter or return it, say which
+  cells are written: `_invariant(_forall(size_t j, j < k ==> b[j] == 0))`
+  (`test/heap_loop_fill`).
 - **Ownership PAL does not generate goes in an slprop invariant**:
   `_invariant(_inline_pulse(Helpers_X.loop_inv $(obj) $(i)))` — for example a
   helper predicate over an `_arrayptr` range, or your own struct invariant.

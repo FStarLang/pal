@@ -15509,6 +15509,9 @@ struct Touched {
     address_args: Option<Rc<HashMap<String, HashSet<usize>>>>,
     vars: HashSet<String>,
     calls: HashSet<String>,
+    /// The names in each argument of each direct call, with the callee and
+    /// the argument's position; `None` for a call through a pointer.
+    passed_names: HashSet<(Option<String>, usize, String)>,
     /// The functions whose address is taken. Only these need a `__fp`
     /// wrapper, and emitting one for every function would be noise.
     refs: HashSet<String>,
@@ -15727,6 +15730,22 @@ fn alias_of(e: &Expr, t: &Touched) -> Option<Rc<Expr>> {
     t.aliases.get(&lvalue_name(inner)?).cloned()
 }
 
+/// Records the pointers an argument may hand to a callee.
+fn touch_passed(callee: Option<&str>, i: usize, a: &Expr, t: &mut Touched) {
+    match &a.val {
+        ExprT::Var(v) => {
+            t.passed_names
+                .insert((callee.map(str::to_string), i, v.val.to_string()));
+        }
+        ExprT::VAttr(_, x) | ExprT::Cast(x, _) => touch_passed(callee, i, x, t),
+        ExprT::BinOp(_, x, y) | ExprT::Cond(_, x, y) => {
+            touch_passed(callee, i, x, t);
+            touch_passed(callee, i, y, t);
+        }
+        _ => {}
+    }
+}
+
 /// The named object an lvalue lies in, reading an alias as its place.
 fn object_of(e: &Expr, t: &Touched) -> Option<String> {
     if let Some(p) = alias_of(e, t) {
@@ -15798,6 +15817,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         ExprT::FnCall(n, args) => {
             t.calls.insert(n.val.to_string());
             for (i, a) in args.iter().enumerate() {
+                touch_passed(Some(&n.val), i, a, t);
                 t.passed.push((n.clone(), i, a.clone()));
                 if t.address_args
                     .as_ref()
@@ -15817,7 +15837,8 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         ExprT::FnPtrCall(f, args) => {
             t.indirect_calls = true;
             touch_expr(f, t);
-            for a in args.iter() {
+            for (i, a) in args.iter().enumerate() {
+                touch_passed(None, i, a, t);
                 t.passed_indirect.push(a.clone());
                 touch_expr(a, t);
             }
@@ -18383,6 +18404,8 @@ struct ArrayBlock {
     n: String,
     /// The element size, as a `SizeT.t` literal.
     esize: String,
+    /// The element's F* type.
+    fty: String,
     /// The whole block's size in bytes, as a `SizeT.t` term.
     nbytes: String,
     /// The element value an all-zero range represents, when the allocator
@@ -18470,6 +18493,15 @@ struct BranchResult {
     out_params: Vec<String>,
     asserted_uninit: HashSet<(String, String)>,
     asserted_pieces: HashMap<(String, String), bool>,
+}
+
+/// An arm of a branching statement, as far as the allocated blocks go.
+struct BlockArm<'a> {
+    lines: &'a mut Vec<String>,
+    /// The blocks as the arm left them.
+    blocks: &'a [Block],
+    /// Whether the arm ends in a jump, and so does not reach the join.
+    jumps: bool,
 }
 
 fn indent(line: &str) -> String {
@@ -18912,6 +18944,8 @@ struct Body<'a> {
     loop_mark: Option<usize>,
     /// Locals carried as storage, not initialized values, by this loop.
     loop_storage: Vec<usize>,
+    /// The blocks this loop's invariant holds in the uninitialised view.
+    loop_maybes: Vec<String>,
     /// This loop's locals unwritten only on its first arrival (see `loop_`),
     /// and their ghost flag.
     loop_first: Option<(String, Vec<usize>)>,
@@ -26786,6 +26820,26 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// Claim an allocated array into the initialised view.
+    fn claim_block_values(&mut self, i: usize) {
+        let b = &mut self.blocks[i];
+        let (pn, tmp) = (&b.pn, &b.tmp);
+        let Some(ab) = b.array.as_mut() else { return };
+        // Once a cell has been written the zeros are no longer what is there;
+        // every cell is still a `Some`, which is all the claim needs.
+        self.lines.push(match &ab.zero {
+            Some((z, _)) if !ab.written => format!(
+                "array_claim_all {}_repr {} {} {}_alignof (Seq.create (SizeT.v {}) {});",
+                pn, tmp, ab.esize, pn, ab.n, z
+            ),
+            _ => format!(
+                "array_somes {}_repr {} {} {}_alignof;",
+                pn, tmp, ab.esize, pn
+            ),
+        });
+        ab.filled = true;
+    }
+
     /// The F* application for a call to an already-emitted function. Every
     /// argument is translated first, since translating one may emit reads.
     /// `memcpy(d, s, n)` into a heap array that has not been filled yet --
@@ -27158,24 +27212,7 @@ impl<'a> Body<'a> {
                             .is_some_and(|x| !x.filled && (x.zero.is_some() || x.written))
                 })
             {
-                let (pn, tmp) = (self.blocks[bi].pn.clone(), self.blocks[bi].tmp.clone());
-                let ab = self.blocks[bi].array.clone().unwrap();
-                // Once a cell has been written the zeros are no longer what
-                // is there; every cell is still a `Some`, which is all the
-                // claim needs.
-                self.lines.push(match &ab.zero {
-                    Some((z, _)) if !ab.written => format!(
-                        "array_claim_all {}_repr {} {} {}_alignof (Seq.create (SizeT.v {}) {});",
-                        pn, tmp, ab.esize, pn, ab.n, z
-                    ),
-                    _ => format!(
-                        "array_claim_all_somes {}_repr {} {} {}_alignof;",
-                        pn, tmp, ab.esize, pn
-                    ),
-                });
-                if let Some(x) = self.blocks[bi].array.as_mut() {
-                    x.filled = true;
-                }
+                self.claim_block_values(bi);
             }
             // An *inline* array field is different: the elements are inside
             // the struct, so what the callee needs is not a separate
@@ -28123,6 +28160,11 @@ impl<'a> Body<'a> {
             && self.blocks[i].checked
             && !self.blocks[i].init
         {
+            if let Some(a) = self.blocks[i].array.as_ref().filter(|a| a.filled) {
+                let b = &self.blocks[i];
+                let line = unsome_block(&b.pn, &b.tmp, a);
+                self.lines.push(line);
+            }
             self.blocks[i].init = true;
             // An `_out` array comes back full, so the block's view is the
             // plain one from here on -- which is what a later `free` has to
@@ -28773,7 +28815,11 @@ impl<'a> Body<'a> {
         if self.in_branch && !self.tail_branch {
             return Err("an allocation inside a branch".to_string());
         }
-        let (Some(pn), Some(esize)) = (palow_name(self.tds, ty), palow_sizeof(self.tds, ty)) else {
+        let (Some(pn), Some(esize), Some(fty)) = (
+            palow_name(self.tds, ty),
+            palow_sizeof(self.tds, ty),
+            fstar_type(self.tds, ty),
+        ) else {
             return Err(format!(
                 "an array allocation of {}",
                 describe(self.tds.resolve(ty))
@@ -28861,6 +28907,7 @@ impl<'a> Body<'a> {
             array: Some(ArrayBlock {
                 n,
                 esize: format!("{}sz", esize),
+                fty,
                 nbytes,
                 zero,
                 filled: false,
@@ -29909,7 +29956,7 @@ impl<'a> Body<'a> {
                 .find(|b| b.var == s.name && b.checked && !b.freed)
                 && body_touches
                     .as_ref()
-                    .is_some_and(|t| !t.written.contains(&s.name))
+                    .is_some_and(|t| !t.rebound.contains_key(&s.name))
             {
                 let tmp = b.tmp.clone();
                 owns.push(s.pts_to(&tmp));
@@ -30088,6 +30135,16 @@ impl<'a> Body<'a> {
                 }
             }
         }
+        self.frame_blocks(
+            body_touches.as_ref(),
+            &mentioned,
+            &own_clauses,
+            &mut binders,
+            &mut owns,
+            &mut pointees,
+            &mut arrays,
+            &mut maybes,
+        );
         let mut deep: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
         // An explicit branch postcondition, unlike a loop invariant, has no
         // implicit frame. Keep an optional input guarded unless an enclosing
@@ -30519,6 +30576,245 @@ impl<'a> Body<'a> {
         self.loop_with(cond, inv, requires, ensures, body, first)
     }
 
+    /// The locals known to hold block `b`.
+    fn block_names(&self, b: &Block) -> HashSet<String> {
+        self.slots
+            .iter()
+            .filter(|s| s.holds_block.get("").is_some_and(|v| *v == b.var))
+            .map(|s| s.name.clone())
+            .chain(std::iter::once(b.var.clone()))
+            .collect()
+    }
+
+    /// Whether the statements `t` summarises may change what block `b` holds:
+    /// by a store through it, or by handing it to a callee that may store.
+    fn changes_block(&self, t: &Touched, b: &Block) -> bool {
+        let names = self.block_names(b);
+        names.iter().any(|n| t.through.contains(n))
+            || t.passed_names.iter().any(|(f, i, n)| {
+                names.contains(n)
+                    && f.as_ref()
+                        .and_then(|f| self.callees.get(f))
+                        .is_none_or(|c| c.consts.get(*i) != Some(&true))
+            })
+    }
+
+    /// A callee that takes an array wants the initialised view, and the call
+    /// claims it. When a loop makes the call, the claim is made before the
+    /// loop, so that every iteration finds the block in the same view: for a
+    /// zeroed block always, since the claim is then exact, and for a written
+    /// one when the loop stores nothing the claim could be waiting for.
+    fn claim_blocks_for_loop(&mut self, iteration: &Stmts) {
+        let mut t = Touched::default();
+        touch_stmts(iteration, &mut t);
+        for i in 0..self.blocks.len() {
+            let b = &self.blocks[i];
+            let Some(a) = b.array.as_ref() else { continue };
+            if !b.checked || b.freed || a.filled {
+                continue;
+            }
+            let names = self.block_names(b);
+            let (mut values, mut storage) = (false, false);
+            for (f, k, n) in &t.passed_names {
+                let Some(f) = f else { continue };
+                if !names.contains(n) {
+                    continue;
+                }
+                if matches!(f.as_str(), "memcpy" | "wmemcpy") {
+                    storage = true;
+                } else if let Some(c) = self.callees.get(f) {
+                    let out = c.outs.get(*k) == Some(&true);
+                    storage |= out;
+                    values |= !out && c.arr_args.get(*k) == Some(&true);
+                }
+            }
+            let changed = self.changes_block(&t, b);
+            let claim = if a.zero.is_some() && !a.written {
+                values || changed
+            } else {
+                values && a.written && !changed
+            };
+            if claim && !storage {
+                self.claim_block_values(i);
+            }
+        }
+    }
+
+    /// Bring the arms that reach a join to one view of each block. Where some
+    /// of them claimed the values and others did not, those that did give the
+    /// claim up.
+    fn join_block_views(&mut self, arms: Vec<BlockArm>) {
+        let mut arms: Vec<BlockArm> = arms.into_iter().filter(|a| !a.jumps).collect();
+        for b in &mut self.blocks {
+            let Some(now) = b.array.as_mut().filter(|_| !b.freed) else {
+                continue;
+            };
+            let left: Vec<Option<ArrayBlock>> = arms
+                .iter()
+                .map(|arm| {
+                    let left = arm.blocks.iter().find(|o| o.tmp == b.tmp && !o.freed)?;
+                    left.array.clone()
+                })
+                .collect();
+            if left.is_empty() || left.iter().any(Option::is_none) {
+                continue;
+            }
+            let left: Vec<ArrayBlock> = left.into_iter().flatten().collect();
+            now.filled = left.iter().all(|a| a.filled);
+            now.written = left.iter().any(|a| a.written || a.filled != now.filled);
+            for (arm, a) in arms.iter_mut().zip(&left) {
+                if a.filled && !now.filled {
+                    arm.lines.push(unsome_block(&b.pn, &b.tmp, a));
+                }
+            }
+        }
+    }
+
+    /// The names a join must bind afresh among those its arms store into. A
+    /// store through a local that holds a block leaves the local alone.
+    fn join_moved(&self, written: HashSet<String>, t: &Touched) -> HashSet<String> {
+        written
+            .into_iter()
+            .filter(|n| {
+                t.rebound.contains_key(n)
+                    || !self
+                        .blocks
+                        .iter()
+                        .any(|b| b.var == *n && b.checked && !b.freed)
+            })
+            .collect()
+    }
+
+    /// Put the blocks an iteration claimed as values back in the view the
+    /// loop's invariant holds them in.
+    fn restore_loop_blocks(&mut self) {
+        for b in &self.blocks {
+            if self.loop_maybes.contains(&b.tmp)
+                && !b.freed
+                && let Some(a) = b.array.as_ref().filter(|a| a.filled)
+            {
+                self.lines.push(unsome_block(&b.pn, &b.tmp, a));
+            }
+        }
+    }
+
+    /// The blocks' part of a frame. The contents of a block the framed
+    /// statements may change are bound afresh: Pulse frames a block left out
+    /// at the contents it had on entry, which a loop that writes it cannot
+    /// re-establish. A block only a clause speaks about keeps its contents,
+    /// under a name the clause can use.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_blocks(
+        &mut self,
+        body: Option<&Touched>,
+        mentioned: &Touched,
+        own_clauses: &Exprs,
+        binders: &mut Vec<String>,
+        owns: &mut Vec<String>,
+        pointees: &mut HashMap<String, (Option<String>, Option<String>)>,
+        arrays: &mut HashSet<String>,
+        maybes: &mut HashSet<String>,
+    ) {
+        // A clause that states ownership speaks for every block it names,
+        // through the local or through the generated name.
+        let mut stated: HashSet<String> = HashSet::new();
+        let mut text = String::new();
+        for e in own_clauses.iter() {
+            spliced_names(e, &mut stated);
+            spliced_reads(e, &mut stated);
+            text += &format!("{}\n", e.val);
+        }
+        for b in self.blocks.clone() {
+            if !b.checked || b.freed || stated.contains(&b.var) || mentions_ident(&text, &b.tmp) {
+                continue;
+            }
+            let changed = match (body, &self.join_written) {
+                (Some(t), _) => self.changes_block(t, &b),
+                (None, Some((_, Some(through)))) => {
+                    self.block_names(&b).iter().any(|n| through.contains(n))
+                }
+                (None, _) => true,
+            };
+            if body.is_some() && !changed && !mentioned.vars.contains(&b.var) {
+                continue;
+            }
+            let (fty, held, nbytes) = match &b.array {
+                Some(a) => {
+                    let (repr, fty) = if a.filled {
+                        (format!("{}_repr", b.pn), format!("Seq.seq ({})", a.fty))
+                    } else {
+                        (
+                            format!("(maybe_repr {}_repr (SizeT.v {}))", b.pn, a.esize),
+                            format!("Seq.seq (option ({}))", a.fty),
+                        )
+                    };
+                    let held = format!(
+                        "array_pts_to {} (SizeT.v {}) (SizeT.v {}_alignof) {} 1.0R ",
+                        repr, a.esize, b.pn, b.tmp
+                    );
+                    (fty, held, a.nbytes.clone())
+                }
+                None => {
+                    let ty = self.env.local_type(&b.var);
+                    let Some(fty) = ty
+                        .as_ref()
+                        .and_then(|t| pointee(self.tds, t))
+                        .filter(|p| palow_name(self.tds, p).as_ref() == Some(&b.pn))
+                        .and_then(|p| fstar_type(self.tds, p))
+                    else {
+                        continue;
+                    };
+                    if !b.init
+                        || !b.scattered.is_empty()
+                        || b.flex.is_some()
+                        || b.bytes.is_some()
+                        || b.taken.is_some()
+                    {
+                        continue;
+                    }
+                    (
+                        fty,
+                        format!("{}_pts_to {} 1.0R ", b.pn, b.tmp),
+                        format!("{}_sizeof", b.pn),
+                    )
+                }
+            };
+            let v = if changed {
+                let v = self.fresh("inv_block");
+                binders.push(match &b.array {
+                    Some(a) => format!("({v}: (s: {fty} {{ Seq.length s == SizeT.v {} }}))", a.n),
+                    None => format!("({}: {})", v, fty),
+                });
+                owns.push(format!("{}{}", held, v));
+                v
+            } else {
+                let v = self.fresh("block_val");
+                self.lines
+                    .push(format!("with {}. assert ({}{});", v, held, v));
+                owns.push(format!("{}{}", held, v));
+                v
+            };
+            // Unlike a loop's invariant, a join's is the whole state.
+            if body.is_none() {
+                owns.push(format!("freeable {} {}", b.tmp, nbytes));
+            }
+            // The name in a clause must mean this block, not a local that
+            // shadows it or a pointer the body moves.
+            if self.slots.iter().filter(|s| s.name == b.var).count() == 1
+                && !pointees.contains_key(&b.var)
+                && body.is_none_or(|t| !t.rebound.contains_key(&b.var))
+            {
+                pointees.insert(b.var.clone(), (Some(v.clone()), Some(v)));
+                if let Some(a) = &b.array {
+                    arrays.insert(b.var.clone());
+                    if !a.filled {
+                        maybes.insert(b.var.clone());
+                    }
+                }
+            }
+        }
+    }
+
     fn loop_with(
         &mut self,
         cond: &Expr,
@@ -30558,6 +30854,7 @@ impl<'a> Body<'a> {
             val: StmtT::Call(Rc::new(cond.clone())),
             loc: cond.loc.clone(),
         }));
+        self.claim_blocks_for_loop(&iteration);
         // The invariant holds a local of `first` as `cond w (value) (storage)`,
         // the flag `w` being set by every way out of an iteration.
         let written = if first.is_empty() {
@@ -30708,6 +31005,17 @@ impl<'a> Body<'a> {
         self.loop_flags.extend(flag.clone());
         let was_mark = self.loop_mark.replace(self.slots.len());
         let outer_storage = std::mem::replace(&mut self.loop_storage, storage);
+        let entry_blocks: HashMap<String, (bool, bool)> = self
+            .blocks
+            .iter()
+            .filter_map(|b| Some((b.tmp.clone(), (b.array.as_ref()?.filled, b.init))))
+            .collect();
+        let maybe_blocks = entry_blocks
+            .iter()
+            .filter(|(_, (filled, _))| !filled)
+            .map(|(tmp, _)| tmp.clone())
+            .collect();
+        let outer_maybes = std::mem::replace(&mut self.loop_maybes, maybe_blocks);
         let outer_first = std::mem::replace(
             &mut self.loop_first,
             written.clone().map(|w| (w, first.clone())),
@@ -30765,6 +31073,7 @@ impl<'a> Body<'a> {
             // jump; the closing brace is not reached.
             if !exits(&folded) {
                 self.forget_loop_storage()?;
+                self.restore_loop_blocks();
                 self.close_first();
             }
             if SPLIT_INVARIANTS.load(std::sync::atomic::Ordering::Relaxed)
@@ -30810,6 +31119,16 @@ impl<'a> Body<'a> {
         self.loop_flags.truncate(flags_mark);
         self.loop_mark = was_mark;
         self.loop_storage = outer_storage;
+        self.loop_maybes = outer_maybes;
+        for b in &mut self.blocks {
+            if let Some(&(filled, init)) = entry_blocks.get(&b.tmp)
+                && let Some(a) = b.array.as_mut()
+            {
+                a.written |= a.filled != filled;
+                a.filled = filled;
+                b.init = init;
+            }
+        }
         self.loop_first = outer_first;
         if written.is_some() {
             self.first_flags.pop();
@@ -32246,6 +32565,7 @@ impl<'a> Body<'a> {
                 };
 
                 let mut arms: Vec<(String, BranchResult)> = Vec::new();
+                let mut arm_blocks: Vec<(Vec<Block>, &Rc<Stmts>)> = Vec::new();
                 // What a case freed is freed after the `switch` only if the
                 // case goes on to it.
                 let mut freed_after: HashSet<String> = entry_freed.clone();
@@ -32263,6 +32583,7 @@ impl<'a> Body<'a> {
                         };
                         restore(self);
                         arms.push((format!("({})", lit), self.branch(&br.body)?));
+                        arm_blocks.push((self.blocks.clone(), &br.body));
                         if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
                             freed_after.extend(self.consumed_freed.drain());
                         }
@@ -32270,6 +32591,7 @@ impl<'a> Body<'a> {
                 }
                 restore(self);
                 arms.push(("_".to_string(), self.branch(default_branch)?));
+                arm_blocks.push((self.blocks.clone(), default_branch));
                 if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
                     freed_after.extend(self.consumed_freed.drain());
                 }
@@ -32279,6 +32601,19 @@ impl<'a> Body<'a> {
                 // diverged has no state to join, as for an `if`. The last
                 // such arm is the reference; if no arm reaches the join, all
                 // of them are compared, as an `if` whose arms both leave does.
+                restore(self);
+                let block_arms = arms
+                    .iter_mut()
+                    .zip(&arm_blocks)
+                    .filter(|((_, a), _)| !(a.returned || a.diverged))
+                    .map(|((_, a), (blocks, body))| BlockArm {
+                        lines: &mut a.lines,
+                        blocks,
+                        jumps: ends_in_jump(body) == Some(true),
+                    })
+                    .collect();
+                self.join_block_views(block_arms);
+                let joined_blocks = self.blocks.clone();
                 let ended = {
                     let mut arms: Vec<_> = arms.iter_mut().map(|(_, a)| a).collect();
                     self.join_ended(&mut arms)?
@@ -32315,6 +32650,7 @@ impl<'a> Body<'a> {
                     );
                 }
                 restore(self);
+                self.blocks = joined_blocks;
                 self.consumed_freed = freed_after;
                 self.out_params = outs;
                 self.asserted_uninit = last.asserted_uninit.clone();
@@ -32371,6 +32707,7 @@ impl<'a> Body<'a> {
                         changed.insert(s.name.clone());
                     }
                 }
+                let changed = self.join_moved(changed, &t);
                 self.join_written = (!opaque).then_some((changed, Some(t.through)));
                 // With cases that leave, the slots no case writes keep their
                 // values even where the rest is bound afresh, and the join is
@@ -32383,7 +32720,7 @@ impl<'a> Body<'a> {
                         touch_stmts(&b.body, &mut t);
                     }
                     touch_stmts(default_branch, &mut t);
-                    self.join_written = Some((self.join_changed(&t), None));
+                    self.join_written = Some((self.join_moved(self.join_changed(&t), &t), None));
                 }
                 let join = self.frame_slprop(ensures, "a `switch`", "      ");
                 self.join_written = None;
@@ -32460,6 +32797,7 @@ impl<'a> Body<'a> {
                 self.lines.extend(close);
                 self.release_from(self.loop_mark.unwrap_or(self.slots.len()));
                 self.forget_loop_storage()?;
+                self.restore_loop_blocks();
                 self.close_first();
                 if matches!(s.val, StmtT::Break)
                     && let Some(flag) = &self.break_flag
@@ -33138,7 +33476,24 @@ impl<'a> Body<'a> {
                         // the block is no longer waiting to be checked.
                         self.blocks[i].checked = false;
                     }
-                } else if let Some((i, _)) = nt {
+                }
+                let mut block_arms = Vec::new();
+                for (arm, blocks, body) in [
+                    (&mut then, &then_blocks, then_branch),
+                    (&mut els, &els_blocks, else_branch),
+                ] {
+                    if !arm.returned && !arm.diverged {
+                        block_arms.push(BlockArm {
+                            lines: &mut arm.lines,
+                            blocks,
+                            jumps: ends_in_jump(body) == Some(true),
+                        });
+                    }
+                }
+                self.join_block_views(block_arms);
+                if surviving.is_none()
+                    && let Some((i, _)) = nt
+                {
                     // The arm that owns the block has to give it back, or the
                     // two arms leave different frames behind and there is
                     // nothing to join.
@@ -33277,8 +33632,8 @@ impl<'a> Body<'a> {
                 let pure_join = !states_own && ensures.iter().any(|e| !live_only(e));
                 let join = if pure_join {
                     let (t, opaque) = self.join_touched(&[then_branch, else_branch]);
-                    self.join_written =
-                        Some((self.join_changed(&t), (!opaque).then_some(t.through)));
+                    let moved = self.join_moved(self.join_changed(&t), &t);
+                    self.join_written = Some((moved, (!opaque).then_some(t.through)));
                     let j = self.frame_slprop(ensures, "an `if`", "    ");
                     self.join_written = None;
                     Some(j?)
@@ -34692,6 +35047,14 @@ impl<'a> Body<'a> {
             what
         ))
     }
+}
+
+/// The step from an allocated array's initialised view to its uninitialised one.
+fn unsome_block(pn: &str, tmp: &str, a: &ArrayBlock) -> String {
+    format!(
+        "array_unsomes {}_repr {} {} {}_alignof;",
+        pn, tmp, a.esize, pn
+    )
 }
 
 fn int_literal(tds: &Typedefs, n: &BigInt, ty: &Type) -> Result<String, String> {
@@ -38881,6 +39244,7 @@ fn emit_body(
         mut_lend: false,
         loop_mark: None,
         loop_storage: Vec::new(),
+        loop_maybes: Vec::new(),
         loop_first: None,
         first_plan: None,
         first_flags: Vec::new(),
