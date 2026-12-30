@@ -15012,6 +15012,11 @@ struct Touched {
     through: HashSet<String>,
     /// Set while the names met also go to `through`.
     reaching: bool,
+    /// The arguments of direct calls, with the callee and the position. An
+    /// array passed by decay has no `&` to make it `written`.
+    passed: Vec<(Rc<Ident>, usize, Rc<Expr>)>,
+    /// The arguments of calls through a function pointer.
+    passed_indirect: Vec<Rc<Expr>>,
     /// Whether the body calls through a function pointer.
     indirect_calls: bool,
     /// Whether the body has a `_ghost_stmt`, whose writes C does not make.
@@ -15128,6 +15133,35 @@ fn touch_reaching(e: &Expr, t: &mut Touched) {
     t.reaching = was;
 }
 
+/// The variables a pointer expression may take its address from.
+fn pointer_roots(e: &Expr, out: &mut Vec<String>) {
+    match &e.val {
+        ExprT::Var(v) => out.push(v.val.to_string()),
+        ExprT::VAttr(_, x)
+        | ExprT::Cast(x, _)
+        | ExprT::Member(x, _)
+        | ExprT::Index(x, _)
+        | ExprT::Ref(x)
+        | ExprT::Deref(x)
+        | ExprT::GhostSeq(_, x)
+        | ExprT::PreIncr(x)
+        | ExprT::PostIncr(x)
+        | ExprT::PreDecr(x)
+        | ExprT::PostDecr(x) => pointer_roots(x, out),
+        ExprT::BinOp(_, x, y) | ExprT::Cond(_, x, y) | ExprT::AssignExpr(x, y) => {
+            pointer_roots(x, out);
+            pointer_roots(y, out);
+        }
+        // A call may return a pointer into what it is handed.
+        ExprT::FnCall(_, args) | ExprT::FnPtrCall(_, args) => {
+            for a in args.iter() {
+                pointer_roots(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether `ss` declares a pointer, in any nested block.
 fn declares_pointer(tds: &Typedefs, ss: &Stmts) -> bool {
     ss.iter().any(|s| match &s.val {
@@ -15179,6 +15213,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         ExprT::FnCall(n, args) => {
             t.calls.insert(n.val.to_string());
             for (i, a) in args.iter().enumerate() {
+                t.passed.push((n.clone(), i, a.clone()));
                 if t.address_args
                     .as_ref()
                     .and_then(|m| m.get(&*n.val))
@@ -15198,6 +15233,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
             t.indirect_calls = true;
             touch_expr(f, t);
             for a in args.iter() {
+                t.passed_indirect.push(a.clone());
                 touch_expr(a, t);
             }
         }
@@ -15855,7 +15891,6 @@ fn mutable_globals(tds: &Typedefs, tu: &TranslationUnit) -> HashMap<String, Slot
                     },
                     init: true,
                     array: Some((format!("{}sz", esize), false)),
-                    array_value: None,
                     global: true,
                     union_arm: None,
                     filling: None,
@@ -15885,7 +15920,6 @@ fn mutable_globals(tds: &Typedefs, tu: &TranslationUnit) -> HashMap<String, Slot
                     fstar_ty: fty,
                     init: true,
                     array: None,
-                    array_value: None,
                     global: true,
                     union_arm: None,
                     filling: None,
@@ -16665,11 +16699,6 @@ pub fn emit_palow(
                     .map(|a| a.mode == ParamMode::Const)
                     .collect(),
                 plain_ptrs: fndecl.args.iter().map(|a| is_plain(&tds, &a.ty)).collect(),
-                const_args: fndecl
-                    .args
-                    .iter()
-                    .map(|a| a.mode == ParamMode::Const)
-                    .collect(),
                 arrayptr_args: fndecl
                     .args
                     .iter()
@@ -17415,9 +17444,6 @@ struct Slot {
     /// time. A global's are not, because static storage is zero-initialised
     /// before the program starts, so every element already holds a value.
     array: Option<(String, bool)>,
-    /// The exact sequence held by a fully initialised local array when the
-    /// emitter produced it as one constant write.
-    array_value: Option<String>,
     /// Set when the slot is a mutable global. Its storage outlives the
     /// function, so the ownership arrives in the contract and must not be
     /// allocated on entry or released on exit.
@@ -17739,9 +17765,6 @@ struct Callee {
     /// Which parameters are `_plain`, by position. A literal has no ownership
     /// to give, so its address may only be passed to one of these.
     plain_ptrs: Vec<bool>,
-    /// Which parameters are read-only borrows; array borrows have an explicit
-    /// permission witness before their erased value witness.
-    const_args: Vec<bool>,
     /// Which parameters are `_array`s, and so want a whole sequence's
     /// ownership rather than a single pointee's.
     arr_args: Vec<bool>,
@@ -18529,7 +18552,6 @@ impl<'a> Body<'a> {
                 fstar_ty: ety,
                 init: false,
                 array: Some((format!("{}sz", esize), true)),
-                array_value: None,
                 global: true,
                 union_arm: Some((un.to_string(), arm.val.to_string())),
                 holds_fn: BTreeMap::new(),
@@ -18557,7 +18579,6 @@ impl<'a> Body<'a> {
             fstar_ty: fty,
             init: false,
             array: None,
-            array_value: None,
             // The union's own storage is released by whoever owns it; this
             // slot only records what is in it.
             global: true,
@@ -18635,7 +18656,6 @@ impl<'a> Body<'a> {
                 fstar_ty: fty,
                 init: false,
                 array: None,
-                array_value: None,
                 global: true,
                 union_arm: None,
                 filling: None,
@@ -18693,7 +18713,6 @@ impl<'a> Body<'a> {
             fstar_ty: fty,
             init: false,
             array: None,
-            array_value: None,
             global: true,
             union_arm: None,
             filling: None,
@@ -19597,7 +19616,6 @@ impl<'a> Body<'a> {
             fstar_ty,
             init: true,
             array: None,
-            array_value: None,
             global: false,
             union_arm: None,
             filling: None,
@@ -21591,7 +21609,6 @@ impl<'a> Body<'a> {
             fstar_ty: fsty,
             init: false,
             array: None,
-            array_value: None,
             global: true,
             union_arm: None,
             filling: None,
@@ -22840,9 +22857,6 @@ impl<'a> Body<'a> {
         } else {
             format!("{}_repr", pn)
         };
-        if writing && let Some(s) = self.slots.iter_mut().find(|s| s.addr == arr) {
-            s.array_value = None;
-        }
         if writing && maybe {
             for b in self.blocks.iter_mut().filter(|b| b.tmp == arr && !b.freed) {
                 if let Some(a) = b.array.as_mut() {
@@ -25741,7 +25755,6 @@ impl<'a> Body<'a> {
         let outs = c.outs.clone();
         let consts = c.consts.clone();
         let plain_ptrs = c.plain_ptrs.clone();
-        let const_args = c.const_args.clone();
         let arr_args = c.arr_args.clone();
         let arr_elems = c.arr_elems.clone();
         let arrayptr_args = c.arrayptr_args.clone();
@@ -25795,7 +25808,6 @@ impl<'a> Body<'a> {
         }
         let (implicits, ghost_args) = (c.implicits.clone(), c.ghost_args.clone());
         let pure_ticks = c.pure_ticks.clone();
-        let params = c.params.clone();
         // The hint belongs to the statement's outermost call, which is entered
         // first; the calls in its arguments see none.
         let at_call = if self.at_call_live.as_deref() == Some(&*name.val) {
@@ -25851,7 +25863,6 @@ impl<'a> Body<'a> {
             ));
         }
         let mut out = format!("func_{}", name.val);
-        let mut implicit_args: Vec<(String, String)> = Vec::new();
         // Read scalar arguments before lending fields: `f(&s->a, s->n)`
         // must read `n` while the enclosing object is still whole. So must
         // a pointer field, `f(&s->a, s->p)`, unless it is passed to an `_out`
@@ -26230,7 +26241,6 @@ impl<'a> Body<'a> {
             // `void *` one) is the same bytes at the other type, converted
             // for the call and back after it -- before the lent suffix, if
             // any, rejoins its prefix.
-            let mut retyped = false;
             if let Some(from) = retype_from
                 && let Some(Some(to)) = arr_elems.get(i)
                 && from != *to
@@ -26246,28 +26256,12 @@ impl<'a> Body<'a> {
                         Some(at) => self.pending_close.insert(at, back),
                         None => self.pending_close.push(back),
                     }
-                    retyped = true;
                 } else {
                     return Err(format!(
                         "an array of {} passed for an array of {}",
                         from, to
                     ));
                 }
-            }
-            if arr_args.get(i) == Some(&true)
-                && let Some(slot) = self.slots.iter().find(|s| s.addr == v)
-                && let Some(value) = &slot.array_value
-            {
-                let pn = params.get(i).cloned().unwrap_or_default();
-                if const_args.get(i) == Some(&true) {
-                    implicit_args.push((format!("perm_{}", pn), "#1.0R".to_string()));
-                }
-                let v = if retyped {
-                    format!("#(hide (seq_map FStar.Int.Cast.int8_to_uint8 {}))", value)
-                } else {
-                    format!("#(hide {})", value)
-                };
-                implicit_args.push((format!("val_{}", pn), v));
             }
             arg_terms.push(v.clone());
             out += &format!(" {}", v);
@@ -26290,15 +26284,6 @@ impl<'a> Body<'a> {
         // array's. So each one is placed by name, with `#_` for the ones in
         // between that are left to inference.
         let mut imps: Vec<String> = vec!["#_".to_string(); implicits.len()];
-        for (b, a) in implicit_args {
-            let Some(k) = implicits.iter().position(|x| *x == b) else {
-                return Err(format!(
-                    "internal: `{}` has no implicit `{}` for an array argument",
-                    name.val, b
-                ));
-            };
-            imps[k] = a;
-        }
         if let Some(w) = witness {
             let n = ghost_args.len();
             for (i, g) in ghost_args.iter().enumerate() {
@@ -27098,7 +27083,6 @@ impl<'a> Body<'a> {
             term
         ));
         self.slots[i].array = Some((format!("{}sz", esize), false));
-        self.slots[i].array_value = Some(term);
         self.slots[i].fstar_ty = format!("(s: Seq.seq {} {{ Seq.length s == {} }})", ety, n);
         self.slots[i].init = true;
         Ok(())
@@ -27287,7 +27271,6 @@ impl<'a> Body<'a> {
                 fstar_ty: format!("(s: Seq.seq (option {}) {{ Seq.length s == {} }})", ety, n),
                 init: true,
                 array: Some((format!("{}sz", esize), true)),
-                array_value: None,
                 global: false,
                 union_arm: None,
                 filling: None,
@@ -27320,7 +27303,6 @@ impl<'a> Body<'a> {
                 .ok_or_else(|| format!("local `{}` has no F* type", name.val))?,
             init: false,
             array: None,
-            array_value: None,
             global: false,
             union_arm: None,
             filling: None,
@@ -29278,6 +29260,71 @@ impl<'a> Body<'a> {
         (t, opaque)
     }
 
+    /// The slots the arms of a join may write: those they store into by name,
+    /// and those they reach through a pointer or hand to a callee that may
+    /// write them. The value such a slot had before is not its value after.
+    fn join_changed(&self, t: &Touched) -> HashSet<String> {
+        let mut out = t.written.clone();
+        let mut roots: Vec<String> = t.through.iter().cloned().collect();
+        for (f, i, a) in &t.passed {
+            let param = self.env.lookup_fn(f).and_then(|d| d.args.get(*i));
+            let read_only = param.is_some_and(|p| {
+                p.mode == ParamMode::Const
+                    || is_plain(self.tds, &p.ty)
+                    || !matches!(peel(self.tds, &p.ty).val, TypeT::Pointer(..))
+            });
+            if !read_only {
+                pointer_roots(a, &mut roots);
+            }
+        }
+        for a in &t.passed_indirect {
+            pointer_roots(a, &mut roots);
+        }
+        let aggregate = |s: &Slot| {
+            s.array.is_some()
+                || self.env.local_type(&s.name).is_some_and(|ty| {
+                    matches!(
+                        peel(self.tds, &ty).val,
+                        TypeT::FixedArray(..)
+                            | TypeT::TypeRef(TypeRefKind::Struct(_) | TypeRefKind::Union(_))
+                    )
+                })
+        };
+        let mut anywhere = false;
+        for root in roots {
+            let n = self.array_alias(&root);
+            if let Some(place) = self.aliases.get(&n) {
+                let mut bases = Vec::new();
+                pointer_roots(place, &mut bases);
+                out.extend(bases);
+                continue;
+            }
+            let Some(s) = self.slots.iter().rev().find(|s| s.name == n) else {
+                // A pointer an arm declares may be to any of the locals.
+                anywhere |= t.declared.contains(&n);
+                continue;
+            };
+            if aggregate(s) {
+                out.insert(n);
+            } else if s.palow_ty == "ptr" && !self.blocks.iter().any(|b| b.var == n && !b.freed) {
+                match self.walk_owner(&n) {
+                    Some(Ok(o)) => {
+                        out.insert(o);
+                    }
+                    _ => anywhere = true,
+                }
+            }
+        }
+        if anywhere {
+            for s in &self.slots {
+                if aggregate(s) || self.addressed_locals.contains(&s.name) {
+                    out.insert(s.name.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// The same frame, written out as one slprop.
     fn frame_slprop(&mut self, clause: &Exprs, what: &str, indent: &str) -> Result<String, String> {
         let (binders, owns, props, _) = self.frame(clause, what, None)?;
@@ -30824,7 +30871,6 @@ impl<'a> Body<'a> {
                     ),
                     init: true,
                     array: Some((format!("{}sz", esize), true)),
-                    array_value: None,
                     global: false,
                     union_arm: None,
                     filling: None,
@@ -31190,7 +31236,7 @@ impl<'a> Body<'a> {
                         touch_stmts(&b.body, &mut t);
                     }
                     touch_stmts(default_branch, &mut t);
-                    self.join_written = Some((t.written, None));
+                    self.join_written = Some((self.join_changed(&t), None));
                 }
                 let join = self.frame_slprop(ensures, "a `switch`", "      ");
                 self.join_written = None;
@@ -31598,9 +31644,6 @@ impl<'a> Body<'a> {
                     } = self.whole_array_place(p)?;
                     if walk.is_some() {
                         return Err("a whole-array operation on a moved pointer".to_string());
-                    }
-                    if let Some(slot) = self.slots.iter_mut().find(|slot| slot.addr == arr) {
-                        slot.array_value = None;
                     }
                     if maybe {
                         for b in self.blocks.iter_mut().filter(|b| b.tmp == arr && !b.freed) {
@@ -32080,7 +32123,8 @@ impl<'a> Body<'a> {
                 let pure_join = !states_own && ensures.iter().any(|e| !live_only(e));
                 let join = if pure_join {
                     let (t, opaque) = self.join_touched(&[then_branch, else_branch]);
-                    self.join_written = Some((t.written, (!opaque).then_some(t.through)));
+                    self.join_written =
+                        Some((self.join_changed(&t), (!opaque).then_some(t.through)));
                     let j = self.frame_slprop(ensures, "an `if`", "    ");
                     self.join_written = None;
                     Some(j?)
@@ -32828,9 +32872,6 @@ impl<'a> Body<'a> {
                     s.holds_fn.clear();
                     s.holds_block.clear();
                 }
-                if s.array_value != o.array_value {
-                    s.array_value = None;
-                }
             }
         }
         self.slots = slots;
@@ -33398,7 +33439,6 @@ impl<'a> Body<'a> {
                 s.ended = Some(std::mem::take(&mut s.name));
                 s.addr.clear();
                 s.array = None;
-                s.array_value = None;
                 s.union_arm = None;
                 s.filling = None;
                 s.holds_fn.clear();
@@ -37794,7 +37834,6 @@ fn emit_body(
                     fstar_ty: fty,
                     init: false,
                     array: None,
-                    array_value: None,
                     // Not ours to release: the caller allocated it.
                     global: true,
                     union_arm: None,

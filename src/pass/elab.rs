@@ -559,6 +559,24 @@ impl<'a> Elaborator<'a> {
                     }
                 }
             }
+            // Clang checks the calls in C code, except those to a function
+            // declared without a prototype, but not the ones in annotations.
+            ExprT::FnCall(f, args)
+                if let Some(decl) = env.lookup_fn(f)
+                    && decl.args.len() != args.len() =>
+            {
+                self.report(
+                    format!(
+                        "wrong number of arguments to `{}`: expected {}, got {} \
+                         (a specification cannot pass variadic arguments)",
+                        f.val,
+                        decl.args.len(),
+                        args.len()
+                    ),
+                    &rval.loc,
+                );
+                rval.val = ExprT::Error(decl.ret_type.clone());
+            }
             ExprT::FnCall(f, args) => {
                 // Collect param types before elaborating args (to pass expected types)
                 let param_types: Option<Vec<_>> = env

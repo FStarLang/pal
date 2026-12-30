@@ -301,11 +301,33 @@ pub(crate) fn rename_expr_in_place(expr: &mut Expr, renames: &HashMap<Rc<str>, R
     }
 }
 
+/// `text` with the variable it is named after renamed, when raw Pulse spells
+/// out one of the names generated for a variable `x`: `var_x`, `val_x`,
+/// `var_x__arr` and so on (see "Annotating function arguments" in
+/// `doc/pal_surface_syntax.md`).
+fn rename_generated_name(text: &str, renames: &HashMap<Rc<str>, Rc<Ident>>) -> Option<Rc<str>> {
+    let (prefix, rest) = text.split_once('_')?;
+    if !["var", "val", "perm", "own", "loc", "inv"].contains(&prefix) {
+        return None;
+    }
+    let (name, suffix) = match rest.strip_suffix("__arr") {
+        Some(name) if !renames.contains_key(rest) => (name, "__arr"),
+        _ => (rest, ""),
+    };
+    let new_name = &renames.get(name)?.val;
+    Some(format!("{prefix}_{new_name}{suffix}").into())
+}
+
 pub(crate) fn rename_inline_pulse_in_place(
     code: &mut InlinePulseCode,
     renames: &HashMap<Rc<str>, Rc<Ident>>,
 ) {
+    let mut qualified = false;
     for token in &mut code.tokens {
+        let follows_dot = std::mem::replace(
+            &mut qualified,
+            matches!(token, InlinePulseToken::Verbatim(t) if t.text.val.ends_with('.')),
+        );
         match token {
             InlinePulseToken::RValueAntiquot { expr, .. }
             | InlinePulseToken::LValueAntiquot { expr, .. } => {
@@ -317,7 +339,12 @@ pub(crate) fn rename_inline_pulse_in_place(
             | InlinePulseToken::Declare { ty, .. } => {
                 rename_type_in_place(Rc::make_mut(ty), renames);
             }
-            InlinePulseToken::Verbatim(_) | InlinePulseToken::WitnessAntiquot(_) => {}
+            InlinePulseToken::Verbatim(t) => {
+                if !follows_dot && let Some(name) = rename_generated_name(&t.text.val, renames) {
+                    t.text.val = name;
+                }
+            }
+            InlinePulseToken::WitnessAntiquot(_) => {}
         }
     }
 }

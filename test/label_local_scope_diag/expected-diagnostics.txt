@@ -1,0 +1,6 @@
+# Expected translation diagnostic substrings
+cannot infer type of x: variable x not found
+`Func_scope_bad`: its body is not translated
+`Func_scope_code_bad`: its body is not translated: `x` is not in scope
+`Func_nested_scope_bad`: its body is not translated: `x` is not in scope
+`Func_nested_decl_bad`: its body is not translated: `x` is not in scope

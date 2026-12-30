@@ -353,14 +353,77 @@ public:
   // That changes what the program does, so it is refused. Reusing a name in
   // blocks that do not nest (two `for (int i = ...)` loops) is not shadowing:
   // the earlier object is gone by the time the later one is declared.
+  //
+  // Any other local that hides something -- a file-scope entity, or a local of
+  // a block around it -- gets a name of its own in `localNames`: later passes
+  // move code across the end of the inner scope (what follows an `if` into its
+  // arms), and follow pointers by the name of the object they point at.
+  // Clang resolves the names in C code. Annotations are resolved by PAL, so
+  // `specNames` records what the hidden names mean where each one stands.
   std::set<const VarDecl *> shadowingDecls;
-  // The names an accepted declaration hides. A scope-end marker is a name, so
-  // every declaration of such a name gets one: that is how a jump out of
-  // several of these scopes says which it leaves.
-  std::set<std::string> hiddenNames;
-  void rejectShadowing(const FunctionDecl *fn) {
+  struct LocalName {
+    std::string name;
+    // Declared by HandleDecl, with the translation unit's prefix.
+    bool isBlockObject;
+  };
+  using LocalNames = std::map<std::string, LocalName>;
+  std::unordered_map<const VarDecl *, std::string> localNames;
+  std::unordered_map<const Attr *, LocalNames> specNames;
+
+  static void collectFunctionRefs(const Stmt *s, std::set<std::string> &refs) {
+    if (!s)
+      return;
+    if (auto *dre = dyn_cast<DeclRefExpr>(s))
+      if (auto *fd = dyn_cast<FunctionDecl>(dre->getDecl());
+          fd && fd->getIdentifier())
+        refs.insert(fd->getName().str());
+    for (auto *child : s->children())
+      collectFunctionRefs(child, refs);
+  }
+
+  // Whether a local called `id` hides a file-scope entity that translated code
+  // can refer to by name. A system header's function that the body does not
+  // use is not one: `index` and `time` are common names for locals.
+  bool hidesFileScope(IdentifierInfo *id,
+                      const std::set<std::string> &functionRefs) {
+    auto name = id->getName().str();
+    if (functionRefs.count(name) || ctx.declares_name(toStr(name)))
+      return true;
+    for (auto *d : astCtx->getTranslationUnitDecl()->lookup(id)) {
+      if (isa<VarDecl, EnumConstantDecl>(d))
+        return true;
+      if (isa<FunctionDecl>(d) &&
+          !sm.isInSystemHeader(sm.getExpansionLoc(d->getLocation())))
+        return true;
+    }
+    return false;
+  }
+
+  // Annotations go through the preprocessor, so a name absent from its table
+  // is used by no C code and no annotation read so far.
+  std::string freshLocalName(const std::string &source,
+                             std::set<std::string> &taken) {
+    for (unsigned k = 2;; ++k) {
+      std::string name = source + "_" + std::to_string(k);
+      if (astCtx->Idents.find(name) == astCtx->Idents.end() &&
+          taken.insert(name).second)
+        return name;
+    }
+  }
+
+  void resolveShadowing(const FunctionDecl *fn) {
     shadowingDecls.clear();
-    hiddenNames.clear();
+    localNames.clear();
+    specNames.clear();
+    std::set<std::string> functionRefs, taken;
+    collectFunctionRefs(fn->getBody(), functionRefs);
+    // The renamed locals visible at the point of the walk.
+    LocalNames names;
+    auto recordAttrs = [&](const auto &attrs) {
+      if (!names.empty())
+        for (auto *attr : attrs)
+          specNames[attr] = names;
+    };
     std::vector<std::set<std::string>> scopes{{}};
     for (auto *p : fn->parameters())
       if (p->getIdentifier())
@@ -383,13 +446,23 @@ public:
                 (s == fn->getBody() ||
                  isa_and_nonnull<IfStmt, WhileStmt, DoStmt, ForStmt>(parent)));
           }
+          auto outerNames = names;
           if (auto *ds = dyn_cast<DeclStmt>(s)) {
             for (auto *d : ds->decls()) {
               auto *v = dyn_cast<VarDecl>(d);
-              if (!v || !v->getIdentifier() ||
-                  v->getStorageClass() == SC_Extern)
+              if (!v || !v->getIdentifier())
                 continue;
+              // The type comes before the point of declaration.
+              if (v->hasAttrs())
+                recordAttrs(v->getAttrs());
+              if (auto *vat = dyn_cast<VariableArrayType>(
+                      v->getType().IgnoreParens().getTypePtr()))
+                visit(vat->getSizeExpr(), s);
               std::string n = v->getName().str();
+              if (v->getStorageClass() == SC_Extern) {
+                names.erase(n);
+                continue;
+              }
               // In a kept scope the inner local ends with its C block, so
               // it may hide an enclosing local; a parameter stays refused,
               // since the emitter's parameter analyses go by name.
@@ -397,13 +470,35 @@ public:
               bool hides = false;
               for (size_t k = 1; k + 1 < scopes.size(); ++k)
                 hides |= scopes[k].count(n) > 0;
-              shadows |= hides && !kept.back();
-              if (shadows)
+              if (!kept.back())
+                shadows |= hides;
+              auto site = blockObjects.find(v->getCanonicalDecl());
+              if (shadows) {
                 shadowingDecls.insert(v);
-              else if (hides)
-                hiddenNames.insert(n);
+              } else if (hides ||
+                         hidesFileScope(v->getIdentifier(), functionRefs)) {
+                if (site != blockObjects.end()) {
+                  names[n] = {site->second, true};
+                } else {
+                  auto fresh = freshLocalName(n, taken);
+                  ctx.record_local_name(getRange(fn->getSourceRange()),
+                                        toStr(n), toStr(fresh));
+                  localNames[v] = fresh;
+                  names[n] = {fresh, false};
+                }
+              }
               scopes.back().insert(n);
+              visit(v->getInit(), s);
             }
+            return;
+          }
+          if (auto *as = dyn_cast<AttributedStmt>(s)) {
+            recordAttrs(as->getAttrs());
+            for (auto *attr : as->getAttrs())
+              rejectShadowingFlag(attr, scopes, functionRefs);
+          } else if (auto *ls = dyn_cast<LabelStmt>(s);
+                     ls && ls->getDecl()->hasAttrs()) {
+            recordAttrs(ls->getDecl()->getAttrs());
           }
           // An annotated `if` arm or loop body is an AttributedStmt around
           // the block; the block is still that statement's own list.
@@ -418,6 +513,7 @@ public:
           if (opens) {
             scopes.pop_back();
             kept.pop_back();
+            names = std::move(outerNames);
           }
         };
     visit(fn->getBody(), nullptr);
@@ -452,9 +548,11 @@ public:
   void declareInScope(const VarDecl *vd) {
     if (scopes.empty() || !currentFn)
       return;
-    if (hiddenNames.count(vd->getName().str()) ||
-        takesAddressOf(vd, currentFn->getBody()))
-      scopes.back().ends.push_back(vd->getName().str());
+    if (!takesAddressOf(vd, currentFn->getBody()))
+      return;
+    auto it = localNames.find(vd);
+    scopes.back().ends.push_back(it != localNames.end() ? it->second
+                                                        : vd->getName().str());
   }
 
   void pushScopeEnds(Vec<Rc<ir::Stmt>> &stmts, const Scope &scope,
@@ -474,6 +572,40 @@ public:
          !(inSwitch && isa<BreakStmt>(lastStmt(scope.stmt)))))
       return;
     pushScopeEnds(stmts, scope, getRange(scope.stmt->getSourceRange()));
+  }
+
+  // `_do_while_first(name)` and `_do_while_cond(name)` declare a flag that
+  // stays declared after the loop, so its name must not hide anything.
+  void rejectShadowingFlag(const Attr *attr,
+                           const std::vector<std::set<std::string>> &scopes,
+                           const std::set<std::string> &functionRefs) {
+    auto *ann = dyn_cast<AnnotateAttr>(attr);
+    if (!ann || ann->args_size() != 1 ||
+        (ann->getAnnotation() != "pal-do-while-first" &&
+         ann->getAnnotation() != "pal-do-while-cond"))
+      return;
+    auto *lit =
+        dyn_cast<StringLiteral>((*ann->args_begin())->IgnoreParenImpCasts());
+    if (!lit)
+      return;
+    auto name = lit->getString().str();
+    bool hides = hidesFileScope(&astCtx->Idents.get(name), functionRefs);
+    for (auto &scope : scopes)
+      hides |= scope.count(name) > 0;
+    if (hides)
+      ctx.report_diag(getRange(ann->getRange()), true,
+                      toStr("the do-while flag '" + name +
+                            "' has the name of another variable or function; "
+                            "rename it"));
+  }
+
+  // Tells the annotation parser what the hidden names mean in `attr`.
+  void enterSpec(const Attr *attr) {
+    ctx.clear_spec_names();
+    if (auto it = specNames.find(attr); it != specNames.end())
+      for (auto &[source, local] : it->second)
+        ctx.add_spec_name(toStr(source), toStr(local.name), local.isBlockObject,
+                          getRange(attr->getRange()));
   }
 
   // Where a statement expression used as an rvalue may put the statements
@@ -771,6 +903,8 @@ public:
       auto *canonical = vd->getCanonicalDecl();
       if (auto site = blockObjects.find(canonical); site != blockObjects.end())
         return ctx.mk_symbol_ident(toStr(site->second), true, std::move(loc));
+      if (auto local = localNames.find(vd); local != localNames.end())
+        return ctx.mk_ident(toStr(local->second), std::move(loc));
       internal = canonical->isFileVarDecl() && !vd->hasExternalFormalLinkage();
     }
     return ctx.mk_symbol_ident(toStr(d->getName()), internal, std::move(loc));
@@ -1331,8 +1465,9 @@ public:
             pred_ctr = v1->getZExtValue();
           }
           if (binding_ctr && pred_ctr) {
-            ty = mk_type_refine_value(std::move(loc), std::move(ty),
-                                      *binding_ctr, *pred_ctr, snippets);
+            enterSpec(ann);
+            ty = ctx.mk_type_refine_value(std::move(loc), std::move(ty),
+                                          *binding_ctr, *pred_ctr, snippets);
           }
         } else if (ann->getAnnotation() == "pal-plain" &&
                    ann->args_size() == 0) {
@@ -2632,10 +2767,13 @@ public:
         //
         // So does a `_ghost_stmt` or `_assert`, which clang sees no effect in,
         // except a lone `_ghost_stmt`, which runs where it stands.
-        if (auto ctr = ghostStmtCounter(bo->getLHS())) {
+        if (auto *ghost = ghostStmtAttr(bo->getLHS())) {
           NoHoist noHoist(&hoistTarget);
-          return ctx.mk_ghost_seq(loc.clone(), *ctr, snippets,
-                                  trRValue(bo->getRHS()));
+          auto value = trRValue(bo->getRHS());
+          enterSpec(ghost);
+          return ctx.mk_ghost_seq(loc.clone(),
+                                  *isUnaryAttrCounter(ghost, "pal-ghost-stmt"),
+                                  snippets, std::move(value));
         }
         if (!bo->getLHS()->HasSideEffects(*astCtx) &&
             !hasPalStatement(bo->getLHS())) {
@@ -4519,7 +4657,7 @@ public:
             stmts.push(mk_stmt_err(dloc.clone()));
             continue;
           }
-          auto id = ctx.mk_ident(toStr(vd->getName()), dloc.clone());
+          auto id = symbolIdent(vd, dloc.clone(), false);
           declareInScope(vd);
           auto qt = vd->getType();
           if (auto *vat =
@@ -4629,6 +4767,7 @@ public:
                 return rust::Unit();
               }
               if (auto ctr = isUnaryAttrCounter(a, "pal-ghost-stmt")) {
+                enterSpec(a);
                 stmts.push(
                     ctx.mk_ghost_stmt(loc.clone(), ctr.value(), snippets));
                 return rust::Unit();
@@ -4728,6 +4867,7 @@ public:
         ann && ann->args_size() == 1 && ann->getAnnotation() == name) {
       if (auto ctrVal = ann->args_begin()[0]->getIntegerConstantExpr(*astCtx)) {
         unsigned ctr = ctrVal->getZExtValue();
+        enterSpec(attr);
         return {ctx.parse_rvalue(getRange(attr->getRange()), ctr, snippets)};
       }
     }
@@ -4745,16 +4885,16 @@ public:
     return {};
   }
 
-  // The snippet of `_ghost_stmt(...)`, when `s` is one.
-  std::optional<unsigned> ghostStmtCounter(Stmt *s) {
+  // The annotation of `_ghost_stmt(...)`, when `s` is one.
+  const Attr *ghostStmtAttr(Stmt *s) {
     auto *se = dyn_cast<StmtExpr>(s);
     if (!se || se->getSubStmt()->size() != 1)
-      return {};
+      return nullptr;
     if (auto *attr = dyn_cast<AttributedStmt>(*se->getSubStmt()->body_begin()))
       for (auto a : attr->getAttrs())
-        if (auto ctr = isUnaryAttrCounter(a, "pal-ghost-stmt"))
-          return ctr;
-    return {};
+        if (isUnaryAttrCounter(a, "pal-ghost-stmt"))
+          return a;
+    return nullptr;
   }
 
   // Whether `s` contains a `_ghost_stmt` or an `_assert`.
@@ -4834,6 +4974,25 @@ public:
       auto builder = fnSignature(newC, getDeclName(old), false);
       builder.set_adopts_signature();
       ctx.add_fn_decl(std::move(builder));
+    }
+  }
+
+  // Calls drop variadic arguments, so a `_pure` variadic function would be a
+  // function of its named parameters alone, and calls that differ only in the
+  // rest would be equal. `fnSignature` leaves such a function impure.
+  void rejectVariadicPure(FunctionDecl *FD) {
+    if (!FD->isVariadic())
+      return;
+    for (auto *ann : FD->specific_attrs<AnnotateAttr>()) {
+      if (ann->isInherited() || ann->getAnnotation() != "pal-pure" ||
+          ann->args_size() != 0)
+        continue;
+      ctx.report_diag(
+          getRange(FD->getSourceRange()), true,
+          toStr("`" + FD->getNameAsString() +
+                "` is variadic and cannot be _pure: PAL does not model "
+                "variadic arguments, which its result may depend on"));
+      return;
     }
   }
 
@@ -4940,7 +5099,8 @@ public:
         builder.decreases(std::move(dec.value()));
       }
       if (auto ann = dyn_cast<AnnotateAttr>(attr);
-          ann && ann->getAnnotation() == "pal-pure" && ann->args_size() == 0) {
+          ann && ann->getAnnotation() == "pal-pure" && ann->args_size() == 0 &&
+          !FD->isVariadic()) {
         builder.set_pure();
       }
       if (auto ann = dyn_cast<AnnotateAttr>(attr);
@@ -5116,6 +5276,8 @@ public:
         }
       }
 
+      rejectVariadicPure(FD);
+
       if (auto *old = aliasTarget(FD)) {
         handleFnAlias(FD, old);
         return {};
@@ -5134,7 +5296,7 @@ public:
             hasAnnotation(FD, "pal-block-storage"))
           indexBlockObjects(FD->getBody(), FD, site);
         doCounter = doContCounter = switchCounter = 0;
-        rejectShadowing(FD);
+        resolveShadowing(FD);
         currentFn = FD;
         labelScopes.clear();
         std::vector<const Stmt *> path;

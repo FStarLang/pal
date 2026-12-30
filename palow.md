@@ -6680,7 +6680,8 @@ Limitations:
     comma operator hoists only its left side; its right side is a
     statement of its own. Arguments that are evaluated conditionally (in a
     `?:` arm or behind `&&`) are still refused. `test/variadic_args` covers
-    these.
+    these. `_pure` on a variadic function is refused (#666): with the
+    arguments dropped, calls that differ only in them would be equal.
 
 30. **Loops in functions with `_out` parameters** (#347). `loop_` used to
     refuse any loop in such a function. A single, non-struct `_out` is now

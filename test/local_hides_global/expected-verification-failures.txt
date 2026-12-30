@@ -1,0 +1,4 @@
+Func_arm_bad
+Func_pointer_bad
+Func_block_bad
+Func_param_bad
