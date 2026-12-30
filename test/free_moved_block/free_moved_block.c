@@ -101,3 +101,26 @@ void unchanged_by_calls(void)
     look(&b);
     free(b);
 }
+
+/* A loop that fills a block, with another local or another block around. */
+void refill_after_copy(void)
+{
+    int32_t *b = malloc(4 * sizeof(int32_t));
+    if (!b) return;
+    int32_t *c = b;
+    b = malloc(4 * sizeof(int32_t));
+    if (!b) { free(c); return; }
+    for (size_t i = 0; i < 4; i++) _invariant(i <= 4) { b[i] = 1; }
+    free(c);
+    free(b);
+}
+
+void fill_then_move(void)
+{
+    int32_t *b = malloc(4 * sizeof(int32_t));
+    if (!b) return;
+    for (size_t i = 0; i < 4; i++) _invariant(i <= 4) { b[i] = 1; }
+    int32_t *c = b;
+    b = NULL;
+    free(c);
+}

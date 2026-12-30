@@ -379,7 +379,7 @@ fn scan_stmt(deps: &mut HashSet<DeclName>, stmt: &Stmt) {
         }
         StmtT::Assert(v) => scan_expr(deps, v),
         StmtT::GhostStmt(code) => scan_inline_pulse_code(deps, code),
-        StmtT::Goto(_) => {}
+        StmtT::Goto(_) | StmtT::ScopeEnd(_) => {}
         StmtT::Label { ensures, .. } => {
             for e in &**ensures {
                 scan_expr(deps, e)

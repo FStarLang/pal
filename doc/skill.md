@@ -254,7 +254,8 @@ Naming conventions you will meet constantly:
 
 - **`var_X`** — a parameter `X`'s value (an F* value; pointers are `ptr`).
 - **`loc_X`** — the stack address of local `X`; the body reads it with
-  `T_read loc_X` into a fresh `tmpN_X`.
+  `T_read loc_X` into a fresh `tmpN_X`. Its ownership is gone once `X`'s C
+  block has ended.
 - **`val_X`** — the erased value behind pointer parameter `X` at entry;
   **`val_X'`** the one at exit. **`perm_X`** is the permission of a `const`
   parameter; **`own_X`** the `struct_T_own_spec` of what its pointers reach.
@@ -290,6 +291,8 @@ the field's plus a "hole"), the read or write, and an `unfocus_f`. Writing every
 field of fresh storage one by one (after `malloc`, or into an `_out` parameter)
 is tracked too: PAL scatters the uninitialised object, fills each field, and
 gathers it once the last one is written. You normally write none of these steps.
+Elements of a `malloc`ed *array* are not tracked by field: store the whole element
+first, or allocate with `calloc`.
 
 When you *do* take an object apart in your own ghost code, tell PAL with
 `$scattered(...)` / `$gathered(...)` / `$released(...)` (§5.1); otherwise the next access is
@@ -388,6 +391,10 @@ Key facts:
   `i` both become `inv_i`). So `_live(x)` is unnecessary (it is translated to
   `True`), and an `_invariant` usually only needs the *pure* facts:
   `_invariant(i <= n && acc == i * y)`.
+- **A loop that fills a `malloc`ed block** needs no clause for a later
+  `free(b)`. To pass the block to an `_array` parameter or return it, say which
+  cells are written: `_invariant(_forall(size_t j, j < k ==> b[j] == 0))`
+  (`test/heap_loop_fill`).
 - **Ownership PAL does not generate goes in an slprop invariant**:
   `_invariant(_inline_pulse(Helpers_X.loop_inv $(obj) $(i)))` — for example a
   helper predicate over an `_arrayptr` range, or your own struct invariant.
