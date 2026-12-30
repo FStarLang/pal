@@ -338,9 +338,81 @@ impl Default for TargetIntWidths {
     }
 }
 
+/// What an ordinary identifier declared in a function names, where a
+/// specification is written.
+#[derive(Debug, Clone)]
+pub enum BlockName {
+    Typedef(Rc<Type>),
+    /// A variable or function, which hides a file-scope typedef.
+    Object,
+    /// An enumerator, whose value specifications do not know.
+    Enumerator,
+}
+
+/// What a specification needs of the C program around it.
+#[derive(Debug, Default, Clone)]
+pub struct SpecContext {
+    pub widths: TargetIntWidths,
+    /// The struct, union and enum tags declared in the enclosing function and
+    /// visible at the specification. File-scope names are not listed: they
+    /// are resolved by name.
+    pub block_tags: HashMap<Rc<str>, Rc<Type>>,
+    /// Likewise, for ordinary identifiers.
+    pub block_names: HashMap<Rc<str>, BlockName>,
+}
+
+impl SpecContext {
+    /// The type `struct name` or `union name` denotes; an error if a block
+    /// declares that tag as another kind of type.
+    fn tag_type(&self, name: Rc<Ident>, mk: fn(Rc<Ident>) -> TypeRefKind) -> Result<TypeT, String> {
+        let plain = mk(name.clone());
+        match self.block_tags.get(&name.val).map(|t| &t.val) {
+            None => Ok(TypeT::TypeRef(plain)),
+            Some(TypeT::TypeRef(r))
+                if std::mem::discriminant(r) == std::mem::discriminant(&plain) =>
+            {
+                Ok(TypeT::TypeRef(r.clone()))
+            }
+            Some(_) => Err(format!(
+                "`{}` is the tag of a different kind of type here",
+                name.val
+            )),
+        }
+    }
+
+    /// Whether `name` is an ordinary identifier of the enclosing function that
+    /// is not a type.
+    fn hides_type(&self, name: &str) -> bool {
+        matches!(
+            self.block_names.get(name),
+            Some(BlockName::Object | BlockName::Enumerator)
+        )
+    }
+
+    fn typedef(&self, name: &str) -> Option<TypeT> {
+        match self.block_names.get(name) {
+            Some(BlockName::Typedef(ty)) => Some(ty.val.clone()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SnippetMap {
     pub snippets: HashMap<u32, InlineCode>,
+}
+
+impl SnippetMap {
+    /// Whether a specification may name `name`: only then does what it means
+    /// there matter. An `_inline_pulse` is a snippet of its own, so it counts
+    /// as naming everything.
+    pub fn may_mention(&self, idx: u32, name: &str) -> bool {
+        self.snippets.get(&idx).is_some_and(|code| {
+            code.tokens
+                .iter()
+                .any(|t| t.text.val.contains(name) || &*t.text.val == "_inline_pulse")
+        })
+    }
 }
 
 trait SourceInfoForTokens {
@@ -462,7 +534,7 @@ fn type_parser<
     SIFT: SourceInfoForTokens,
 >(
     sift: &'src SIFT,
-    target_widths: &'src TargetIntWidths,
+    spec_ctx: &'src SpecContext,
 ) -> impl Parser<'tokens, I, Rc<crate::ir::Type>, Extra<'tokens, 'src>> + Clone {
     // C integer type specifiers, in any order: `long unsigned int` and
     // `char unsigned` are as good as `unsigned long` and `unsigned char`.
@@ -476,7 +548,7 @@ fn type_parser<
     }
     .padded_by(ws());
 
-    let tw = *target_widths;
+    let tw = spec_ctx.widths;
     let integer_type = int_word
         .repeated()
         .at_least(1)
@@ -490,14 +562,39 @@ fn type_parser<
     let struct_type = select! { Token::Ident("struct") => () }
         .padded_by(ws())
         .ignore_then(ident.clone())
-        .map(|name| TypeT::TypeRef(TypeRefKind::Struct(name)));
+        .try_map(|name, span| {
+            spec_ctx
+                .tag_type(name, TypeRefKind::Struct)
+                .map_err(|m| Rich::custom(span, m))
+        });
 
     let union_type = select! { Token::Ident("union") => () }
         .padded_by(ws())
         .ignore_then(ident.clone())
-        .map(|name| TypeT::TypeRef(TypeRefKind::Union(name)));
+        .try_map(|name, span| {
+            spec_ctx
+                .tag_type(name, TypeRefKind::Union)
+                .map_err(|m| Rich::custom(span, m))
+        });
 
-    let base_type = choice((
+    // A typedef of the enclosing function. It may be named like a type known
+    // here by name, such as `size_t`, so it comes first.
+    let block_typedef = select! { Token::Ident(name) => name }
+        .try_map(|name, span| {
+            spec_ctx
+                .typedef(name)
+                .ok_or_else(|| Rich::custom(span, "expected a type"))
+        })
+        .padded_by(ws());
+    let hidden = select! { Token::Ident(name) if spec_ctx.hides_type(name) => name };
+    let not_a_type = hidden.try_map(|name, span| {
+        Err(Rich::custom(
+            span,
+            format!("`{name}` is a variable, function or enumerator here, not a type"),
+        ))
+    });
+
+    let file_type = choice((
         select! {
             Token::Ident("_slprop") => TypeT::SLProp,
             Token::Ident("_specint") => TypeT::SpecInt,
@@ -519,6 +616,12 @@ fn type_parser<
         ident
             .clone()
             .map(|name| TypeT::TypeRef(TypeRefKind::Typedef(name))),
+    ));
+
+    let base_type = choice((
+        block_typedef,
+        not_a_type,
+        hidden.not().ignore_then(file_type),
     ));
 
     // A qualifier says nothing about a value, which is all a specification
@@ -557,7 +660,7 @@ fn expr_parser<
 >(
     snip_map: &'src SnippetMap,
     sift: &'src SIFT,
-    target_widths: &'src TargetIntWidths,
+    spec_ctx: &'src SpecContext,
     diags: &'src RefCell<Diagnostics>,
 ) -> impl Parser<'tokens, I, Expr, Extra<'tokens, 'src>> + Clone {
     recursive(|expr| {
@@ -565,92 +668,14 @@ fn expr_parser<
 
         // let expression = assignment_expression;
 
-        // C integer type specifiers, in any order: `long unsigned int` and
-        // `char unsigned` are as good as `unsigned long` and `unsigned char`.
-        let int_word = select! {
-            Token::Ident("signed") => "signed",
-            Token::Ident("unsigned") => "unsigned",
-            Token::Ident("short") => "short",
-            Token::Ident("long") => "long",
-            Token::Ident("int") => "int",
-            Token::Ident("char") => "char",
-        }
-        .padded_by(ws());
-
-        let tw = *target_widths;
-        let integer_type = int_word
-            .repeated()
-            .at_least(1)
-            .collect::<Vec<&str>>()
-            .try_map(move |words, span| {
-                int_specifiers(&words, &tw).map_err(|m| Rich::custom(span, m))
-            });
-
+        let tw = spec_ctx.widths;
         let ident = select! { Token::Ident(ident) => ident }
             .map_with(|ident, e| {
                 Rc::<str>::from(ident).with_loc(sift.resolve_source_info(&e.span()))
             })
             .padded_by(ws());
 
-        let struct_type = select! { Token::Ident("struct") => () }
-            .padded_by(ws())
-            .ignore_then(ident.clone())
-            .map(|name| TypeT::TypeRef(TypeRefKind::Struct(name)));
-
-        let union_type = select! { Token::Ident("union") => () }
-            .padded_by(ws())
-            .ignore_then(ident.clone())
-            .map(|name| TypeT::TypeRef(TypeRefKind::Union(name)));
-
-        let base_type = choice((
-            select! {
-                Token::Ident("_slprop") => TypeT::SLProp,
-                Token::Ident("_specint") => TypeT::SpecInt,
-                Token::Ident("_specnat") => TypeT::SpecNat,
-                Token::Ident("void") => TypeT::Void,
-                Token::Ident("size_t") => TypeT::SizeT,
-                Token::Ident("float") => TypeT::Float { width: 32 },
-                Token::Ident("double") => TypeT::Float { width: 64 },
-            }
-            .padded_by(ws()),
-            select! {
-                Token::Ident("bool") => TypeT::Bool,
-                Token::Ident("_Bool") => TypeT::Bool,
-            }
-            .padded_by(ws()),
-            struct_type,
-            union_type,
-            integer_type,
-            ident
-                .clone()
-                .map(|name| TypeT::TypeRef(TypeRefKind::Typedef(name))),
-        ));
-
-        // As in `type_parser`: qualifiers are dropped.
-        let qualifier = select! {
-            Token::Ident("const") => (),
-            Token::Ident("volatile") => (),
-        }
-        .padded_by(ws());
-
-        let type_name = qualifier
-            .clone()
-            .repeated()
-            .ignore_then(base_type)
-            .then_ignore(qualifier.clone().repeated())
-            .map_with(|ty, e| ty.with_loc(sift.resolve_source_info(&e.span())))
-            .then(
-                punct(Punct::Star)
-                    .then_ignore(qualifier.repeated())
-                    .repeated()
-                    .collect::<Vec<_>>(),
-            )
-            .map_with(|(base_ty, stars), e| {
-                let loc = sift.resolve_source_info(&e.span());
-                stars.into_iter().fold(base_ty, |inner, _| {
-                    TypeT::Pointer(inner, PointerKind::Unknown).with_loc(loc.clone())
-                })
-            });
+        let type_name = type_parser(sift, spec_ctx);
 
         let inline_pulse = select! { Token::Ident("_inline_pulse") => () }
             .ignore_then(
@@ -669,7 +694,7 @@ fn expr_parser<
                             &fallback_loc,
                             snip,
                             snip_map,
-                            target_widths,
+                            spec_ctx,
                         );
                         Ok(Rc::new(code))
                     }
@@ -680,6 +705,29 @@ fn expr_parser<
 
         let identifier = ident.clone().map(|i| {
             let loc = i.loc.clone();
+            if let Some(BlockName::Enumerator) = spec_ctx.block_names.get(&i.val) {
+                let msg = format!(
+                    "a specification cannot name `{}`, an enumerator declared in a function; \
+                     declare it at file scope",
+                    i.val
+                );
+                // The parser may try the same tokens more than once.
+                let mut diags = diags.borrow_mut();
+                if !diags
+                    .diags
+                    .iter()
+                    .any(|d| d.msg == msg && d.loc == *loc.location())
+                {
+                    diags.report(Diagnostic {
+                        loc: loc.location().clone(),
+                        level: DiagnosticLevel::Error,
+                        msg,
+                    });
+                }
+                return ExprT::Error(TypeT::Error.with_loc(loc.clone()))
+                    .with_loc(loc)
+                    .into();
+            }
             ExprT::Var(i).with_loc(loc).into()
         });
 
@@ -1334,7 +1382,7 @@ pub fn parse_expr(
     fallback_loc: &Rc<SourceInfo>,
     code: &InlineCode,
     snippets: &SnippetMap,
-    target_widths: &TargetIntWidths,
+    spec_ctx: &SpecContext,
 ) -> Rc<crate::ir::Expr> {
     let RelexedTokens {
         tokens,
@@ -1345,11 +1393,10 @@ pub fn parse_expr(
         fallback: fallback_loc.clone(),
     };
     let diags_cell = RefCell::new(Diagnostics::empty());
-    let result =
-        expr_parser(snippets, &source_infos, target_widths, &diags_cell).parse(IterInput::new(
-            tokens.iter().map(Clone::clone),
-            (tokens.len()..tokens.len()).into(),
-        ));
+    let result = expr_parser(snippets, &source_infos, spec_ctx, &diags_cell).parse(IterInput::new(
+        tokens.iter().map(Clone::clone),
+        (tokens.len()..tokens.len()).into(),
+    ));
     let output = match result.output() {
         Some(output) => output.clone().to_rvalue(),
         None => {
@@ -1374,7 +1421,7 @@ fn parse_type_inner(
     diagnostics: &mut Diagnostics,
     fallback_loc: &Rc<SourceInfo>,
     code: &InlineCode,
-    target_widths: &TargetIntWidths,
+    spec_ctx: &SpecContext,
 ) -> Rc<crate::ir::Type> {
     let RelexedTokens {
         tokens,
@@ -1384,7 +1431,7 @@ fn parse_type_inner(
         source_infos,
         fallback: fallback_loc.clone(),
     };
-    let result = type_parser(&source_infos, target_widths).parse(IterInput::new(
+    let result = type_parser(&source_infos, spec_ctx).parse(IterInput::new(
         tokens.iter().map(Clone::clone),
         (tokens.len()..tokens.len()).into(),
     ));
@@ -1435,7 +1482,7 @@ pub fn parse_ghost_arg_binding(
     diagnostics: &mut Diagnostics,
     fallback_loc: &Rc<SourceInfo>,
     code: &InlineCode,
-    target_widths: &TargetIntWidths,
+    spec_ctx: &SpecContext,
 ) -> Option<(Rc<Ident>, Rc<Type>)> {
     let RelexedTokens {
         tokens,
@@ -1451,7 +1498,7 @@ pub fn parse_ghost_arg_binding(
             Rc::<str>::from(ident).with_loc(source_infos.resolve_source_info(&e.span()))
         })
         .padded_by(ws());
-    let binding_parser = type_parser(&source_infos, target_widths)
+    let binding_parser = type_parser(&source_infos, spec_ctx)
         .then(name)
         .map(|(ty, var_name)| (var_name, ty));
 
@@ -1481,6 +1528,7 @@ pub fn parse_refine_value_binding(
     diagnostics: &mut Diagnostics,
     fallback_loc: &Rc<SourceInfo>,
     code: &InlineCode,
+    spec_ctx: &SpecContext,
 ) -> Option<(Rc<Ident>, Rc<Type>)> {
     // Expect exactly two tokens: type_name and binding_name
     if code.tokens.len() == 2 {
@@ -1501,8 +1549,18 @@ pub fn parse_refine_value_binding(
         {
             let binding_name = name_tok.val.clone().with_loc(name_tok.loc.clone());
             let type_ident = type_tok.val.clone().with_loc(type_tok.loc.clone());
-            let binding_type =
-                TypeT::TypeRef(TypeRefKind::Typedef(type_ident)).with_loc(type_tok.loc.clone());
+            if spec_ctx.hides_type(type_str) {
+                diagnostics.diags.push(Diagnostic {
+                    loc: type_tok.loc.location().clone(),
+                    level: DiagnosticLevel::Error,
+                    msg: format!("in _refine_value: `{type_str}` is not a type here"),
+                });
+                return None;
+            }
+            let binding_type = spec_ctx
+                .typedef(type_str)
+                .unwrap_or(TypeT::TypeRef(TypeRefKind::Typedef(type_ident)))
+                .with_loc(type_tok.loc.clone());
             return Some((binding_name, binding_type));
         }
     }
@@ -1521,7 +1579,7 @@ pub fn parse_let_signature(
     fallback_loc: &Rc<SourceInfo>,
     code: &InlineCode,
     snippets: &SnippetMap,
-    target_widths: &TargetIntWidths,
+    spec_ctx: &SpecContext,
 ) -> Option<(Rc<Ident>, Rc<Type>, Vec<FnArg>, Exprs, Exprs)> {
     let RelexedTokens {
         tokens,
@@ -1534,7 +1592,7 @@ pub fn parse_let_signature(
 
     // Build the parser for the signature
     let diags_cell = RefCell::new(Diagnostics::empty());
-    let sig_parser = let_signature_parser(snippets, &source_infos, target_widths, &diags_cell);
+    let sig_parser = let_signature_parser(snippets, &source_infos, spec_ctx, &diags_cell);
 
     let result = sig_parser.parse(IterInput::new(
         tokens.iter().map(Clone::clone),
@@ -1568,11 +1626,11 @@ fn let_signature_parser<
 >(
     snippets: &'src SnippetMap,
     sift: &'src SIFT,
-    target_widths: &'src TargetIntWidths,
+    spec_ctx: &'src SpecContext,
     diags: &'src RefCell<Diagnostics>,
 ) -> impl Parser<'tokens, I, (Rc<Ident>, Rc<Type>, Vec<FnArg>, Exprs, Exprs), Extra<'tokens, 'src>>
 {
-    let ret_type = type_parser(sift, target_widths);
+    let ret_type = type_parser(sift, spec_ctx);
 
     let fn_name = select! { Token::Ident(ident) => ident }
         .map_with(|ident, e| {
@@ -1610,7 +1668,7 @@ fn let_signature_parser<
         .or_not()
         .then(nullable.or_not())
         .then(pointer_kind.or_not())
-        .then(type_parser(sift, target_widths))
+        .then(type_parser(sift, spec_ctx))
         .then(
             select! { Token::Ident(ident) => ident }
                 .map_with(|ident, e| {
@@ -1669,7 +1727,7 @@ fn let_signature_parser<
     }
     .padded_by(ws())
     .ignore_then(
-        expr_parser(snippets, sift, target_widths, diags)
+        expr_parser(snippets, sift, spec_ctx, diags)
             .map(|e| e.to_rvalue())
             .delimited_by(punct(Punct::LParen), punct(Punct::RParen)),
     );
@@ -1680,7 +1738,7 @@ fn let_signature_parser<
     }
     .padded_by(ws())
     .ignore_then(
-        expr_parser(snippets, sift, target_widths, diags)
+        expr_parser(snippets, sift, spec_ctx, diags)
             .map(|e| e.to_rvalue())
             .delimited_by(punct(Punct::LParen), punct(Punct::RParen)),
     );
@@ -1700,7 +1758,7 @@ pub fn process_inline_pulse(
     fallback_loc: &Rc<SourceInfo>,
     code: &InlineCode,
     snippets: &SnippetMap,
-    target_widths: &TargetIntWidths,
+    spec_ctx: &SpecContext,
 ) -> InlinePulseCode {
     // The top-level relex only classifies tokens to locate antiquotations;
     // verbatim Pulse tokens are emitted unchanged, so their lexer errors are
@@ -1984,13 +2042,7 @@ pub fn process_inline_pulse(
                 let inner_code = InlineCode {
                     tokens: code.tokens[body_span.start..body_span.end].to_vec(),
                 };
-                let expr = parse_expr(
-                    diagnostics,
-                    fallback_loc,
-                    &inner_code,
-                    snippets,
-                    target_widths,
-                );
+                let expr = parse_expr(diagnostics, fallback_loc, &inner_code, snippets, spec_ctx);
                 if is_lvalue {
                     InlinePulseToken::LValueAntiquot { before, expr }
                 } else {
@@ -2024,7 +2076,7 @@ pub fn process_inline_pulse(
                 let inner_code = InlineCode {
                     tokens: code.tokens[body_span.start..body_span.end].to_vec(),
                 };
-                let ty = parse_type_inner(diagnostics, fallback_loc, &inner_code, target_widths);
+                let ty = parse_type_inner(diagnostics, fallback_loc, &inner_code, spec_ctx);
                 InlinePulseToken::TypeAntiquot { before, ty }
             }
             RawToken::FieldAntiquot {
@@ -2048,7 +2100,7 @@ pub fn process_inline_pulse(
                         Rc::<str>::from(ident).with_loc(inner_sift.resolve_source_info(&e.span()))
                     })
                     .padded_by(ws());
-                let field_parser = type_parser(&inner_sift, target_widths)
+                let field_parser = type_parser(&inner_sift, spec_ctx)
                     .then_ignore(just(Token::Punct(Punct::ColonColon)))
                     .then(mk_ident);
                 let result = field_parser.parse(IterInput::new(
@@ -2087,12 +2139,11 @@ pub fn process_inline_pulse(
                     })
                     .padded_by(ws());
                 // Try parsing as type::field first, fall back to just type
-                let with_field_parser = type_parser(&inner_sift, target_widths)
+                let with_field_parser = type_parser(&inner_sift, spec_ctx)
                     .then_ignore(just(Token::Punct(Punct::ColonColon)))
                     .then(mk_ident)
                     .map(|(ty, f)| (ty, Some(f)));
-                let without_field_parser =
-                    type_parser(&inner_sift, target_widths).map(|ty| (ty, None));
+                let without_field_parser = type_parser(&inner_sift, spec_ctx).map(|ty| (ty, None));
                 let aux_parser = with_field_parser.or(without_field_parser);
                 let result = aux_parser.parse(IterInput::new(
                     inner_relexed.iter().map(Clone::clone),
@@ -2125,7 +2176,7 @@ pub fn process_inline_pulse(
                     source_infos: inner_si,
                     fallback: fallback_loc.clone(),
                 };
-                let decl_parser = type_parser(&inner_sift, target_widths).then(
+                let decl_parser = type_parser(&inner_sift, spec_ctx).then(
                     select! { Token::Ident(ident) => ident }
                         .map_with(|ident, e| {
                             Rc::<str>::from(ident)

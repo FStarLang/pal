@@ -574,6 +574,117 @@ public:
     pushScopeEnds(stmts, scope, getRange(scope.stmt->getSourceRange()));
   }
 
+  // The declarations of the function being translated that a specification in
+  // it may name, each with the end of its scope, or an invalid location if
+  // that is the whole function. A specification is a source snippet clang does
+  // not resolve, so its names are looked up here, by position: a tag or a
+  // typedef hides a file-scope one from its declaration to the end of its
+  // block, and so does a variable a typedef. A function declared in a block
+  // adds its own to those of the function around it.
+  struct ScopedDecl {
+    NamedDecl *decl;
+    SourceLocation end;
+  };
+  std::vector<ScopedDecl> scopedDecls;
+
+  void collectScopedDecls(const DeclContext *dc,
+                          const std::vector<SourceRange> &scopes) {
+    for (auto *d : dc->decls()) {
+      auto *nd = dyn_cast<NamedDecl>(d);
+      if (!nd || isa<FieldDecl, IndirectFieldDecl, LabelDecl>(nd))
+        continue;
+      if (nd->getIdentifier()) {
+        // The innermost scope around a declaration is the one that begins
+        // last.
+        auto loc = nd->getLocation();
+        const SourceRange *in = nullptr;
+        for (auto &s : scopes)
+          if (!sm.isBeforeInTranslationUnit(loc, s.getBegin()) &&
+              !sm.isBeforeInTranslationUnit(s.getEnd(), loc) &&
+              (!in ||
+               !sm.isBeforeInTranslationUnit(s.getBegin(), in->getBegin())))
+            in = &s;
+        scopedDecls.push_back({nd, in ? in->getEnd() : SourceLocation()});
+      }
+      // A tag or an enumerator declared inside a record belongs to the
+      // enclosing scope.
+      if (isa<RecordDecl, EnumDecl>(nd))
+        collectScopedDecls(cast<DeclContext>(nd), scopes);
+    }
+  }
+
+  void enterFunctionScope(const FunctionDecl *fn) {
+    std::vector<SourceRange> scopes;
+    std::function<void(const Stmt *, bool)> visit = [&](const Stmt *s,
+                                                        bool sub) {
+      if (!s)
+        return;
+      const Stmt *subs[2] = {};
+      if (auto *f = dyn_cast<ForStmt>(s))
+        subs[0] = f->getBody();
+      else if (auto *w = dyn_cast<WhileStmt>(s))
+        subs[0] = w->getBody();
+      else if (auto *d = dyn_cast<DoStmt>(s))
+        subs[0] = d->getBody();
+      else if (auto *w = dyn_cast<SwitchStmt>(s))
+        subs[0] = w->getBody();
+      else if (auto *i = dyn_cast<IfStmt>(s)) {
+        subs[0] = i->getThen();
+        subs[1] = i->getElse();
+      }
+      if (sub || subs[0] || isa<CompoundStmt>(s))
+        scopes.push_back(s->getSourceRange());
+      // Each substatement of a control statement is a block (C17 6.8.4p3,
+      // 6.8.5p5); its controlling expression is not.
+      for (auto *child : s->children())
+        visit(child, child == subs[0] || child == subs[1]);
+    };
+    if (fn->doesThisDeclarationHaveABody())
+      visit(fn->getBody(), false);
+    for (auto *p : fn->parameters())
+      if (p->getIdentifier())
+        scopedDecls.push_back({p, SourceLocation()});
+    collectScopedDecls(fn, scopes);
+  }
+
+  // Tells the specification parser what the names in the snippets `ctrs`,
+  // written at `loc`, mean there.
+  void setSpecScope(SourceLocation loc, std::initializer_list<unsigned> ctrs) {
+    std::map<std::pair<bool, std::string>, NamedDecl *> visible;
+    for (auto &[d, end] : scopedDecls) {
+      auto name = toStr(d->getName());
+      if (!sm.isBeforeInTranslationUnit(d->getLocation(), loc) ||
+          (end.isValid() && sm.isBeforeInTranslationUnit(end, loc)) ||
+          std::none_of(ctrs.begin(), ctrs.end(), [&](unsigned ctr) {
+            return snippets.may_mention(ctr, name);
+          }))
+        continue;
+      auto &slot = visible[{isa<TagDecl>(d), d->getName().str()}];
+      if (!slot ||
+          sm.isBeforeInTranslationUnit(slot->getLocation(), d->getLocation()))
+        slot = d;
+    }
+    // Translating a type may translate a record, and its specifications.
+    std::vector<std::pair<TypeDecl *, Rc<ir::Type>>> types;
+    for (auto &[key, d] : visible)
+      if (auto *td = dyn_cast<TypeDecl>(d))
+        types.emplace_back(
+            td, trQualType(typeForDecl(*astCtx, td), td->getSourceRange()));
+    ctx.clear_block_names();
+    for (auto &[td, ty] : types) {
+      if (isa<TagDecl>(td))
+        ctx.add_block_tag(toStr(td->getName()), std::move(ty));
+      else
+        ctx.add_block_typedef(toStr(td->getName()), std::move(ty));
+    }
+    for (auto &[key, d] : visible) {
+      if (isa<EnumConstantDecl>(d))
+        ctx.add_block_enumerator(toStr(d->getName()));
+      else if (!isa<TypeDecl>(d))
+        ctx.add_block_object(toStr(d->getName()));
+    }
+  }
+
   // `_do_while_first(name)` and `_do_while_cond(name)` declare a flag that
   // stays declared after the loop, so its name must not hide anything.
   void rejectShadowingFlag(const Attr *attr,
@@ -1122,6 +1233,10 @@ public:
       for (auto *D : decl->decls()) {
         if (auto *inner = dyn_cast<RecordDecl>(D)) {
           if (inner->isCompleteDefinition() && inner->getIdentifier()) {
+            if (inner->getDeclContext()->isFunctionOrMethod()) {
+              hoistLocalRecord(inner);
+              continue;
+            }
             auto innerLoc = getRange(inner->getSourceRange());
             auto innerName =
                 ctx.mk_ident(toStr(inner->getName()), innerLoc.clone());
@@ -1159,6 +1274,10 @@ public:
       for (auto *D : decl->decls()) {
         if (auto *inner = dyn_cast<RecordDecl>(D)) {
           if (inner->isCompleteDefinition() && inner->getIdentifier()) {
+            if (inner->getDeclContext()->isFunctionOrMethod()) {
+              hoistLocalRecord(inner);
+              continue;
+            }
             auto innerLoc = getRange(inner->getSourceRange());
             auto innerName =
                 ctx.mk_ident(toStr(inner->getName()), innerLoc.clone());
@@ -1306,6 +1425,11 @@ public:
       if (reportIgnoredUse(decl, range))
         return mk_type_err(std::move(loc));
       auto key = recordKey(decl);
+      // A function's own record that no declaration statement introduces:
+      // `sizeof(struct s { ... })`, or a parameter's type.
+      if (!structNames.count(key) && decl->getIdentifier() &&
+          decl->getDeclContext()->isFunctionOrMethod())
+        hoistLocalRecord(decl);
       Rc<ir::Ident> name;
       if (auto it = structNames.find(key); it != structNames.end()) {
         name = ctx.mk_ident(toStr(it->second), loc.clone());
@@ -1465,6 +1589,7 @@ public:
             pred_ctr = v1->getZExtValue();
           }
           if (binding_ctr && pred_ctr) {
+            setSpecScope(ann->getRange().getBegin(), {*binding_ctr, *pred_ctr});
             enterSpec(ann);
             ty = ctx.mk_type_refine_value(std::move(loc), std::move(ty),
                                           *binding_ctr, *pred_ctr, snippets);
@@ -2770,6 +2895,8 @@ public:
         if (auto *ghost = ghostStmtAttr(bo->getLHS())) {
           NoHoist noHoist(&hoistTarget);
           auto value = trRValue(bo->getRHS());
+          setSpecScope(bo->getLHS()->getBeginLoc(),
+                       {*isUnaryAttrCounter(ghost, "pal-ghost-stmt")});
           enterSpec(ghost);
           return ctx.mk_ghost_seq(loc.clone(),
                                   *isUnaryAttrCounter(ghost, "pal-ghost-stmt"),
@@ -4767,6 +4894,7 @@ public:
                 return rust::Unit();
               }
               if (auto ctr = isUnaryAttrCounter(a, "pal-ghost-stmt")) {
+                setSpecScope(stmt->getBeginLoc(), {*ctr});
                 enterSpec(a);
                 stmts.push(
                     ctx.mk_ghost_stmt(loc.clone(), ctr.value(), snippets));
@@ -4867,6 +4995,7 @@ public:
         ann && ann->args_size() == 1 && ann->getAnnotation() == name) {
       if (auto ctrVal = ann->args_begin()[0]->getIntegerConstantExpr(*astCtx)) {
         unsigned ctr = ctrVal->getZExtValue();
+        setSpecScope(attr->getRange().getBegin(), {ctr});
         enterSpec(attr);
         return {ctx.parse_rvalue(getRange(attr->getRange()), ctr, snippets)};
       }
@@ -4969,6 +5098,7 @@ public:
     if (!sig) {
       sig = old->getDefinition() ? old->getDefinition() : old;
     }
+    enterFunctionScope(sig);
     ctx.add_fn_decl(fnSignature(sig, getDeclName(FD), false));
     if (!oldC && newC) {
       auto builder = fnSignature(newC, getDeclName(old), false);
@@ -5112,6 +5242,7 @@ public:
         builder.set_total();
       }
       if (auto ctr = isUnaryAttrCounter(attr, "pal-ghost-arg")) {
+        setSpecScope(attr->getRange().getBegin(), {*ctr});
         ctx.parse_ghost_arg(builder, getRange(attr->getRange()), ctr.value(),
                             snippets);
       }
@@ -5120,6 +5251,16 @@ public:
   }
 
   rust::Unit HandleDecl(Decl *D) {
+    size_t outerDecls = scopedDecls.size();
+    ctx.clear_block_names();
+    if (auto *fn = dyn_cast<FunctionDecl>(D))
+      enterFunctionScope(fn);
+    handleDecl(D);
+    scopedDecls.resize(outerDecls);
+    return {};
+  }
+
+  rust::Unit handleDecl(Decl *D) {
     if (hasAnnotation(D, "pal-ignore")) {
       if (auto *fd = dyn_cast<FunctionDecl>(D);
           fd && fd->doesThisDeclarationHaveABody()) {

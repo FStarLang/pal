@@ -152,6 +152,7 @@ mod crate::ir {
 type SnippetMap {
     #heap_allocated;
     fn default() -> SnippetMap;
+    fn may_mention(&self, u32, &str) -> bool;
 }
 
 type TargetIntWidths {
@@ -198,6 +199,11 @@ mod crate::clang {
         fn get_define(&self, usize) -> &str;
 
         fn set_target_int_widths(&mut self, TargetIntWidths);
+        fn clear_block_names(&mut self);
+        fn add_block_tag(&mut self, &str, Rc<Type>);
+        fn add_block_typedef(&mut self, &str, Rc<Type>);
+        fn add_block_object(&mut self, &str);
+        fn add_block_enumerator(&mut self, &str);
         fn set_pointer_size(&mut self, u64);
         fn set_little_endian(&mut self, bool);
         fn set_max_align(&mut self, u64);

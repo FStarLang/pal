@@ -109,6 +109,10 @@ call. See `test/variadic_call/variadic_call.c`.
 
 ## Syntax for specifications
 
+### Names in specifications
+
+A specification names what C would name where it stands. In a function body, a struct or union tag, or a typedef, that a block declares hides a file-scope one from its declaration to the end of the block, in every annotation and in antiquotations; before the declaration, after the block, and in the function's own contract, the file-scope one is meant. Types a block declares can be named even if they hide nothing (`test/block_scope_spec_names`, `test/block_scope_spec_names_bad`). A block-scope variable, parameter or function hides a typedef too, so its name is then not a type. An enumerator declared in a function cannot be named in a specification; PAL reports it, so declare it at file scope (`test/block_scope_spec_names_diag`).
+
 ### Annotating function arguments
 For every function, PAL by default adds pre and post conditions for every argument: the precondition requires ownership of what the argument points at, and the postcondition returns it (with an existentially quantified new value). The default fits most cases; the annotations below override it. Pointers are `ptr`, and ownership is stated with the predicate generated for the pointee's type (`int32_t_pts_to`, `struct_s_pts_to`, `array_pts_to`, ...). For `T *x` the default is
 
@@ -488,7 +492,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position. Refused on a variadic function.
+- `_pure` — function has no effects; callable in spec position. Refused on a variadic function. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, `_refine_value`, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.
