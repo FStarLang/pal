@@ -1,12 +1,14 @@
 #include "generated.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Driver/Driver.h"
 #include "clang/Frontend/FrontendActions.h"
 #include "clang/Lex/MacroArgs.h"
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #ifdef _WIN32
@@ -2040,6 +2042,90 @@ public:
     return astCtx->getTypeSizeInChars(arr->getElementType()).getQuantity();
   }
 
+  // Whether a value of this type gives its receiver memory it may write.
+  bool carriesWritablePointer(QualType ty) {
+    if (auto *ptr = ty->getAs<PointerType>()) {
+      auto to = ptr->getPointeeType();
+      return !to.isConstQualified() && !to->isFunctionType();
+    }
+    if (auto *arr = astCtx->getAsArrayType(ty))
+      return carriesWritablePointer(arr->getElementType());
+    if (auto *rec = ty->getAsRecordDecl())
+      for (auto *f : rec->fields())
+        if (carriesWritablePointer(f->getType()))
+          return true;
+    return false;
+  }
+
+  static bool readsVariadicArguments(Stmt const *s) {
+    if (!s)
+      return false;
+    if (auto *c = dyn_cast<CallExpr>(s))
+      switch (c->getBuiltinCallee()) {
+      case Builtin::BI__builtin_va_start:
+      case Builtin::BI__builtin_c23_va_start:
+      case Builtin::BI__builtin_ms_va_start:
+      case Builtin::BI__va_start:
+        return true;
+      }
+    for (auto *child : s->children())
+      if (readsVariadicArguments(child))
+        return true;
+    return false;
+  }
+
+  // The index of the parameter of `fd` that is a `printf` format. The frontend
+  // may run without builtins, and then the library's own functions have no
+  // format attribute.
+  static std::optional<unsigned> printfFormatParam(FunctionDecl *fd) {
+    for (auto *attr : fd->specific_attrs<FormatAttr>())
+      if (attr->getType()->getName() == "printf")
+        return attr->getFormatIdx() - 1;
+    if (fd->getIdentifier() && fd->isExternC() && fd->getNumParams() > 0 &&
+        llvm::StringSwitch<bool>(fd->getName())
+            .Cases({"printf", "fprintf", "sprintf", "snprintf", "dprintf"},
+                   true)
+            .Default(false))
+      return fd->getNumParams() - 1;
+    return std::nullopt;
+  }
+
+  // Whether this call's `printf` format is a literal with no `%n`, the only
+  // conversion that writes through its argument.
+  static bool printfOnlyReads(FunctionDecl *fd, CallExpr *c) {
+    auto idx = printfFormatParam(fd);
+    if (!idx || *idx >= c->getNumArgs())
+      return false;
+    auto *lit =
+        dyn_cast<clang::StringLiteral>(c->getArg(*idx)->IgnoreParenCasts());
+    if (!lit || lit->getCharByteWidth() != 1)
+      return false;
+    auto fmt = lit->getString();
+    for (size_t i = 0; (i = fmt.find('%', i)) != StringRef::npos; ++i) {
+      i = fmt.find_first_not_of("-+ #'0123456789.*$hlLqjztwI", i + 1);
+      if (i == StringRef::npos)
+        break;
+      if (fmt[i] == 'n')
+        return false;
+    }
+    return true;
+  }
+
+  // Whether the function called may write through its variadic arguments
+  // without anything having said so. A contract is the author's word, and a
+  // body that never reads the arguments cannot.
+  bool mayWriteVariadic(FunctionDecl *fd, CallExpr *c) {
+    for (auto *decl : fd->redecls())
+      for (auto *attr : decl->specific_attrs<AnnotateAttr>())
+        if (attr->getAnnotation() == "pal-requires" ||
+            attr->getAnnotation() == "pal-ensures")
+          return false;
+    FunctionDecl const *def = nullptr;
+    if (fd->hasBody(def) && !readsVariadicArguments(def->getBody()))
+      return false;
+    return !printfOnlyReads(fd, c);
+  }
+
   // Whether an ignored variadic argument can be dropped without losing a
   // proof obligation: evaluating it must have no side effects, read no memory
   // other than non-volatile locals, and have no undefined behavior.
@@ -3214,6 +3300,21 @@ public:
         for (unsigned i = 0; i < c->getNumArgs(); ++i) {
           auto *arg = c->getArg(i);
           if (fd->isVariadic() && i >= fd->getNumParams()) {
+            if (carriesWritablePointer(arg->getType()) &&
+                !arg->isNullPointerConstant(
+                    *astCtx, Expr::NPC_ValueDependentIsNotNull) &&
+                !isa<clang::StringLiteral>(arg->IgnoreParenImpCasts()) &&
+                mayWriteVariadic(fd, c)) {
+              auto name = fd->getNameAsString();
+              reportUnsupported(
+                  arg->getSourceRange(), getRange(arg->getSourceRange()),
+                  "a variadic argument through which `",
+                  name + "` may write, since `" + name +
+                      "` has no contract; give it one (`_ensures(true)` if it "
+                      "writes nothing the caller can see), or cast the "
+                      "argument to a pointer to `const`");
+              continue;
+            }
             if (!canOmitVariadicArgument(arg) && !hoistedVarargs.count(arg)) {
               reportUnsupported(
                   arg->getSourceRange(), getRange(arg->getSourceRange()),
