@@ -19850,6 +19850,15 @@ struct Body<'a> {
     /// How many slots existed when the enclosing loop's body began. A `break`
     /// or `continue` past a slot allocated since then would skip its release.
     loop_mark: Option<usize>,
+    /// How many of `seeded` were there when the enclosing loop's body began:
+    /// the rest are put down wherever an iteration ends.
+    loop_seeds: usize,
+    /// Whether the enclosing loop states ownership of its own, which may speak
+    /// for the validity of a function pointer that outlives the body.
+    loop_stated: bool,
+    /// The same of the clause where the arms of an `if` meet, for the arm that
+    /// is translated next.
+    arm_stated: bool,
     /// Locals carried as storage, not initialized values, by this loop.
     loop_storage: Vec<usize>,
     /// The blocks this loop's invariant holds in the uninitialised view.
@@ -26656,7 +26665,9 @@ impl<'a> Body<'a> {
         let union_values = self.union_values.clone();
         let outer_in_cond = std::mem::replace(&mut self.in_cond, true);
         let notes = self.pointer_notes();
+        let seeds = self.seeded.len();
         let v = self.rvalue(e);
+        self.drop_seeded(seeds);
         // The arm may not run, so what it stores is not known after the join,
         // and neither is what it may have overwritten.
         self.restore_pointer_notes(notes);
@@ -32343,6 +32354,11 @@ impl<'a> Body<'a> {
         let flags_mark = self.loop_flags.len();
         self.loop_flags.extend(flag.clone());
         let was_mark = self.loop_mark.replace(self.slots.len());
+        let was_seeds = std::mem::replace(&mut self.loop_seeds, self.seeded.len());
+        let states_own = frame_clauses(self.tds, inv)
+            .iter()
+            .any(|e| is_slprop_clause(self.tds, e));
+        let was_stated = std::mem::replace(&mut self.loop_stated, states_own);
         let outer_storage = std::mem::replace(&mut self.loop_storage, storage);
         let entry_blocks: HashMap<String, (bool, bool, BTreeSet<u64>)> = self
             .blocks
@@ -32410,6 +32426,7 @@ impl<'a> Body<'a> {
             // would otherwise be asked to carry a local across an edge where C
             // says its lifetime has ended.
             let released = self.lines.len();
+            self.end_seeds(self.loop_seeds, mark, self.loop_stated);
             self.release_from(mark);
             // A body that always leaves has given its storage back at each
             // jump; the closing brace is not reached.
@@ -32460,6 +32477,8 @@ impl<'a> Body<'a> {
         self.ghost_loop = outer_ghost;
         self.loop_flags.truncate(flags_mark);
         self.loop_mark = was_mark;
+        self.loop_seeds = was_seeds;
+        self.loop_stated = was_stated;
         self.loop_storage = outer_storage;
         self.loop_maybes = outer_maybes;
         for b in &mut self.blocks {
@@ -34142,7 +34161,12 @@ impl<'a> Body<'a> {
             StmtT::Break | StmtT::Continue => {
                 let close = std::mem::take(&mut self.pending_close);
                 self.lines.extend(close);
-                self.release_from(self.loop_mark.unwrap_or(self.slots.len()));
+                let mark = self.loop_mark.unwrap_or(self.slots.len());
+                // The other paths still hold what this one puts down.
+                let seeded = self.seeded.clone();
+                self.end_seeds(self.loop_seeds, mark, self.loop_stated);
+                self.seeded = seeded;
+                self.release_from(mark);
                 self.forget_loop_storage()?;
                 self.restore_loop_blocks();
                 self.close_first();
@@ -34722,6 +34746,7 @@ impl<'a> Body<'a> {
                 }
                 let outer_checkpoints = self.checkpoint_overlay_writes;
                 self.checkpoint_overlay_writes |= source_contract.is_some();
+                self.arm_stated = states_own;
                 let then = self.branch(then_branch);
                 if pt.is_some() && pt_live_then {
                     self.unguarded.pop();
@@ -34746,6 +34771,7 @@ impl<'a> Body<'a> {
                 if let Some((p, _)) = pt.as_ref().filter(|_| !pt_live_then) {
                     self.unguarded.push(p.clone());
                 }
+                self.arm_stated = states_own;
                 let els = self.branch(else_branch);
                 self.checkpoint_overlay_writes = outer_checkpoints;
                 if pt.is_some() && !pt_live_then {
@@ -35861,6 +35887,7 @@ impl<'a> Body<'a> {
     /// *enclosing* slots it left initialised, which is what the two arms have
     /// to agree on.
     fn branch(&mut self, stmts: &Stmts) -> Result<BranchResult, String> {
+        let stated = std::mem::take(&mut self.arm_stated);
         let mark = self.slots.len();
         let outer_union_values = self.union_values.clone();
         // What the enclosing slots hold before the arm runs. An arm is one
@@ -35977,6 +36004,9 @@ impl<'a> Body<'a> {
             let returned = result?;
             if !returned && !diverged {
                 let released = self.lines.len();
+                if !leaves {
+                    self.end_seeds(outer_seeded.len(), mark, stated);
+                }
                 self.release_from(mark);
                 // The arm's locals are released inside a trailing `if`'s arms,
                 // so that it stays in tail position: Pulse checks each of its
@@ -36056,6 +36086,27 @@ impl<'a> Body<'a> {
         for (addr, pre, post, g) in self.seeded.split_off(mark) {
             self.lines
                 .push(Self::drop_line(&self.laundered, &g, &addr, &pre, &post));
+        }
+    }
+
+    /// Put down the validities seeded since `mark` where the scope they were
+    /// seeded in ends, whose locals are the slots from `locals` on. A call
+    /// through a pointer the scope leaves behind seeds its own. The exception
+    /// is one that the author's clause at the end of the scope, or the
+    /// function's contract, may want: that is not a local's.
+    fn end_seeds(&mut self, mark: usize, locals: usize, stated: bool) {
+        let dying: HashSet<String> = self.slots[locals..]
+            .iter()
+            .flat_map(|s| s.holds_fn.values().cloned())
+            .collect();
+        for seed in self.seeded.split_off(mark) {
+            let (addr, pre, post, g) = &seed;
+            if (stated || self.post_valid.contains(g)) && !dying.contains(g) {
+                self.seeded.push(seed);
+            } else {
+                self.lines
+                    .push(Self::drop_line(&self.laundered, g, addr, pre, post));
+            }
         }
     }
 
@@ -40731,6 +40782,9 @@ fn emit_body(
         const_lend: false,
         mut_lend: false,
         loop_mark: None,
+        loop_seeds: 0,
+        loop_stated: false,
+        arm_stated: false,
         loop_storage: Vec::new(),
         loop_maybes: Vec::new(),
         loop_first: None,
