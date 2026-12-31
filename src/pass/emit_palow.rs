@@ -17340,6 +17340,15 @@ pub fn emit_palow(
                     .iter()
                     .map(|a| a.mode == ParamMode::Const)
                     .collect(),
+                keeps: fndecl
+                    .args
+                    .iter()
+                    .map(|a| {
+                        a.name
+                            .as_ref()
+                            .is_some_and(|n| fndecl.ensures.iter().any(|e| keeps_pointee(e, n)))
+                    })
+                    .collect(),
                 arg_tys: fndecl.args.iter().map(|a| a.ty.clone()).collect(),
                 globals: grants
                     .get(&*fndecl.name.val)
@@ -18219,10 +18228,10 @@ struct Slot {
     /// dispatch table is exactly a struct whose fields are code pointers, so
     /// the record has to be per-field rather than per-slot.
     holds_fn: BTreeMap<String, String>,
-    /// Which allocated block a place is known to hold, keyed the same way.
-    /// A block's ownership is tracked under the name of the local the
-    /// allocation was bound to; storing that pointer somewhere else does not
-    /// move the ownership, it only gives the block a second way to be named.
+    /// Which allocated block a place is known to hold the start of, keyed the
+    /// same way, as the block's `tmp` (or `var_<p>`, for a block a parameter
+    /// `p` handed over). The local the allocation was bound to is such a place
+    /// like any other: C may move it, and then it names the block no longer.
     holds_block: BTreeMap<String, String>,
     /// The fields already written, while the slot holds a struct that is being
     /// built one field at a time. Empty means the slot is whole: either
@@ -18337,12 +18346,13 @@ struct FieldFocus {
 /// a stack slot -- with a `freeable` alongside it, which is what `free` spends.
 #[derive(Clone)]
 struct Block {
-    /// The C local holding the pointer.
+    /// The C local the allocation was stored in. Whether it still holds the
+    /// block is `Body::holds`'s to say.
     var: String,
-    /// The name the allocation was bound to. The local is not reassigned while
-    /// the block is tracked, so this names the same pointer the local holds,
-    /// and using it directly avoids a load whose result the frame would then
-    /// have to be re-stated in terms of.
+    /// The name the allocation was bound to: the start of the block, whatever
+    /// the local does. Using it directly for a place that holds the block
+    /// avoids a load whose result the frame would then have to be re-stated in
+    /// terms of.
     tmp: String,
     /// The pointee's Palow type name.
     pn: String,
@@ -18575,6 +18585,9 @@ struct Callee {
     /// Which parameters are read-only, by position. A literal may be shared
     /// directly with these instead of copied to writable stack storage.
     consts: Vec<bool>,
+    /// Which parameters' pointees a clause `*p == _old(*p)` says are left as
+    /// they were.
+    keeps: Vec<bool>,
     /// The parameters' types, by position.
     arg_tys: Vec<Rc<Type>>,
     /// The mutable globals whose ownership a call hands over.
@@ -20438,6 +20451,11 @@ impl<'a> Body<'a> {
             .push(format!("let loc_{} = {}_stack_alloc ();", name, pn));
         self.lines
             .push(format!("{}_write_uninit loc_{} var_{};", pn, name, name));
+        // A block the caller handed over is held here until this changes.
+        let mut holds_block = BTreeMap::new();
+        if self.freeables.contains_key(name) {
+            holds_block.insert(String::new(), format!("var_{}", name));
+        }
         self.slots.push(Slot {
             name: name.to_string(),
             addr: format!("loc_{}", name),
@@ -20449,7 +20467,7 @@ impl<'a> Body<'a> {
             union_arm: None,
             filling: None,
             holds_fn: BTreeMap::new(),
-            holds_block: BTreeMap::new(),
+            holds_block,
             scattered: BTreeSet::new(),
             ended: None,
         });
@@ -20529,12 +20547,12 @@ impl<'a> Body<'a> {
                     if self
                         .blocks
                         .iter()
-                        .any(|b| b.var == *v.val && b.checked && !b.freed) =>
+                        .any(|b| self.holds(&v.val, b) && b.checked && !b.freed) =>
                 {
                     let b = self
                         .blocks
                         .iter()
-                        .find(|b| b.var == *v.val && b.checked && !b.freed)
+                        .find(|b| self.holds(&v.val, b) && b.checked && !b.freed)
                         .unwrap();
                     Ok(b.tmp.clone())
                 }
@@ -20583,7 +20601,12 @@ impl<'a> Body<'a> {
                 // `malloc` may fail, so an allocation the source never tested
                 // is genuinely not owned. This is a real difference from the
                 // old model, whose allocator could not return null.
-                ExprT::Var(v) if self.blocks.iter().any(|b| b.var == *v.val && !b.freed) => {
+                ExprT::Var(v)
+                    if self
+                        .blocks
+                        .iter()
+                        .any(|b| self.holds(&v.val, b) && !b.freed) =>
+                {
                     Err(format!(
                         "a dereference of `{}`, whose allocation was not checked for null",
                         v.val
@@ -20870,12 +20893,12 @@ impl<'a> Body<'a> {
                     if self
                         .blocks
                         .iter()
-                        .any(|b| b.var == *v.val && b.checked && !b.freed) =>
+                        .any(|b| self.holds(&v.val, b) && b.checked && !b.freed) =>
                 {
                     Ok(self
                         .blocks
                         .iter()
-                        .find(|b| b.var == *v.val && b.checked && !b.freed)
+                        .find(|b| self.holds(&v.val, b) && b.checked && !b.freed)
                         .unwrap()
                         .tmp
                         .clone())
@@ -22703,10 +22726,17 @@ impl<'a> Body<'a> {
     /// The allocated array block an expression names, as an index into
     /// `blocks`.
     fn array_block(&self, e: &Expr) -> Option<usize> {
-        let v = self.array_alias(&self.block_name(e)?);
+        let at = match &strip_vattr(e).val {
+            ExprT::Var(v) => {
+                let v = self.array_alias(&v.val.to_string());
+                let slot = self.slots.iter().rev().find(|s| s.name == v)?;
+                slot.holds_block.get("").cloned()
+            }
+            _ => self.block_at(e),
+        }?;
         self.blocks
             .iter()
-            .position(|b| b.var == v && b.checked && !b.freed && b.array.is_some())
+            .position(|b| b.tmp == at && b.checked && !b.freed && b.array.is_some())
     }
 
     /// The element of an allocated array block a pointer expression points
@@ -22815,7 +22845,7 @@ impl<'a> Body<'a> {
         let v = self.array_alias(&v.val.to_string());
         self.blocks
             .iter()
-            .any(|b| b.var == v && b.checked && !b.freed && b.array.is_some())
+            .any(|b| self.holds(&v, b) && b.checked && !b.freed && b.array.is_some())
             || self.slots.iter().any(|s| s.name == v && s.array.is_some())
             || self.arrays.contains_key(&v)
             || self.walk_owner(&v).is_some()
@@ -23296,7 +23326,7 @@ impl<'a> Body<'a> {
         if self
             .blocks
             .iter()
-            .any(|b| b.var == *v.val && b.checked && !b.freed && b.array.is_some())
+            .any(|b| self.holds(&v.val, b) && b.checked && !b.freed && b.array.is_some())
         {
             return true;
         }
@@ -23337,7 +23367,7 @@ impl<'a> Body<'a> {
                 if let Some(b) = self
                     .blocks
                     .iter()
-                    .find(|b| b.var == v && b.checked && !b.freed && b.array.is_some())
+                    .find(|b| self.holds(&v, b) && b.checked && !b.freed && b.array.is_some())
                 {
                     // Once claimed into the initialised view -- handed to a
                     // callee that takes an ordinary or an `_out` array -- the
@@ -23472,11 +23502,11 @@ impl<'a> Body<'a> {
                 // the pointer copied an address and nothing else -- so the
                 // subscript is the same one it would have been through that
                 // name.
-                if let Some(n) = self.block_name(e)
+                if let Some(n) = self.block_at(e)
                     && let Some(b) = self
                         .blocks
                         .iter()
-                        .find(|b| b.var == n && b.checked && !b.freed && b.array.is_some())
+                        .find(|b| b.tmp == n && b.checked && !b.freed && b.array.is_some())
                 {
                     // Once claimed into the initialised view -- handed to a
                     // callee that takes an ordinary or an `_out` array -- the
@@ -24581,7 +24611,11 @@ impl<'a> Body<'a> {
         // would have to be brought into scope to state.
         if let ExprT::VAttr(VAttr::Length, inner) = &e.val {
             if let ExprT::Var(v) = &strip_vattr(inner).val {
-                if let Some(b) = self.blocks.iter().find(|b| b.var == *v.val && !b.freed) {
+                if let Some(b) = self
+                    .blocks
+                    .iter()
+                    .find(|b| self.holds(&v.val, b) && !b.freed)
+                {
                     if let Some(a) = &b.array {
                         return Ok(format!("(SizeT.v {})", a.n));
                     }
@@ -25158,7 +25192,10 @@ impl<'a> Body<'a> {
     /// may lead to.
     fn forget_exposed(&mut self, field: Option<&str>) {
         for s in &mut self.slots {
-            let open = s.global || self.escaped.contains(&s.name);
+            // An address computed from a pointer, `&p[0]`, is not one of `p`.
+            let open = s.global
+                || self.escaped.contains(&s.name)
+                    && (s.palow_ty != "ptr" || self.addressed_locals.contains(&s.name));
             s.retain_notes(|k| !(open || behind_pointer(k)) || !path_meets(k, field));
         }
     }
@@ -25196,8 +25233,12 @@ impl<'a> Body<'a> {
             if writes || container {
                 let mut w = self.written_place(&place);
                 if container && let Some((_, path)) = &mut w.at {
-                    path.clear();
-                    w.below = false;
+                    // The object a pointer points into is not the pointer.
+                    let object = path.rfind('*').map_or(0, |i| i + 1);
+                    if object > 0 || !w.through {
+                        path.truncate(object);
+                        w.below = false;
+                    }
                 }
                 self.forget_place(&w);
                 self.forget_other_names(&w, None);
@@ -25222,7 +25263,7 @@ impl<'a> Body<'a> {
             }
             return;
         };
-        let (tys, consts) = (c.arg_tys.clone(), c.consts.clone());
+        let (tys, consts, keeps) = (c.arg_tys.clone(), c.consts.clone(), c.keeps.clone());
         let container = c.reaches_container || c.spliced_own;
         // Ownership the contract words itself, or a global, may lead to an
         // object no argument does.
@@ -25231,7 +25272,7 @@ impl<'a> Body<'a> {
         }
         for (i, a) in args.iter().enumerate() {
             let ty = tys.get(i).cloned().or_else(|| self.ty_of(a).ok());
-            let read_only = consts.get(i) == Some(&true);
+            let read_only = consts.get(i) == Some(&true) || keeps.get(i) == Some(&true);
             self.forget_arg(a, ty.as_deref(), read_only, container);
         }
     }
@@ -25403,13 +25444,8 @@ impl<'a> Body<'a> {
     /// read out here rather than each field being a store of its own.
     fn block_notes(&self, rhs: &Expr) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        if let ExprT::Var(v) = &strip_casts(rhs).val
-            && self
-                .blocks
-                .iter()
-                .any(|b| b.var == *v.val && b.checked && !b.freed)
-        {
-            out.insert(String::new(), v.val.to_string());
+        if let Some(b) = self.block_at(rhs) {
+            out.insert(String::new(), b);
         }
         if let ExprT::StructInit(_, fields) = &strip_vattr(rhs).val {
             for (f, e) in fields.iter() {
@@ -25421,21 +25457,32 @@ impl<'a> Body<'a> {
         out
     }
 
-    /// The local an allocated block is tracked under, given a way of naming
-    /// it: the local itself, or a place this body stored that pointer into.
-    /// Storing a block's address somewhere does not move its ownership, it
-    /// only gives the block a second name.
-    fn block_name(&self, e: &Expr) -> Option<String> {
-        if let ExprT::Var(v) = &strip_vattr(e).val {
-            return Some(v.val.to_string());
+    /// The allocated block a pointer is known to hold the start of; see
+    /// `Slot::holds_block`.
+    fn block_at(&self, e: &Expr) -> Option<String> {
+        let (name, path) = self.place_path(strip_casts(e))?;
+        match self.slots.iter().rev().find(|s| s.name == name) {
+            Some(s) => s.holds_block.get(&path).cloned(),
+            // A parameter without storage is never written.
+            None => (path.is_empty() && self.freeables.contains_key(&name))
+                .then(|| format!("var_{}", name)),
         }
-        let (slot, path) = self.place_key(e)?;
-        let s = self.slots.iter().rev().find(|s| s.name == slot)?;
-        s.holds_block.get(&path).cloned()
     }
 
-    /// Record that a place now holds known functions' addresses.
-    fn note_fn_store(&mut self, lhs: &Expr, rhs: &Expr) {
+    /// Whether the local `v` is known to hold the start of this block.
+    fn holds(&self, v: &str, b: &Block) -> bool {
+        let slot = self.slots.iter().rev().find(|s| s.name == *v);
+        slot.and_then(|s| s.holds_block.get("")) == Some(&b.tmp)
+    }
+
+    /// Record that a place now holds known functions' addresses, or known
+    /// blocks'. The notes are the stored value's from before the store, which
+    /// may overwrite the place the value came from.
+    fn note_fn_store(
+        &mut self,
+        lhs: &Expr,
+        (notes, blocks): (BTreeMap<String, String>, BTreeMap<String, String>),
+    ) {
         let Some((slot, path)) = self.place_key(lhs) else {
             return;
         };
@@ -25444,8 +25491,6 @@ impl<'a> Body<'a> {
         // target is not known has to leave the note cleared rather than let
         // the old one stand -- keeping it would be the one way this could go
         // wrong.
-        let notes = self.fn_notes(rhs);
-        let blocks = self.block_notes(rhs);
         if let Some(i) = self.slots.iter().rposition(|s| s.name == slot) {
             for (k, g) in notes {
                 self.slots[i].holds_fn.insert(join_path(&path, &k), g);
@@ -25823,8 +25868,9 @@ impl<'a> Body<'a> {
                 let pn = palow_name(self.tds, &ty)
                     .ok_or_else(|| format!("an assignment to {}", describe(&ty)))?;
                 let v = self.rvalue(rhs)?;
+                let notes = (self.fn_notes(rhs), self.block_notes(rhs));
                 self.store(lhs, &pn, &v)?;
-                self.note_fn_store(lhs, rhs);
+                self.note_fn_store(lhs, notes);
                 Ok(v)
             }
             // Emitted where C evaluates it: in an arm of `&&`, `||` or `?:`,
@@ -27014,7 +27060,10 @@ impl<'a> Body<'a> {
         };
         let d = self.array_alias(&d.val.to_string());
         if !self.blocks.iter().any(|b| {
-            b.var == d && b.checked && !b.freed && b.array.as_ref().is_some_and(|a| !a.filled)
+            self.holds(&d, b)
+                && b.checked
+                && !b.freed
+                && b.array.as_ref().is_some_and(|a| !a.filled)
         }) {
             return Ok(None);
         }
@@ -27374,7 +27423,7 @@ impl<'a> Body<'a> {
                 && outs.get(i) != Some(&true)
                 && let ExprT::Var(v) = &strip_casts(a).val
                 && let Some(bi) = self.blocks.iter().position(|b| {
-                    b.var == *v.val.to_string()
+                    self.holds(&v.val, b)
                         && b.checked
                         && !b.freed
                         && b.array
@@ -28144,16 +28193,18 @@ impl<'a> Body<'a> {
     /// simply ownership the contract granted, and giving it away is what the
     /// call is for.
     fn give_away(&mut self, a: &Expr) -> Result<(), String> {
-        let target = self.unalias(a);
-        let Some(name) = lvalue_name(target.as_deref().unwrap_or(a)) else {
-            // Not a name: an ownership-carrying argument that is not an object
-            // this body can stop tracking, because it never started.
+        let Some(at) = self.block_at(a) else {
+            // An ownership-carrying argument that is not a block this body can
+            // stop tracking, because it never started.
             return Ok(());
         };
-        if self.freeables.contains_key(&name) && !self.consumed_freed.insert(name.clone()) {
+        if let Some(name) = at.strip_prefix("var_")
+            && self.freeables.contains_key(name)
+            && !self.consumed_freed.insert(name.to_string())
+        {
             return Err(format!("`{}`, already given up, passed on", name));
         }
-        if let Some(b) = self.blocks.iter_mut().find(|b| b.var == name && !b.freed) {
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.tmp == at && !b.freed) {
             b.freed = true;
         }
         Ok(())
@@ -28331,7 +28382,10 @@ impl<'a> Body<'a> {
         // there is nothing to give up going in; the call is what fills it,
         // which is the step the block has been waiting for.
         if let Some(v) = lvalue_name(strip_casts(a))
-            && let Some(i) = self.blocks.iter().rposition(|b| b.var == v && !b.freed)
+            && let Some(i) = self
+                .blocks
+                .iter()
+                .rposition(|b| self.holds(&v, b) && !b.freed)
             && self.blocks[i].checked
             && !self.blocks[i].init
         {
@@ -28754,7 +28808,7 @@ impl<'a> Body<'a> {
         } else {
             (rb.pn, true)
         };
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: v.to_string(),
@@ -28839,7 +28893,7 @@ impl<'a> Body<'a> {
         let n = self.rvalue(n)?;
         let tmp = self.fresh(&var.val);
         self.lines.push(format!("let {} = malloc {};", tmp, n));
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: tmp.clone(),
@@ -28942,7 +28996,7 @@ impl<'a> Body<'a> {
         let tmp = self.fresh(&var.val);
         self.lines
             .push(format!("let {} = {} {};", tmp, which, nbytes));
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: tmp.clone(),
@@ -29063,7 +29117,7 @@ impl<'a> Body<'a> {
         let tmp = self.fresh(&var.val);
         self.lines
             .push(format!("let {} = {} {};", tmp, which, nbytes));
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: tmp.clone(),
@@ -29114,7 +29168,7 @@ impl<'a> Body<'a> {
         let tmp = self.fresh(&var.val);
         self.lines
             .push(format!("let {} = {} {}_sizeof;", tmp, which, pn));
-        self.blocks.retain(|b| b.var != *var.val);
+        self.blocks.retain(|b| b.var != *var.val || !b.freed);
         self.blocks.push(Block {
             var: var.val.to_string(),
             tmp: tmp.clone(),
@@ -29163,7 +29217,7 @@ impl<'a> Body<'a> {
                     .blocks
                     .iter()
                     .position(|blk| match &strip_vattr(&cond).val {
-                        ExprT::Var(v) => blk.var == *v.val,
+                        ExprT::Var(v) => self.holds(&v.val, blk),
                         _ => false,
                     })?;
                 return if self.blocks[i].checked {
@@ -29187,7 +29241,7 @@ impl<'a> Body<'a> {
             ExprT::Var(v) => v.val.to_string(),
             _ => return None,
         };
-        let i = self.blocks.iter().position(|blk| blk.var == name)?;
+        let i = self.blocks.iter().position(|blk| self.holds(&name, blk))?;
         if self.blocks[i].checked {
             return None;
         }
@@ -29550,13 +29604,13 @@ impl<'a> Body<'a> {
     /// written is never named: `array_claim_all_somes` asks only that each
     /// one was.
     fn finish_flex(&mut self, e: &Expr) {
-        let Some(name) = self.block_name(e) else {
+        let Some(at) = self.block_at(e) else {
             return;
         };
         let Some(i) = self
             .blocks
             .iter()
-            .position(|b| b.var == name && b.checked && !b.freed && !b.init && b.flex.is_some())
+            .position(|b| b.tmp == at && b.checked && !b.freed && !b.init && b.flex.is_some())
         else {
             return;
         };
@@ -29620,16 +29674,16 @@ impl<'a> Body<'a> {
             self.lines.push(format!("free {};", tmp));
             return Ok(());
         }
-        let Some(name) = self.block_name(arg) else {
-            return Err("a `free` of something other than a local".to_string());
-        };
+        let held = self.block_at(arg);
         // A block the caller handed over: the `_allocated` refinement put a
         // `freeable` in the precondition and `_consumes` says it is not wanted
         // back, so this is the same three statements as below with the
         // parameter's own address in place of the block's.
-        if let Some(pn) = self.freeables.get(&name) {
+        if let Some(name) = held.as_deref().and_then(|b| b.strip_prefix("var_"))
+            && let Some(pn) = self.freeables.get(name)
+        {
             let pn = pn.clone();
-            if !self.consumed_freed.insert(name.clone()) {
+            if !self.consumed_freed.insert(name.to_string()) {
                 return Err(format!("a second `free` of `{}`", name));
             }
             self.lines.push(format!("{}_forget var_{};", pn, name));
@@ -29641,7 +29695,7 @@ impl<'a> Body<'a> {
         let found = self
             .blocks
             .iter()
-            .position(|b| b.var == name && b.checked && !b.freed);
+            .position(|b| held.as_ref() == Some(&b.tmp) && b.checked && !b.freed);
         // No allocation here holds it -- but a contract that spliced its own
         // ownership in can be holding both the extent and the `freeable`, in
         // words the emitter does not read. It cannot say how long the extent
@@ -29653,13 +29707,17 @@ impl<'a> Body<'a> {
             // the ownership `free` needs is the ownership the contract has,
             // and reassembling it is a ghost step the author writes, because
             // only the author knows what was handed out and has come back.
-            if self.in_pieces(arg) && !self.blocks.iter().any(|b| b.var == name) {
+            let name = lvalue_name(strip_casts(arg));
+            let granted = name.as_ref().is_some_and(|n| {
+                !self.freeables.contains_key(n) && !self.blocks.iter().any(|b| b.var == *n)
+            });
+            if granted && self.in_pieces(arg) {
                 let v = self.rvalue(arg)?;
                 self.lines.push(format!("free {};", v));
                 return Ok(());
             }
-            if self.spliced_own
-                && !self.blocks.iter().any(|b| b.var == name)
+            if granted
+                && self.spliced_own
                 && let Ok(ty) = self.ty_of(arg)
                 && let Some(pt) = pointee(self.tds, &ty)
                 && let Some(pn) = palow_name(self.tds, &pt)
@@ -29673,10 +29731,21 @@ impl<'a> Body<'a> {
                 self.lines.push(format!("free {};", v));
                 return Ok(());
             }
-            return Err(format!(
-                "a `free` of `{}`, which does not hold a checked block",
-                name
-            ));
+            return Err(match (held, name) {
+                (Some(_), Some(name)) => {
+                    format!(
+                        "a `free` of `{}`, which does not hold a checked block",
+                        name
+                    )
+                }
+                (Some(_), None) => {
+                    "a `free` of a pointer that does not hold a checked block".to_string()
+                }
+                (None, _) => format!(
+                    "a `free` of a pointer not known to hold the start of an allocated block{}",
+                    shown_at(strip_casts(arg))
+                ),
+            });
         };
         let (tmp, pn, init) = {
             let b = &self.blocks[i];
@@ -29750,6 +29819,10 @@ impl<'a> Body<'a> {
         // Whatever was known about the code pointers here is stale now; the
         // caller re-establishes it if the store was a decay.
         self.clear_fn_notes(lhs);
+        if self.blocks.iter().any(|b| b.tmp == value) {
+            let block = BTreeMap::from([(String::new(), value.to_string())]);
+            self.note_fn_store(lhs, (BTreeMap::new(), block));
+        }
         let initialising = self
             .place_path(lhs)
             .is_some_and(|key| self.asserted_uninit.remove(&key));
@@ -29838,7 +29911,7 @@ impl<'a> Body<'a> {
                 if let Some(i) = self
                     .blocks
                     .iter()
-                    .position(|b| b.var == *v.val && b.checked && !b.freed)
+                    .position(|b| self.holds(&v.val, b) && b.checked && !b.freed)
                 {
                     let op = if self.blocks[i].init {
                         "write"
@@ -30132,7 +30205,7 @@ impl<'a> Body<'a> {
             if let Some(b) = self
                 .blocks
                 .iter()
-                .find(|b| b.var == s.name && b.checked && !b.freed)
+                .find(|b| b.var == s.name && self.holds(&s.name, b) && b.checked && !b.freed)
                 && body_touches
                     .as_ref()
                     .is_some_and(|t| !t.rebound.contains_key(&s.name))
@@ -30246,12 +30319,12 @@ impl<'a> Body<'a> {
         }
         // A local holding an allocated block is a name for the block's
         // pointer, which is in scope outside the loop and does not change
-        // while the block is tracked. An invariant that talks about what the
+        // while the local holds the block. An invariant that talks about what the
         // block holds needs to say *which* block, and this is the name it
         // says it with -- without it `$(v)` in an author's clause would be a
         // parameter that does not exist.
         for b in &self.blocks {
-            if b.checked && !b.freed && !locals.contains_key(&b.var) {
+            if b.checked && !b.freed && self.holds(&b.var, b) && !locals.contains_key(&b.var) {
                 locals.insert(b.var.clone(), b.tmp.clone());
             }
         }
@@ -30692,7 +30765,9 @@ impl<'a> Body<'a> {
             };
             if aggregate(s) {
                 out.insert(n);
-            } else if s.palow_ty == "ptr" && !self.blocks.iter().any(|b| b.var == n && !b.freed) {
+            } else if s.palow_ty == "ptr"
+                && !self.blocks.iter().any(|b| self.holds(&n, b) && !b.freed)
+            {
                 match self.walk_owner(&n) {
                     Some(Ok(o)) => {
                         out.insert(o);
@@ -30776,7 +30851,7 @@ impl<'a> Body<'a> {
     fn block_names(&self, b: &Block) -> HashSet<String> {
         self.slots
             .iter()
-            .filter(|s| s.holds_block.get("").is_some_and(|v| *v == b.var))
+            .filter(|s| self.holds(&s.name, b))
             .map(|s| s.name.clone())
             .chain(std::iter::once(b.var.clone()))
             .chain(
@@ -30889,7 +30964,7 @@ impl<'a> Body<'a> {
                     || !self
                         .blocks
                         .iter()
-                        .any(|b| b.var == *n && b.checked && !b.freed)
+                        .any(|b| self.holds(n, b) && b.checked && !b.freed)
             })
             .collect()
     }
@@ -30934,7 +31009,12 @@ impl<'a> Body<'a> {
             text += &format!("{}\n", e.val);
         }
         for b in self.blocks.clone() {
-            if !b.checked || b.freed || stated.contains(&b.var) || mentions_ident(&text, &b.tmp) {
+            let named = self.holds(&b.var, &b);
+            if !b.checked
+                || b.freed
+                || named && stated.contains(&b.var)
+                || mentions_ident(&text, &b.tmp)
+            {
                 continue;
             }
             let changed = match (body, &self.join_written) {
@@ -31015,7 +31095,8 @@ impl<'a> Body<'a> {
             }
             // The name in a clause must mean this block, not a local that
             // shadows it or a pointer the body moves.
-            if self.slots.iter().filter(|s| s.name == b.var).count() == 1
+            if named
+                && self.slots.iter().filter(|s| s.name == b.var).count() == 1
                 && !pointees.contains_key(&b.var)
                 && body.is_none_or(|(t, _)| !t.rebound.contains_key(&b.var))
             {
@@ -32596,7 +32677,10 @@ impl<'a> Body<'a> {
                 self.lines
                     .push(format!("{}_write_uninit loc_{} {};", pn, name.val, v));
                 let held = self.fn_notes(init);
-                let blocks = self.block_notes(init);
+                let mut blocks = self.block_notes(init);
+                if self.blocks.iter().any(|b| b.tmp == v) {
+                    blocks.insert(String::new(), v);
+                }
                 let slot = self.slots.last_mut().unwrap();
                 slot.init = true;
                 slot.holds_fn = held;
@@ -32723,8 +32807,9 @@ impl<'a> Body<'a> {
                 if let ExprT::Var(n) = &strip_vattr(lhs).val {
                     self.take_block(n, Some(&ty), rhs, &v)?;
                 }
+                let notes = (self.fn_notes(rhs), self.block_notes(rhs));
                 self.store(lhs, &pn, &v)?;
-                self.note_fn_store(lhs, rhs);
+                self.note_fn_store(lhs, notes);
                 self.note_union_store(lhs, rhs);
                 Ok(())
             }
@@ -37748,6 +37833,22 @@ fn alias_map(
     }
     nullable.retain(|q| out.contains_key(q));
     (out, nullable)
+}
+
+/// Whether a postcondition is `*p == _old(*p)`.
+fn keeps_pointee(e: &Expr, p: &Ident) -> bool {
+    fn is_star(e: &Expr, p: &Ident) -> bool {
+        match &strip_casts(e).val {
+            ExprT::Deref(x) => lvalue_name(x).as_deref() == Some(&*p.val),
+            _ => false,
+        }
+    }
+    let ExprT::BinOp(BinOp::Eq, a, b) = &strip_casts(e).val else {
+        return false;
+    };
+    [(a, b), (b, a)].iter().any(|(now, old)| {
+        is_star(now, p) && matches!(&strip_casts(old).val, ExprT::Old(x) if is_star(x, p))
+    })
 }
 
 /// An expression with its virtual attributes and conversions removed. A

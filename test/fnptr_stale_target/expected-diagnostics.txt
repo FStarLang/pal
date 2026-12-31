@@ -5,4 +5,4 @@
 `Func_in_arm`: its body is not translated: a call through `fp`, whose target is not known here
 `Func_next_iteration`: its body is not translated: a call through `fp`, whose target is not known here
 `Func_no_iteration`: its body is not translated: a call through `fp`, whose target is not known here
-`Func_stale_block`: its body is not translated: a `free` of something other than a local
+`Func_stale_block`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `h.buf`
