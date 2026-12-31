@@ -47,6 +47,7 @@ use crate::ir::*;
 /// 4's problem, and unfolding them here would only change the wording of the
 /// skip message.
 /// One field of a struct the emitter generated a type for.
+#[derive(Clone)]
 struct StructField {
     /// The C field name.
     name: String,
@@ -69,6 +70,7 @@ struct StructField {
     inv: Option<String>,
 }
 
+#[derive(Clone)]
 struct FieldRefinement {
     parents: Vec<String>,
     container: String,
@@ -411,6 +413,7 @@ fn ctype_of_shape(shape: &FieldShape) -> Option<String> {
     }
 }
 
+#[derive(Clone)]
 enum FieldShape {
     One {
         pn: String,
@@ -1683,6 +1686,9 @@ struct Typedefs<'a> {
     /// predicate. Clauses are compared by address, so there is one of each.
     /// See [`Typedefs::value_clause`].
     value_clauses: RefCell<HashMap<*const Expr, Rc<Expr>>>,
+    /// See [`own_part_clauses`]. Keyed by `struct X` or `union X`, and one of
+    /// each for the same reason.
+    part_clauses: RefCell<HashMap<String, Option<Vec<Rc<Expr>>>>>,
 }
 
 impl<'a> Typedefs<'a> {
@@ -1760,6 +1766,7 @@ impl<'a> Typedefs<'a> {
             uses_address_spaces: tu.uses_address_spaces,
             files: RefCell::new(Vec::new()),
             value_clauses: RefCell::new(HashMap::new()),
+            part_clauses: RefCell::new(HashMap::new()),
             typedefs: m,
             structs: HashMap::new(),
             unions: HashMap::new(),
@@ -2660,6 +2667,297 @@ fn above_pointer(
         .collect()
 }
 
+/// Whether a clause about a value `this` of type `ty` asks about storage that
+/// a pointer in the value reaches: `this._length` for an `_array` pointer,
+/// `*this.p`, or the right to free it that `_allocated` is. `fields` are the struct's, when the value is one of them. Such a
+/// clause has nothing to be about where that storage is not owned.
+fn reads_storage(tds: &Typedefs, ty: &Type, fields: &[StructField], p: &Expr) -> bool {
+    fn type_of(tds: &Typedefs, ty: &Type, fields: &[StructField], e: &Expr) -> Option<Type> {
+        let field = |fs: &[StructField], n: &str| {
+            let f = fs.iter().find(|f| f.name == n)?;
+            Some((*f.ty).clone())
+        };
+        match &e.val {
+            ExprT::Var(v) if &*v.val == "this" => Some(ty.clone()),
+            ExprT::Var(v) => field(fields, &v.val),
+            ExprT::Cast(x, _) => type_of(tds, ty, fields, x),
+            ExprT::Member(x, m) => match &peel(tds, &type_of(tds, ty, fields, x)?).val {
+                TypeT::TypeRef(TypeRefKind::Struct(n)) => {
+                    field(&tds.structs.get(&*n.val)?.fields, &m.val)
+                }
+                TypeT::TypeRef(TypeRefKind::Union(n)) => {
+                    let ms = &tds.unions.get(&*n.val)?.members;
+                    let f = ms.iter().find(|f| f.name == *m.val)?;
+                    Some((*f.ty).clone())
+                }
+                _ => None,
+            },
+            ExprT::Index(x, _) => match &peel(tds, &type_of(tds, ty, fields, x)?).val {
+                TypeT::FixedArray(t, _) => Some((**t).clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let go = |e: &Expr| reads_storage(tds, ty, fields, e);
+    match &p.val {
+        ExprT::VAttr(VAttr::Length, x) | ExprT::Index(x, _) | ExprT::Deref(x)
+            if type_of(tds, ty, fields, x)
+                .is_some_and(|t| matches!(peel(tds, &t).val, TypeT::Pointer(..))) =>
+        {
+            true
+        }
+        ExprT::Forall(.., b) | ExprT::Exists(.., b) => go(b),
+        ExprT::InlinePulse(code, _) => {
+            let frees = is_allocated(code);
+            code.tokens.iter().any(|t| match t {
+                InlinePulseToken::RValueAntiquot { expr, .. } if frees => {
+                    type_of(tds, ty, fields, expr)
+                        .is_some_and(|t| matches!(peel(tds, &t).val, TypeT::Pointer(..)))
+                        || go(expr)
+                }
+                InlinePulseToken::RValueAntiquot { expr, .. }
+                | InlinePulseToken::LValueAntiquot { expr, .. } => go(expr),
+                _ => false,
+            })
+        }
+        _ => expr_operands(p).into_iter().any(|e| go(e)),
+    }
+}
+
+/// The conjuncts of the clauses `ps` about a value `this` of type `ty` that
+/// say something where nothing the value points at is owned.
+fn bare_clauses(
+    tds: &Typedefs,
+    ty: &Type,
+    fields: &[StructField],
+    ps: &[Rc<Expr>],
+) -> Vec<Rc<Expr>> {
+    let mut out = Vec::new();
+    for p in ps {
+        let (mut own, mut props) = (Vec::new(), Vec::new());
+        split_refine(tds, p, &mut own, &mut props);
+        own.extend(props);
+        let all = own.len();
+        own.retain(|c| !reads_storage(tds, ty, fields, c));
+        // Clauses are compared by address, so one that is kept whole is `p`.
+        if own.len() == all {
+            out.push(p.clone());
+        } else {
+            out.extend(own.into_iter().map(|c| Rc::new(c.clone())));
+        }
+    }
+    out
+}
+
+fn this_at(loc: &Rc<SourceInfo>) -> Rc<Expr> {
+    ExprT::Var(Rc::<str>::from("this").with_loc(loc.clone())).with_loc(loc.clone())
+}
+
+/// Everything the type `ty` says of the value `at`, as propositions about it:
+/// the clauses on the type, those of the struct it names, of that struct's
+/// fields, and `part_clauses`. `siblings` are the fields of the struct `at` is
+/// a field of. `None` if one of them cannot be written that way.
+fn whole_clauses(
+    tds: &Typedefs,
+    ty: &Type,
+    at: &Rc<Expr>,
+    siblings: &[(StructField, Rc<Expr>)],
+    depth: usize,
+) -> Option<Vec<Rc<Expr>>> {
+    if is_plain(tds, ty) || is_plain_chain(ty) {
+        return Some(Vec::new());
+    }
+    let fields: Vec<StructField> = siblings.iter().map(|(f, _)| f.clone()).collect();
+    let mut subst: HashMap<String, Rc<Expr>> = siblings
+        .iter()
+        .map(|(f, e)| (f.name.clone(), e.clone()))
+        .collect();
+    subst.insert("this".to_string(), at.clone());
+    let mut out = Vec::new();
+    let mut state = |ps: Vec<Rc<Expr>>, subst: &HashMap<String, Rc<Expr>>| {
+        for p in &ps {
+            let (mut own, mut props) = (Vec::new(), Vec::new());
+            split_refine(tds, p, &mut own, &mut props);
+            if !own.is_empty() {
+                return None;
+            }
+            for p in props {
+                out.push(subst_clause(&Rc::new(p.clone()), subst)?);
+            }
+        }
+        Some(())
+    };
+    let ps = tds.clauses_of(field_refinements(tds, ty).ok()?);
+    state(bare_clauses(tds, ty, &fields, &ps), &subst)?;
+    let TypeT::TypeRef(TypeRefKind::Struct(n)) = &peel(tds, ty).val else {
+        out.extend(part_clauses(tds, ty, at, depth)?);
+        return Some(out);
+    };
+    if let Some(r) = tds.refined_structs.get(&*n.val) {
+        let mut decl = tds.clauses_of(refinements(tds, r).ok()?);
+        decl.retain(|p| !ps.iter().any(|q| Rc::ptr_eq(p, q)));
+        state(
+            bare_clauses(tds, ty, &[], &decl),
+            &HashMap::from([("this".to_string(), at.clone())]),
+        )?;
+    }
+    let si = tds.structs.get(&*n.val)?;
+    let members: Vec<(StructField, Rc<Expr>)> = si
+        .fields
+        .iter()
+        .map(|f| {
+            let name = Rc::<str>::from(f.name.as_str()).with_loc(at.loc.clone());
+            let e = ExprT::Member(at.clone(), name).with_loc(at.loc.clone());
+            (f.clone(), e)
+        })
+        .collect();
+    for (f, e) in &members {
+        if let Some(t) = flex_elem(tds, &f.ty) {
+            if part_unstated(tds, &t, String::new()).is_some() {
+                return None;
+            }
+            continue;
+        }
+        // The record type already says what is on a field with an `inv`.
+        out.extend(if f.inv.is_some() && !embedded_field(tds, &f.ty) {
+            part_clauses(tds, &f.ty, e, depth)?
+        } else {
+            whole_clauses(tds, &f.ty, e, &members, depth)?
+        });
+    }
+    Some(out)
+}
+
+/// What the types of the elements of an array and of the members of a union
+/// say, for the array or union `at` of type `ty`: a `_forall` over the
+/// elements, and an implication from the member being the active one. Empty for
+/// any other type. `None` if one of them cannot be written that way.
+fn part_clauses(tds: &Typedefs, ty: &Type, at: &Rc<Expr>, depth: usize) -> Option<Vec<Rc<Expr>>> {
+    let loc = &at.loc;
+    let int = |n: u64| {
+        let t = TypeT::SpecInt.with_loc(loc.clone());
+        ExprT::IntLit(Rc::new(BigInt::from(n)), t).with_loc(loc.clone())
+    };
+    let op = |o, a: Rc<Expr>, b: Rc<Expr>| -> Rc<Expr> {
+        let loc = b.loc.clone();
+        ExprT::BinOp(o, a, b).with_loc(loc)
+    };
+    match &peel(tds, ty).val {
+        TypeT::FixedArray(t, n) => {
+            let i = Rc::<str>::from(format!("elem{}", depth)).with_loc(loc.clone());
+            let iv: Rc<Expr> = ExprT::Var(i.clone()).with_loc(loc.clone());
+            // The rows of a multidimensional array are one flat sequence, and
+            // `a[0][k]` is element `k` of it for every `k` there is. A clause
+            // on a row itself has no such spelling.
+            let (mut t, mut n, mut row) = (t, *n, at.clone());
+            while let TypeT::FixedArray(u, m) = &peel(tds, t).val {
+                if is_plain(tds, t) || is_plain_chain(t) {
+                    return Some(Vec::new());
+                }
+                if !tds.clauses_of(field_refinements(tds, t).ok()?).is_empty() {
+                    return None;
+                }
+                row = ExprT::Index(row, int(0)).with_loc(loc.clone());
+                (t, n) = (u, n * m);
+            }
+            let e = ExprT::Index(row, iv.clone()).with_loc(loc.clone());
+            let bounds = op(
+                BinOp::LogAnd,
+                op(BinOp::LEq, int(0), iv.clone()),
+                op(BinOp::Lt, iv, int(n)),
+            );
+            let mut out = Vec::new();
+            for p in whole_clauses(tds, t, &e, &[], depth + 1)? {
+                let loc = p.loc.clone();
+                let t = TypeT::SpecInt.with_loc(loc.clone());
+                let body = op(BinOp::Implies, bounds.clone(), p);
+                out.push(ExprT::Forall(i.clone(), t, Vec::new(), body).with_loc(loc));
+            }
+            Some(out)
+        }
+        TypeT::TypeRef(TypeRefKind::Union(n)) => {
+            let Some(ui) = tds.unions.get(&*n.val) else {
+                return Some(Vec::new());
+            };
+            let mut out = Vec::new();
+            for m in &ui.members {
+                let name = Rc::<str>::from(m.name.as_str()).with_loc(loc.clone());
+                let e = ExprT::Member(at.clone(), name.clone()).with_loc(loc.clone());
+                let of = whole_clauses(tds, &m.ty, &e, &[], depth)?;
+                // The members of an `_overlay` union are all views of the same
+                // bytes, none of them the active one.
+                if !of.is_empty() && ui.overlay {
+                    return None;
+                }
+                let active: Rc<Expr> =
+                    ExprT::VAttr(VAttr::Active(name), at.clone()).with_loc(loc.clone());
+                out.extend(
+                    of.into_iter()
+                        .map(|p| op(BinOp::Implies, active.clone(), p)),
+                );
+            }
+            Some(out)
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// `part_clauses` of the union `this` of type `ty`, or of the array and union
+/// fields of the struct `this`. Empty for any other type.
+fn own_part_clauses(tds: &Typedefs, ty: &Type) -> Option<Vec<Rc<Expr>>> {
+    let (key, si) = match &peel(tds, ty).val {
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => {
+            let Some(si) = tds.structs.get(&*n.val) else {
+                return Some(Vec::new());
+            };
+            (format!("struct {}", n.val), Some(si))
+        }
+        TypeT::TypeRef(TypeRefKind::Union(n)) if tds.unions.contains_key(&*n.val) => {
+            (format!("union {}", n.val), None)
+        }
+        _ => return Some(Vec::new()),
+    };
+    if let Some(ps) = tds.part_clauses.borrow().get(&key) {
+        return ps.clone();
+    }
+    let loc = &ty.loc;
+    let this = this_at(loc);
+    let ps = match si {
+        None => part_clauses(tds, ty, &this, 0),
+        Some(si) => si
+            .fields
+            .iter()
+            .filter(|f| !is_plain(tds, &f.ty) && !is_plain_chain(&f.ty))
+            .filter(|f| flex_elem(tds, &f.ty).is_none())
+            .map(|f| {
+                let name = Rc::<str>::from(f.name.as_str()).with_loc(loc.clone());
+                let at = ExprT::Member(this.clone(), name).with_loc(loc.clone());
+                part_clauses(tds, &f.ty, &at, 0)
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|v| v.concat()),
+    };
+    tds.part_clauses.borrow_mut().insert(key, ps.clone());
+    ps
+}
+
+/// The clauses of the struct or union declaration `ty` names: the ones written
+/// on it and `own_part_clauses`.
+fn decl_clauses(tds: &Typedefs, ty: &Type) -> Vec<Rc<Expr>> {
+    let mut out = match &peel(tds, ty).val {
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => tds
+            .refined_structs
+            .get(&*n.val)
+            .and_then(|r| refinements(tds, r).ok())
+            .map(|r| tds.clauses_of(r))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    out.extend(own_part_clauses(tds, ty).unwrap_or_default());
+    out
+}
+
 /// How much of a value's type a contract states of it.
 #[derive(Clone, Copy, PartialEq)]
 enum Held {
@@ -2671,12 +2969,13 @@ enum Held {
     Bare,
 }
 
-/// A `_refine_value` that holds of part of a value of type `ty` and that no
+/// A refinement that holds of part of a value of type `ty` and that no
 /// contract holding the value states: where it is, for the diagnostic. `own`
 /// says whether the contract also holds what the value's pointers own.
-fn unstated_value(tds: &Typedefs, ty: &Type, held: Held, own: bool) -> Option<String> {
+fn unstated(tds: &Typedefs, ty: &Type, held: Held, own: bool) -> Option<String> {
     fn on_type(tds: &Typedefs, ty: &Type) -> bool {
-        field_refinements(tds, ty).is_ok_and(|(_, _, bs)| !bs.is_empty())
+        field_refinements(tds, ty)
+            .is_ok_and(|r| !bare_clauses(tds, ty, &[], &tds.clauses_of(r)).is_empty())
     }
     fn part(
         tds: &Typedefs,
@@ -2702,9 +3001,15 @@ fn unstated_value(tds: &Typedefs, ty: &Type, held: Held, own: bool) -> Option<St
     ) -> Option<String> {
         let (name, si) = match &peel(tds, ty).val {
             TypeT::FixedArray(t, _) => {
+                if held == Held::Contract && part_clauses(tds, ty, &this_at(&ty.loc), 0).is_some() {
+                    return None;
+                }
                 return part(tds, t, false, seen, "the elements of an array".to_string());
             }
             TypeT::TypeRef(TypeRefKind::Union(n)) => {
+                if held == Held::Contract && own_part_clauses(tds, ty).is_some() {
+                    return None;
+                }
                 return tds.unions.get(&*n.val)?.members.iter().find_map(|m| {
                     let what = format!("member `{}` of union {}", m.name, n.val);
                     part(tds, &m.ty, false, seen, what)
@@ -2723,7 +3028,7 @@ fn unstated_value(tds: &Typedefs, ty: &Type, held: Held, own: bool) -> Option<St
             .refined_structs
             .get(&name)
             .and_then(|r| refinements(tds, r).ok())
-            .is_some_and(|(_, _, bs)| !bs.is_empty());
+            .is_some_and(|r| !bare_clauses(tds, ty, &[], &tds.clauses_of(r)).is_empty());
         let stated = match held {
             Held::Contract => true,
             Held::Target => si.elem_refine.is_some(),
@@ -2732,15 +3037,19 @@ fn unstated_value(tds: &Typedefs, ty: &Type, held: Held, own: bool) -> Option<St
         if decl && !stated {
             return Some(format!("struct {}", name));
         }
+        let parts_stated = stated && own_part_clauses(tds, ty).is_some();
         for f in &si.fields {
             if is_plain(tds, &f.ty) || is_plain_chain(&f.ty) {
                 continue;
             }
             let what = |w: &str| format!("{}field `{}` of struct {}", w, f.name, name);
+            // A struct's points-to states its `struct_invariant`.
+            let in_record = f.inv.is_some() || (held == Held::Target && si.inv.is_some());
             if held != Held::Contract
-                && let Ok((_, _, bs)) = field_refinements(tds, &f.ty)
-                && !bs.is_empty()
-                && (f.inv.is_none() || bs.iter().any(|(.., p)| refine_states_own(tds, p)))
+                && let Ok(r) = field_refinements(tds, &f.ty)
+                && bare_clauses(tds, &f.ty, &si.fields, &tds.clauses_of(r))
+                    .iter()
+                    .any(|p| !in_record || refine_states_own(tds, p))
             {
                 return Some(what(""));
             }
@@ -2760,7 +3069,15 @@ fn unstated_value(tds: &Typedefs, ty: &Type, held: Held, own: bool) -> Option<St
                                 .map(|w| format!("{}, on {}", what("the target of "), w))
                         }
                     }
+                    TypeT::FixedArray(..) | TypeT::TypeRef(TypeRefKind::Union(_))
+                        if parts_stated =>
+                    {
+                        None
+                    }
                     TypeT::FixedArray(t, _) => part(tds, t, false, seen, what("the elements of ")),
+                    TypeT::TypeRef(TypeRefKind::Union(_)) => {
+                        walk(tds, &f.ty, Held::Bare, own, seen)
+                    }
                     _ => walk(tds, &f.ty, held, own, seen),
                 }
             };
@@ -2773,20 +3090,57 @@ fn unstated_value(tds: &Typedefs, ty: &Type, held: Held, own: bool) -> Option<St
     walk(tds, ty, held, own, &mut Vec::new())
 }
 
-/// As `unstated_value`, for a value no contract holds: `what` is how to name
+/// As `unstated`, for a value no contract holds: `what` is how to name
 /// the type itself when the clause is on it.
-fn part_unstated_value(tds: &Typedefs, ty: &Type, what: String) -> Option<String> {
+fn part_unstated(tds: &Typedefs, ty: &Type, what: String) -> Option<String> {
     match field_refinements(tds, ty) {
-        Ok((_, _, bs)) if !bs.is_empty() => Some(what),
-        _ => unstated_value(tds, ty, Held::Bare, false),
+        Ok(r) if !bare_clauses(tds, ty, &[], &tds.clauses_of(r.clone())).is_empty() => Some(what),
+        _ => unstated(tds, ty, Held::Bare, false),
     }
 }
 
-/// The refusal for what `unstated_value` finds in the value `whose`.
-fn unstated_value_err(tds: &Typedefs, ty: &Type, own: bool, whose: &str) -> Option<String> {
-    unstated_value(tds, ty, Held::Contract, own).map(|at| {
+/// Whether a value of type `ty` holds a `_refine_value` its record type does
+/// not state, on the type itself or on a part of it.
+fn has_value_clause(tds: &Typedefs, ty: &Type) -> bool {
+    if is_plain(tds, ty) || is_plain_chain(ty) {
+        return false;
+    }
+    let on = |r: Result<Refinements, String>| r.is_ok_and(|(_, _, bs)| !bs.is_empty());
+    let below = |ty: &Type| match &peel(tds, ty).val {
+        TypeT::FixedArray(t, _) => has_value_clause(tds, t),
+        TypeT::TypeRef(TypeRefKind::Union(n)) => tds
+            .unions
+            .get(&*n.val)
+            .is_some_and(|ui| ui.members.iter().any(|m| has_value_clause(tds, &m.ty))),
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => {
+            tds.refined_structs
+                .get(&*n.val)
+                .is_some_and(|r| on(refinements(tds, r)))
+                || tds.structs.get(&*n.val).is_some_and(|si| {
+                    si.fields.iter().any(|f| {
+                        // A scalar's or an array's own clause is on the field.
+                        let t = flex_elem(tds, &f.ty).or_else(|| match &peel(tds, &f.ty).val {
+                            TypeT::FixedArray(t, _) if f.inv.is_some() => Some(t),
+                            _ => None,
+                        });
+                        match t {
+                            Some(t) => has_value_clause(tds, t),
+                            None if f.inv.is_some() && !embedded_field(tds, &f.ty) => false,
+                            None => has_value_clause(tds, &f.ty),
+                        }
+                    })
+                })
+        }
+        _ => false,
+    };
+    on(field_refinements(tds, ty)) || below(ty)
+}
+
+/// The refusal for what `unstated` finds in the value `whose`.
+fn unstated_err(tds: &Typedefs, ty: &Type, own: bool, whose: &str) -> Option<String> {
+    unstated(tds, ty, Held::Contract, own).map(|at| {
         format!(
-            "{} has a `_refine_value` that cannot be stated there: it is on {}",
+            "{} has a refinement that cannot be stated there: it is on {}",
             whose, at
         )
     })
@@ -3001,6 +3355,25 @@ fn slprop_refine<'e>(tds: &Typedefs, p: &'e Expr) -> Option<&'e InlinePulseCode>
     }
 }
 
+/// Whether an `_slprop` is the one `_allocated` expands to.
+fn is_allocated(code: &InlinePulseCode) -> bool {
+    let verbatim: Vec<&str> = code
+        .tokens
+        .iter()
+        .filter_map(|t| match t {
+            InlinePulseToken::Verbatim(ct) => Some(ct.text.val.trim()),
+            _ => None,
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    let antiquots = code
+        .tokens
+        .iter()
+        .filter(|t| matches!(t, InlinePulseToken::RValueAntiquot { .. }))
+        .count();
+    verbatim == ["freeable"] && antiquots == 1
+}
+
 /// The ownership an `_slprop` refinement states.
 ///
 /// The only one PAL writes itself is `_allocated`, which expands to
@@ -3023,22 +3396,8 @@ fn allocated_own(
     val: Option<&str>,
     code: &InlinePulseCode,
 ) -> Result<Option<String>, String> {
-    let verbatim: Vec<&str> = code
-        .tokens
-        .iter()
-        .filter_map(|t| match t {
-            InlinePulseToken::Verbatim(ct) => Some(ct.text.val.trim()),
-            _ => None,
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
-    let antiquots = code
-        .tokens
-        .iter()
-        .filter(|t| matches!(t, InlinePulseToken::RValueAntiquot { .. }))
-        .count();
-    // Not `_allocated` at all: the caller decides what else it could be.
-    if verbatim != ["freeable"] || antiquots != 1 {
+    // The caller decides what else it could be.
+    if !is_allocated(code) {
         return Ok(None);
     }
     // `_allocated void *` is raw storage: `freeable` still needs a size, and
@@ -3437,17 +3796,10 @@ fn refined_pointee(tds: &Typedefs, ty: &Type) -> bool {
     }
 }
 
-/// The clauses of the `_refine` on a struct declaration, for a value of
+/// The clauses of a struct or union declaration, for a value of
 /// that type (empty for any other type).
 fn struct_refines(tds: &Typedefs, ty: &Type) -> Vec<Rc<Expr>> {
-    let TypeT::TypeRef(TypeRefKind::Struct(n)) = &peel(tds, ty).val else {
-        return Vec::new();
-    };
-    tds.refined_structs
-        .get(&*n.val.to_string())
-        .and_then(|r| refinements(tds, r).ok())
-        .map(|r| tds.clauses_of(r))
-        .unwrap_or_default()
+    decl_clauses(tds, ty)
 }
 
 // A `_refine` written on one *field* of a struct is an invariant of the
@@ -3512,14 +3864,7 @@ fn embedded_decl_refines(tds: &Typedefs, fty: &Type) -> Vec<Rc<Expr>> {
     if !embedded_field(tds, fty) {
         return Vec::new();
     }
-    let TypeT::TypeRef(TypeRefKind::Struct(child)) = &peel(tds, fty).val else {
-        return Vec::new();
-    };
-    tds.refined_structs
-        .get(&*child.val)
-        .and_then(|r| refinements(tds, r).ok())
-        .map(|r| tds.clauses_of(r))
-        .unwrap_or_default()
+    decl_clauses(tds, fty)
 }
 
 /// Whether field `f` of struct `container` is an embedded struct whose
@@ -4882,6 +5227,19 @@ impl<'a> Spec<'a> {
             }
             return Ok(cell);
         }
+        // An array that is itself the value a refinement is about.
+        if let Some(i) = idx
+            && !self.pointees.contains_key(&*v.val)
+            && let Some(t) = self.locals.get(&*v.val)
+            && (self.env.local_type(&v.val))
+                .is_some_and(|ty| matches!(peel(self.tds, &ty).val, TypeT::FixedArray(..)))
+        {
+            let i = self.index_num(i, wi)?;
+            self.guards
+                .borrow_mut()
+                .push(format!("{} < Seq.length {}", i, t));
+            return Ok(format!("(Seq.index {} {})", t, i));
+        }
         let Some((pre, post)) = self.pointees.get(&*v.val) else {
             return Err(format!("`*{}` in a contract", v.val));
         };
@@ -5617,13 +5975,18 @@ impl<'a> Spec<'a> {
             // that has to agree with this index only translates a constant
             // row for the same reason its arithmetic would otherwise need a
             // `fits` obligation.
-            let (Ok(k), Ok(j)) = (outer.parse::<u64>(), i.parse::<u64>()) else {
+            let Ok(k) = outer.parse::<u64>() else {
                 return Err(
                     "a contract that indexes a multidimensional array at a variable row"
                         .to_string(),
                 );
             };
-            return Ok((seq, format!("{}", k * width + j)));
+            let i = match (k * width, i.parse::<u64>()) {
+                (k, Ok(j)) => format!("{}", k + j),
+                (0, Err(_)) => i,
+                (k, Err(_)) => format!("({} + {})", k, i),
+            };
+            return Ok((seq, i));
         }
         if !matches!(
             peel(self.tds, &bty).val,
@@ -6564,7 +6927,7 @@ fn hides_refinement(tds: &Typedefs, ty: &Type, targets: bool) -> bool {
     {
         return true;
     }
-    if unstated_value(tds, ty, Held::Contract, false).is_some() {
+    if unstated(tds, ty, Held::Contract, false).is_some() {
         return true;
     }
     let Some(si) = tds.structs.get(&*n.val) else {
@@ -7382,9 +7745,7 @@ fn emit_fn(
                     .map(|f| (base.clone(), f, false)),
             );
             collect_valued(&mut refines_value, &mut refine_err, tds, &base, &arg.ty, bs);
-            if let Some(why) =
-                unstated_value_err(tds, &arg.ty, true, &format!("parameter {}", pname))
-            {
+            if let Some(why) = unstated_err(tds, &arg.ty, true, &format!("parameter {}", pname)) {
                 refine_err.get_or_insert(why);
             }
         }
@@ -7478,7 +7839,7 @@ fn emit_fn(
                 );
                 if !is_plain(tds, pt)
                     && !is_plain_chain(pt)
-                    && let Some(why) = unstated_value_err(
+                    && let Some(why) = unstated_err(
                         tds,
                         pt,
                         extent(tds, &arg.ty) == Some(Extent::One),
@@ -8131,32 +8492,46 @@ fn emit_fn(
         if g.array.is_some() {
             arrays.insert(g.name.clone());
         }
-        // The value satisfies the `_refine_value`s of its type at both ends,
-        // as what a pointer parameter points at does.
+        // The value satisfies the refinements of its type at both ends, as
+        // what a pointer parameter points at does. What its own pointers reach
+        // is not part of this contract, so a clause about that is not either.
         let gname = Rc::<str>::from(g.name.as_str()).with_loc(decl.name.loc.clone());
         if let Some(gv) = env.lookup_global_var(&gname) {
-            let mut ty = &gv.ty;
-            if g.array.is_some()
-                && let TypeT::FixedArray(t, _) = &peel(tds, ty).val
-            {
-                ty = t;
+            let ty = &gv.ty;
+            let plain = is_plain(tds, ty) || is_plain_chain(ty);
+            let own = if plain {
+                refinements_above_plain(tds, ty)
+            } else {
+                field_refinements(tds, ty)
+            };
+            let mut ps = own.map(|r| tds.clauses_of(r)).unwrap_or_default();
+            if !plain {
+                if matches!(peel(tds, ty).val, TypeT::FixedArray(..)) {
+                    ps.extend(part_clauses(tds, ty, &this_at(&ty.loc), 0).unwrap_or_default());
+                }
+                ps.extend(struct_refines(ty));
+                for f in field_refines(tds, ty) {
+                    let si = tds.structs.get(&f.container);
+                    let fields = si.map_or(&[][..], |s| &s.fields);
+                    let clause = std::slice::from_ref(&f.clause);
+                    for clause in bare_clauses(tds, &f.ty, fields, clause) {
+                        let f = FieldRefinement {
+                            clause,
+                            ..f.clone()
+                        };
+                        refines_field.push((g.name.clone(), f, true));
+                    }
+                }
+                let whose = format!("global `{}`", g.name);
+                if let Some(why) = unstated_err(tds, ty, false, &whose) {
+                    refine_err.get_or_insert(why);
+                }
             }
             refines_struct.extend(
-                pointee_values(tds, ty)
+                bare_clauses(tds, ty, &[], &ps)
                     .into_iter()
-                    .chain(struct_refines(ty))
-                    .filter(|p| tds.is_value_clause(p))
                     .map(|p| (g.name.clone(), ty.clone(), p)),
             );
-            refines_field.extend(
-                field_refines(tds, ty)
-                    .into_iter()
-                    .filter(|f| tds.is_value_clause(&f.clause))
-                    .map(|f| (g.name.clone(), f, true)),
-            );
-            if let Some(why) = unstated_value_err(tds, ty, false, &format!("global `{}`", g.name)) {
-                refine_err.get_or_insert(why);
-            }
         }
     }
 
@@ -8224,12 +8599,11 @@ fn emit_fn(
                 if alloc.as_ref().is_some_and(|a| a != RAW_ALLOC) {
                     let one = extent(tds, &decl.ret_type) == Some(Extent::One);
                     let values = pointee_values(tds, pt);
-                    if let Some(why) = unstated_value_err(tds, pt, one, "what is returned") {
+                    if let Some(why) = unstated_err(tds, pt, one, "what is returned") {
                         refine_err.get_or_insert(why);
                     }
                     if !one
-                        && (!values.is_empty()
-                            || unstated_value(tds, pt, Held::Bare, false).is_some())
+                        && (!values.is_empty() || unstated(tds, pt, Held::Bare, false).is_some())
                     {
                         refine_err.get_or_insert(
                             "an `_allocated` array is returned, and the `_refine_value` of its \
@@ -8246,9 +8620,7 @@ fn emit_fn(
                 above_pointer(tds, pt, bs)
             }
             None => {
-                if let Some(why) =
-                    unstated_value_err(tds, &decl.ret_type, false, "what is returned")
-                {
+                if let Some(why) = unstated_err(tds, &decl.ret_type, false, "what is returned") {
                     refine_err.get_or_insert(why);
                 }
                 bs
@@ -10315,13 +10687,16 @@ fn struct_invariant(tds: &Typedefs, env: &Env, fields: &[StructField]) -> Option
 /// elements of a sequence, and a clause that does not render here is refused
 /// at the array rather than dropped (see `refine_own` in `emit_fn_sig`).
 fn struct_elem_refine(tds: &Typedefs, env: &Env, name: &str) -> Option<String> {
-    let r = tds.refined_structs.get(name)?;
-    let ps = tds.clauses_of(refinements(tds, r).ok()?);
-    let first = ps.first()?;
+    let loc = match tds.refined_structs.get(name) {
+        Some(r) => r.loc.clone(),
+        None => tds.structs.get(name)?.fields.first()?.ty.loc.clone(),
+    };
     let sty = TypeT::TypeRef(TypeRefKind::Struct(
-        Rc::<str>::from(name).with_loc(first.loc.clone()),
+        Rc::<str>::from(name).with_loc(loc.clone()),
     ))
-    .with_loc(first.loc.clone());
+    .with_loc(loc);
+    let ps = decl_clauses(tds, &sty);
+    let first = ps.first()?;
     let mut env = env.clone();
     env.push_var_decl(
         &Rc::<str>::from("this").with_loc(first.loc.clone()),
@@ -15783,7 +16158,8 @@ fn emit_globals(tds: &Typedefs, tu: &TranslationUnit) -> Vec<Chunk> {
         // A mutable global's `_refine_value` is in the contract of whatever
         // owns it. An immutable one is a constant that no contract owns.
         if gv.is_pure
-            && let Some(at) = part_unstated_value(tds, &gv.ty, "its type".to_string())
+            && has_value_clause(tds, &gv.ty)
+            && let Some(at) = part_unstated(tds, &gv.ty, "its type".to_string())
         {
             out += &format!(
                 "(* contract dropped: an immutable global is a constant, and the `_refine_value` on {} is not stated of it *)\n",
@@ -37103,6 +37479,80 @@ fn subst_var(e: &Rc<Expr>, from: &str, to: &Rc<Expr>) -> Option<Rc<Expr>> {
             at(ExprT::FnCall(n.clone(), out.into()))
         }
         _ => None,
+    }
+}
+
+/// `e` with each variable of `subst` replaced, all at once, in the forms a
+/// refinement is written in. `None` for any other form, and where a quantifier
+/// binds a name that a replacement mentions.
+fn subst_clause(e: &Rc<Expr>, subst: &HashMap<String, Rc<Expr>>) -> Option<Rc<Expr>> {
+    let go = |x: &Rc<Expr>| subst_clause(x, subst);
+    let v = match &e.val {
+        ExprT::Var(v) => return Some(subst.get(&*v.val).unwrap_or(e).clone()),
+        ExprT::IntLit(..)
+        | ExprT::BoolLit(_)
+        | ExprT::FloatLit(..)
+        | ExprT::FnRef(_)
+        | ExprT::SizeOf(_)
+        | ExprT::AlignOf(_) => return Some(e.clone()),
+        ExprT::Deref(x) => ExprT::Deref(go(x)?),
+        ExprT::Ref(x) => ExprT::Ref(go(x)?),
+        ExprT::Member(x, f) => ExprT::Member(go(x)?, f.clone()),
+        ExprT::Index(x, i) => ExprT::Index(go(x)?, go(i)?),
+        ExprT::VAttr(a, x) => ExprT::VAttr(a.clone(), go(x)?),
+        ExprT::UnOp(o, x) => ExprT::UnOp(*o, go(x)?),
+        ExprT::BinOp(o, l, r) => ExprT::BinOp(*o, go(l)?, go(r)?),
+        ExprT::Cast(x, t) => ExprT::Cast(go(x)?, t.clone()),
+        ExprT::Cond(c, a, b) => ExprT::Cond(go(c)?, go(a)?, go(b)?),
+        ExprT::FnCall(n, xs) => {
+            let xs = xs.iter().map(go).collect::<Option<Vec<_>>>()?;
+            ExprT::FnCall(n.clone(), xs.into())
+        }
+        ExprT::InlinePulse(code, t) => {
+            let mut tokens = Vec::new();
+            for t in &code.tokens {
+                tokens.push(match t {
+                    InlinePulseToken::RValueAntiquot { before, expr } => {
+                        InlinePulseToken::RValueAntiquot {
+                            before,
+                            expr: go(expr)?,
+                        }
+                    }
+                    InlinePulseToken::Verbatim(_) | InlinePulseToken::TypeAntiquot { .. } => {
+                        t.clone()
+                    }
+                    _ => return None,
+                });
+            }
+            ExprT::InlinePulse(Rc::new(InlinePulseCode { tokens }), t.clone())
+        }
+        ExprT::Forall(x, t, ts, b) | ExprT::Exists(x, t, ts, b) => {
+            let mut inner = subst.clone();
+            inner.remove(&*x.val);
+            if inner.values().any(|to| names_var(to, &x.val)) {
+                return None;
+            }
+            let b = subst_clause(b, &inner)?;
+            let mut pats: Triggers = Vec::new();
+            for pat in ts {
+                let pat = pat.iter().map(|e| subst_clause(e, &inner));
+                pats.push(pat.collect::<Option<Vec<_>>>()?.into());
+            }
+            match &e.val {
+                ExprT::Forall(..) => ExprT::Forall(x.clone(), t.clone(), pats, b),
+                _ => ExprT::Exists(x.clone(), t.clone(), pats, b),
+            }
+        }
+        _ => return None,
+    };
+    Some(v.with_loc(e.loc.clone()))
+}
+
+/// Whether an access path mentions the variable `x`.
+fn names_var(e: &Expr, x: &str) -> bool {
+    match &e.val {
+        ExprT::Var(v) => &*v.val == x,
+        _ => expr_operands(e).iter().any(|o| names_var(o, x)),
     }
 }
 

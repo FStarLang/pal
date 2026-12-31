@@ -1,0 +1,4 @@
+# Expected translation diagnostic substrings
+`Func_flexible_tail`: its contract is weakened: what parameter var_p points to has a refinement that cannot be stated there: it is on the elements of field `tail` of struct flexible, on struct box
+`Func_overlay_member`: its contract is weakened: what parameter var_p points to has a refinement that cannot be stated there: it is on member `d` of union overlay, on struct box
+`Func_rows_row`: its contract is weakened: what parameter var_p points to has a refinement that cannot be stated there: it is on the elements of field `r` of struct rows
