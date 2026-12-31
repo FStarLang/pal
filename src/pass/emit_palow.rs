@@ -23533,6 +23533,12 @@ impl<'a> Body<'a> {
                 return Ok((inner.at, close_read, close_write));
             }
         }
+        if let ExprT::Deref(inner) = &strip_vattr(base).val
+            && !matches!(strip_casts(inner).val, ExprT::Var(_))
+            && let Some(cell) = self.deref_cell(base)
+        {
+            return self.base_addr(&cell, writing);
+        }
         // `p->f` where `p` is an array parameter is `p[0].f`: the ownership
         // is a sequence, so the element has to be focused out of it before
         // the field can be focused out of the element. Without this the field
@@ -23610,9 +23616,14 @@ impl<'a> Body<'a> {
     }
 
     /// The element of an allocated array block a pointer expression points
-    /// at, `p` or `p + i`, written as a subscript.
+    /// at, `p`, `p + i` or `&*p`, written as a subscript.
     fn block_cell(&self, p: &Expr) -> Option<Rc<Expr>> {
-        let p = strip_casts(p);
+        let mut p = strip_casts(p);
+        while let ExprT::Ref(x) = &p.val
+            && let ExprT::Deref(q) = &strip_vattr(x).val
+        {
+            p = strip_casts(q);
+        }
         let (arr, idx) = match &p.val {
             ExprT::BinOp(BinOp::Add, a, b) => match self.array_block(strip_casts(a)) {
                 Some(_) => (Rc::new(strip_casts(a).clone()), b.clone()),
@@ -23629,6 +23640,38 @@ impl<'a> Body<'a> {
         };
         self.array_block(&arr)?;
         Some(ExprT::Index(arr, idx).with_loc(p.loc.clone()))
+    }
+
+    /// `*b` or `*(b + i)` on an allocated array block, or `*(a + i)` on an
+    /// array parameter, as the subscript it is in C: the array is owned as a
+    /// sequence, so the element has to be focused out of it. Not where a cast
+    /// makes it an access at a type other than the array's elements.
+    fn deref_cell(&self, e: &Expr) -> Option<Rc<Expr>> {
+        let ExprT::Deref(p) = &strip_vattr(e).val else {
+            return None;
+        };
+        let q = strip_casts(p);
+        let (cell, pn) = match (&q.val, self.block_cell(p)) {
+            (_, Some(cell)) => {
+                let ExprT::Index(arr, _) = &cell.val else {
+                    return None;
+                };
+                let pn = &self.blocks[self.array_block(arr)?].pn;
+                (cell, pn)
+            }
+            (ExprT::BinOp(BinOp::Add, a, i), None) => {
+                let arr = strip_casts(a);
+                let ExprT::Var(v) = &arr.val else {
+                    return None;
+                };
+                let ap = self.arrays.get(&*v.val)?;
+                let cell = ExprT::Index(Rc::new(arr.clone()), i.clone());
+                (cell.with_loc(q.loc.clone()), &ap.pn)
+            }
+            _ => return None,
+        };
+        let ty = self.ty_of(e).ok()?;
+        (palow_name(self.tds, &ty).as_ref() == Some(pn)).then_some(cell)
     }
 
     /// An access to part of an element needs the whole element to hold a
@@ -26690,6 +26733,9 @@ impl<'a> Body<'a> {
     fn rvalue(&mut self, e: &Expr) -> Result<String, String> {
         if let Some(p) = self.unalias(e) {
             return self.rvalue(&p);
+        }
+        if let Some(cell) = self.deref_cell(e) {
+            return self.rvalue(&cell);
         }
         if let Some(v) = lvalue_name(e) {
             if let Some(a) = self.alias_addr(&v) {
@@ -30832,6 +30878,9 @@ impl<'a> Body<'a> {
         }
         if let Some(p) = self.unalias(lhs) {
             return self.store(&p, pn, value);
+        }
+        if let Some(cell) = self.deref_cell(lhs) {
+            return self.store(&cell, pn, value);
         }
         if !self.sign_view
             && let Some((oel, pel)) = self.place_sign_view(lhs)
