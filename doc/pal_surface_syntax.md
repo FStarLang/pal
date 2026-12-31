@@ -393,7 +393,9 @@ struct _refine_value(uint32_t v, v == this.n && v < 5) small { uint32_t n; };
 uint32_t get(struct small *p) _ensures(return < 5) { return p->n; }
 ```
 
-`T` is a single type name; `v == e` in `pred` spares the solver from having to find `v`. PAL reports an error where a contract holds a refined value but cannot state its `_refine_value`: on the elements of an array field, of a flexible array member or of an owned buffer, on a member of a union, on a bit-field, on a typedef'd scalar that is the element of an `_array` parameter or the target of an owned pointer field, on an immutable global (except through a field, whose record type has it), and, when it states ownership, on a struct returned by value or in an `_array` (`test/refine_value_struct`, `test/refine_value_struct_bad`, `test/refine_value_struct_diag`).
+`T` is a single type name; `v == e` in `pred` spares the solver from having to find `v`. PAL reports an error where a contract holds a refined value but cannot state its `_refine_value`: on the elements of a flexible array member or of an owned buffer, on a member of an `_overlay` union, on a bit-field, on a typedef'd scalar that is the element of an `_array` parameter or the target of an owned pointer field, on an immutable global (except through a field, whose record type has it), and, when it states ownership, on a struct returned by value or in an `_array` (`test/refine_value_struct`, `test/refine_value_struct_bad`, `test/refine_value_struct_diag`).
+
+A refinement on part of a value holds wherever the whole does: on every element of an array field, on a union member while it is the active one, and on a mutable global in the contract of each function that owns it. PAL reports an error if it cannot state one there (`test/refine_parts`, `test/refine_parts_bad`, `test/refine_parts_diag`).
 
 **On a typedef** — the refinement fires for every use of the typedef.
 

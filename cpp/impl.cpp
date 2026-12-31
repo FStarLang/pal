@@ -5594,8 +5594,11 @@ public:
     } else if (auto *VD = dyn_cast<VarDecl>(D)) {
       auto loc = getRange(VD->getSourceRange());
       auto id = symbolIdent(VD, loc.clone(), false);
-      auto ty = trQualType(VD->getType(), VD->getSourceRange(), nullptr,
-                           findFnProtoTypeLoc(VD->getTypeSourceInfo()));
+      auto ty =
+          trTypeAttrs(VD->getAttrs(),
+                      trQualType(VD->getType(), VD->getSourceRange(), nullptr,
+                                 findFnProtoTypeLoc(VD->getTypeSourceInfo())),
+                      VD->getType(), VD->getSourceRange());
       OptExpr init = VD->hasInit() ? OptExpr::Some(trRValue(VD->getInit()))
                                    : OptExpr::None();
       // Purity is immutability, which is a property of the type alone. Whether

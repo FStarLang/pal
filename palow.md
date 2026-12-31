@@ -8339,11 +8339,30 @@ Limitations:
     What a `_refine_value` on a pointer parameter's target says is about the
     pointee, not about the pointer, and is stated of the pointee's value.
 
-    Not every place can carry a clause, and `_refine` itself is silent in
-    some of them. `unstated_value` walks the type of each value a contract
-    holds and finds a `_refine_value` nothing states -- elements of an array
-    field, a union member, the target of an owned pointer field where the
-    ownership predicate has no refinement -- and that is an error. Bit-fields
+    Not every place can carry a clause. `unstated` walks the type of each
+    value a contract holds and finds a refinement nothing states -- the
+    target of an owned pointer field where the ownership predicate has no
+    refinement, a flexible array member -- and that is an error. Bit-fields
     lost their annotations in the frontend; a refined one is now refused,
     whichever annotation it has (`refine_value_struct`,
     `refine_value_struct_bad`, `refine_value_struct_diag`).
+119. **A refinement on part of a value is a clause of the whole.** The
+    `_refine` on the elements of an array field, on a union member and on a
+    mutable global was dropped in silence, so a body could break it and a
+    caller was not told of it (#709). `part_clauses` now writes it as a
+    clause of the struct or union that holds the part: `_forall(_specint k,
+    0 <= k && k < N ==> P(this.a[k]))` for an array, `this.m._active ==>
+    P(this.m)` for a union, nested as the types are. `decl_clauses` hands
+    these out next to the clauses written on the declaration, so every
+    consumer of those carries them. The quantifier is over `_specint`: with a
+    `size_t`, F\* does not instantiate it for a read at a constant index. The
+    rows of a multidimensional array are one sequence, so its clause is about
+    `this.a[0][k]` for every `k` in it.
+
+    A conjunct about storage that a pointer in the part reaches
+    (`this._length`, `*this.p`, `_allocated`) is left out, since a part does
+    not own it. A clause with no such spelling is refused through `unstated`:
+    on a flexible array member, a member of an `_overlay` union, a row of a
+    multidimensional array, or one that is ownership. An immutable global is
+    a constant that no contract owns, and a plain `_refine` on it is still
+    not stated (`refine_parts`, `refine_parts_bad`, `refine_parts_diag`).
