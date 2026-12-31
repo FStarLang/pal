@@ -157,6 +157,61 @@ fn array_copy_maybe (#t: Type0) (t_repr: t -> bytes -> prop) (dst src: ptr)
              #(Seq.slice ys (SZ.v k) (Seq.length ys));
 }
 
+(* `ys` with its first `k` elements replaced by those of `xs`; all of `xs` when
+   that is everything. A term rather than an `exists*`, so that what a copy in
+   one arm of an `if` wrote is still known after it. *)
+let seq_copy (#t: Type0) (xs ys: Seq.seq t) (k: nat)
+  : zs: Seq.seq t {
+      Seq.length zs == Seq.length ys /\
+      (k == Seq.length xs /\ k == Seq.length ys ==> zs == xs) /\
+      (k <= Seq.length xs /\ k <= Seq.length ys ==>
+        (forall (i: nat). {:pattern Seq.index zs i}
+          i < Seq.length zs ==>
+          Seq.index zs i == (if i < k then Seq.index xs i else Seq.index ys i))) }
+  = if k <= Seq.length xs && k <= Seq.length ys then begin
+      let zs = Seq.append (Seq.slice xs 0 k) (Seq.slice ys k (Seq.length ys)) in
+      if k = Seq.length xs && k = Seq.length ys then Seq.lemma_eq_elim zs xs;
+      zs
+    end else ys
+
+(* `memcpy` of the first `k` elements between two arrays of one type. *)
+fn array_copy (#t: Type0) (t_repr: t -> bytes -> prop) (dst src: ptr)
+              (esize: SZ.t) (ealign: SZ.t) (k: SZ.t) (nbytes: SZ.t)
+              (#p: perm) (#xs: erased (Seq.seq t)) (#ys: erased (Seq.seq t))
+  requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) dst 1.0R ys
+  preserves array_pts_to t_repr (SZ.v esize) (SZ.v ealign) src p xs
+  requires pure (SZ.v k <= Seq.length xs /\ SZ.v k <= Seq.length ys /\
+                 SZ.v nbytes == SZ.v esize * SZ.v k)
+  ensures  array_pts_to t_repr (SZ.v esize) (SZ.v ealign) dst 1.0R
+             (seq_copy xs ys (SZ.v k))
+{
+  array_split t_repr dst esize ealign #1.0R #ys k nbytes;
+  array_split t_repr src esize ealign #p #xs k nbytes;
+  unfold array_pts_to t_repr (SZ.v esize) (SZ.v ealign) dst 1.0R (Seq.slice ys 0 (SZ.v k));
+  unfold array_pts_to t_repr (SZ.v esize) (SZ.v ealign) src p (Seq.slice xs 0 (SZ.v k));
+  memcpy dst src nbytes;
+  fold array_pts_to t_repr (SZ.v esize) (SZ.v ealign) src p (Seq.slice xs 0 (SZ.v k));
+  fold array_pts_to t_repr (SZ.v esize) (SZ.v ealign) dst 1.0R (Seq.slice xs 0 (SZ.v k));
+  array_join t_repr src esize ealign nbytes #p #(Seq.slice xs 0 (SZ.v k))
+             #(Seq.slice xs (SZ.v k) (Seq.length xs));
+  Seq.lemma_split xs (SZ.v k);
+  rewrite (array_pts_to t_repr (SZ.v esize) (SZ.v ealign) src p
+                        (Seq.append (Seq.slice xs 0 (SZ.v k))
+                                    (Seq.slice xs (SZ.v k) (Seq.length xs))))
+       as (array_pts_to t_repr (SZ.v esize) (SZ.v ealign) src p xs);
+  array_join t_repr dst esize ealign nbytes #1.0R
+             #(Seq.slice xs 0 (SZ.v k))
+             #(Seq.slice ys (SZ.v k) (Seq.length ys));
+  Seq.lemma_eq_elim (Seq.append (Seq.slice xs 0 (SZ.v k))
+                                (Seq.slice ys (SZ.v k) (Seq.length ys)))
+                    (seq_copy xs ys (SZ.v k));
+  rewrite (array_pts_to t_repr (SZ.v esize) (SZ.v ealign) dst 1.0R
+             (Seq.append (Seq.slice xs 0 (SZ.v k))
+                         (Seq.slice ys (SZ.v k) (Seq.length ys))))
+       as (array_pts_to t_repr (SZ.v esize) (SZ.v ealign) dst 1.0R
+             (seq_copy xs ys (SZ.v k)));
+}
+
 (* A local a loop writes before reading: held at the loop head as a value or,
    on the first arrival, as storage; each iteration starts from the storage. *)
 ghost fn cond_forget (w: bool) (p q: slprop)

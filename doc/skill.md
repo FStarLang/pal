@@ -427,6 +427,11 @@ Key facts:
 - **`void *` byte buffers** (`memset`, `memcpy`): `_array void *dest` is an
   array of `unsigned char`; read it in contracts as `((unsigned char *)dest)[k]`
   (`test/array_void_bytes`).
+- **`memcpy`/`memmove` with no contract** copy one whole object
+  (`memcpy(&a, &b, sizeof(a))`) or the first `k` elements between two arrays of
+  one type (`k * sizeof(T)`); other copies are errors (`test/memcpy_object`).
+  Any other undefined function without a contract cannot be passed a non-`const`
+  `void *`: give it a contract.
 - **Casts in contracts wrap** like C: `(size_t)-1` is `SIZE_MAX`, not `-1`.
 - **`_ensures` on a loop is a pure prop** about the exit. A loop without a
   `break` exits only when `cond` is false; Pulse knows `¬cond` there, and PAL
