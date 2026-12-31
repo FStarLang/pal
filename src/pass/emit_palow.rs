@@ -1679,9 +1679,40 @@ struct Typedefs<'a> {
     uses_address_spaces: bool,
     /// The source files location markers refer to, by index. See [`MARK`].
     files: RefCell<Vec<Rc<str>>>,
+    /// The clause each `_refine_value` about a value stands for, keyed by its
+    /// predicate. Clauses are compared by address, so there is one of each.
+    /// See [`Typedefs::value_clause`].
+    value_clauses: RefCell<HashMap<*const Expr, Rc<Expr>>>,
 }
 
 impl<'a> Typedefs<'a> {
+    /// `_refine_value(T n, p)` as an ordinary refinement clause: some `n`
+    /// satisfies `p`.
+    fn value_clause(&self, (n, ty, p): &(Rc<Ident>, Rc<Type>, Rc<Expr>)) -> Rc<Expr> {
+        self.value_clauses
+            .borrow_mut()
+            .entry(Rc::as_ptr(p))
+            .or_insert_with(|| {
+                ExprT::Exists(n.clone(), ty.clone(), Vec::new().into(), p.clone())
+                    .with_loc(p.loc.clone())
+            })
+            .clone()
+    }
+
+    fn is_value_clause(&self, p: &Rc<Expr>) -> bool {
+        self.value_clauses
+            .borrow()
+            .values()
+            .any(|q| Rc::ptr_eq(p, q))
+    }
+
+    /// The clauses of `refinements` that hold of a value, `_refine_value`s
+    /// included.
+    fn clauses_of(&self, (mut ps, _, bs): Refinements) -> Vec<Rc<Expr>> {
+        ps.extend(bs.iter().map(|b| self.value_clause(b)));
+        ps
+    }
+
     /// The location marker for the line `loc` starts on.
     fn mark(&self, loc: &SourceInfo) -> String {
         let l = loc.location();
@@ -1728,6 +1759,7 @@ impl<'a> Typedefs<'a> {
             ptr_bytes: tu.pointer_size,
             uses_address_spaces: tu.uses_address_spaces,
             files: RefCell::new(Vec::new()),
+            value_clauses: RefCell::new(HashMap::new()),
             typedefs: m,
             structs: HashMap::new(),
             unions: HashMap::new(),
@@ -2605,6 +2637,161 @@ fn field_refinements(tds: &Typedefs, ty: &Type) -> Result<Refinements, String> {
     collect_refinements(tds, ty, true, false)
 }
 
+/// The `_refine_value`s written on a pointer's target type itself, as clauses
+/// about the target.
+fn pointee_values(tds: &Typedefs, pt: &Type) -> Vec<Rc<Expr>> {
+    collect_refinements(tds, pt, false, false)
+        .map(|(_, _, bs)| bs.iter().map(|b| tds.value_clause(b)).collect())
+        .unwrap_or_default()
+}
+
+/// Those of the `_refine_value`s `bs` on a pointer type that are not inherited
+/// from its target `pt`, and so are about the pointer.
+fn above_pointer(
+    tds: &Typedefs,
+    pt: &Type,
+    bs: Vec<(Rc<Ident>, Rc<Type>, Rc<Expr>)>,
+) -> Vec<(Rc<Ident>, Rc<Type>, Rc<Expr>)> {
+    let below = refinements(tds, pt)
+        .map(|(_, _, bs)| bs)
+        .unwrap_or_default();
+    bs.into_iter()
+        .filter(|(.., p)| !below.iter().any(|(.., q)| Rc::ptr_eq(p, q)))
+        .collect()
+}
+
+/// How much of a value's type a contract states of it.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    /// The clauses of its declaration and of its fields.
+    Contract,
+    /// What `struct_X__deep_refine` says: see `deep_refine_parts`.
+    Target,
+    /// Nothing beyond what the record type itself says.
+    Bare,
+}
+
+/// A `_refine_value` that holds of part of a value of type `ty` and that no
+/// contract holding the value states: where it is, for the diagnostic. `own`
+/// says whether the contract also holds what the value's pointers own.
+fn unstated_value(tds: &Typedefs, ty: &Type, held: Held, own: bool) -> Option<String> {
+    fn on_type(tds: &Typedefs, ty: &Type) -> bool {
+        field_refinements(tds, ty).is_ok_and(|(_, _, bs)| !bs.is_empty())
+    }
+    fn part(
+        tds: &Typedefs,
+        ty: &Type,
+        own: bool,
+        seen: &mut Vec<(String, Held)>,
+        what: String,
+    ) -> Option<String> {
+        if is_plain(tds, ty) || is_plain_chain(ty) {
+            return None;
+        }
+        if on_type(tds, ty) {
+            return Some(what);
+        }
+        walk(tds, ty, Held::Bare, own, seen).map(|w| format!("{}, on {}", what, w))
+    }
+    fn walk(
+        tds: &Typedefs,
+        ty: &Type,
+        held: Held,
+        own: bool,
+        seen: &mut Vec<(String, Held)>,
+    ) -> Option<String> {
+        let (name, si) = match &peel(tds, ty).val {
+            TypeT::FixedArray(t, _) => {
+                return part(tds, t, false, seen, "the elements of an array".to_string());
+            }
+            TypeT::TypeRef(TypeRefKind::Union(n)) => {
+                return tds.unions.get(&*n.val)?.members.iter().find_map(|m| {
+                    let what = format!("member `{}` of union {}", m.name, n.val);
+                    part(tds, &m.ty, false, seen, what)
+                });
+            }
+            TypeT::TypeRef(TypeRefKind::Struct(n)) => {
+                (n.val.to_string(), tds.structs.get(&*n.val)?)
+            }
+            _ => return None,
+        };
+        if seen.contains(&(name.clone(), held)) {
+            return None;
+        }
+        seen.push((name.clone(), held));
+        let decl = tds
+            .refined_structs
+            .get(&name)
+            .and_then(|r| refinements(tds, r).ok())
+            .is_some_and(|(_, _, bs)| !bs.is_empty());
+        let stated = match held {
+            Held::Contract => true,
+            Held::Target => si.elem_refine.is_some(),
+            Held::Bare => false,
+        };
+        if decl && !stated {
+            return Some(format!("struct {}", name));
+        }
+        for f in &si.fields {
+            if is_plain(tds, &f.ty) || is_plain_chain(&f.ty) {
+                continue;
+            }
+            let what = |w: &str| format!("{}field `{}` of struct {}", w, f.name, name);
+            if held != Held::Contract
+                && let Ok((_, _, bs)) = field_refinements(tds, &f.ty)
+                && !bs.is_empty()
+                && (f.inv.is_none() || bs.iter().any(|(.., p)| refine_states_own(tds, p)))
+            {
+                return Some(what(""));
+            }
+            let found = if let Some(t) = flex_elem(tds, &f.ty) {
+                part(tds, &t, false, seen, what("the elements of "))
+            } else {
+                match &peel(tds, &f.ty).val {
+                    TypeT::Pointer(t, _) => {
+                        if !own || !si.own.iter().any(|i| i.name == f.name) {
+                            None
+                        } else if on_type(tds, t) {
+                            Some(what("the target of "))
+                        } else {
+                            let one = extent(tds, &f.ty) == Some(Extent::One);
+                            let held = if one { Held::Target } else { Held::Bare };
+                            walk(tds, t, held, one, seen)
+                                .map(|w| format!("{}, on {}", what("the target of "), w))
+                        }
+                    }
+                    TypeT::FixedArray(t, _) => part(tds, t, false, seen, what("the elements of ")),
+                    _ => walk(tds, &f.ty, held, own, seen),
+                }
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+    walk(tds, ty, held, own, &mut Vec::new())
+}
+
+/// As `unstated_value`, for a value no contract holds: `what` is how to name
+/// the type itself when the clause is on it.
+fn part_unstated_value(tds: &Typedefs, ty: &Type, what: String) -> Option<String> {
+    match field_refinements(tds, ty) {
+        Ok((_, _, bs)) if !bs.is_empty() => Some(what),
+        _ => unstated_value(tds, ty, Held::Bare, false),
+    }
+}
+
+/// The refusal for what `unstated_value` finds in the value `whose`.
+fn unstated_value_err(tds: &Typedefs, ty: &Type, own: bool, whose: &str) -> Option<String> {
+    unstated_value(tds, ty, Held::Contract, own).map(|at| {
+        format!(
+            "{} has a `_refine_value` that cannot be stated there: it is on {}",
+            whose, at
+        )
+    })
+}
+
 fn collect_refinements(
     tds: &Typedefs,
     ty: &Type,
@@ -2765,7 +2952,8 @@ fn is_own_refine(tds: &Typedefs, p: &Expr) -> bool {
 /// Split a refinement clause into its ownership conjuncts and its
 /// propositional ones. Only `&&` is split: a disjunction of ownership is not
 /// something this model can state, and it would be dishonest to pretend the
-/// conjuncts stood alone.
+/// conjuncts stood alone. An `_exists` whose body states any ownership is one
+/// ownership conjunct, whatever else the body says.
 fn split_refine<'e>(
     tds: &Typedefs,
     p: &'e Expr,
@@ -2783,6 +2971,7 @@ fn split_refine<'e>(
             split_refine(tds, l, own, props);
             split_refine(tds, r, own, props);
         }
+        ExprT::Exists(.., body) if refine_states_own(tds, body) => own.push(inner),
         _ if is_own_refine(tds, inner) => own.push(inner),
         _ => props.push(inner),
     }
@@ -2793,6 +2982,13 @@ fn refine_states_own(tds: &Typedefs, p: &Expr) -> bool {
     let (mut own, mut props) = (Vec::new(), Vec::new());
     split_refine(tds, p, &mut own, &mut props);
     !own.is_empty()
+}
+
+/// Whether a refinement clause states any proposition.
+fn refine_states_prop(tds: &Typedefs, p: &Expr) -> bool {
+    let (mut own, mut props) = (Vec::new(), Vec::new());
+    split_refine(tds, p, &mut own, &mut props);
+    !props.is_empty()
 }
 
 fn slprop_refine<'e>(tds: &Typedefs, p: &'e Expr) -> Option<&'e InlinePulseCode> {
@@ -3250,7 +3446,7 @@ fn struct_refines(tds: &Typedefs, ty: &Type) -> Vec<Rc<Expr>> {
     tds.refined_structs
         .get(&*n.val.to_string())
         .and_then(|r| refinements(tds, r).ok())
-        .map(|(ps, _, _)| ps)
+        .map(|r| tds.clauses_of(r))
         .unwrap_or_default()
 }
 
@@ -3270,7 +3466,7 @@ fn field_refines(tds: &Typedefs, ty: &Type) -> Vec<FieldRefinement> {
     };
     let mut out = Vec::new();
     for f in &si.fields {
-        let Ok((mut ps, _, _)) = field_refinements(tds, &f.ty) else {
+        let Ok(mut ps) = field_refinements(tds, &f.ty).map(|r| tds.clauses_of(r)) else {
             continue;
         };
         let nested = embedded_field(tds, &f.ty);
@@ -3322,7 +3518,7 @@ fn embedded_decl_refines(tds: &Typedefs, fty: &Type) -> Vec<Rc<Expr>> {
     tds.refined_structs
         .get(&*child.val)
         .and_then(|r| refinements(tds, r).ok())
-        .map(|(ps, _, _)| ps)
+        .map(|r| tds.clauses_of(r))
         .unwrap_or_default()
 }
 
@@ -3744,9 +3940,31 @@ impl<'a> Spec<'a> {
         split_refine(self.tds, e, &mut own, &mut props);
         let mut parts = Vec::new();
         for o in own {
-            parts.push(match slprop_refine(self.tds, o) {
-                Some(code) => self.inline_pulse(code, w)?,
-                None => self.value(o, w)?,
+            parts.push(match (slprop_refine(self.tds, o), &strip_vattr(o).val) {
+                (Some(code), _) => self.inline_pulse(code, w)?,
+                (None, ExprT::Exists(v, ty, _, body)) => {
+                    let fty = fstar_type(self.tds, ty).ok_or_else(|| {
+                        format!(
+                            "a refinement against {}, which is {}",
+                            v.val,
+                            describe(self.tds.resolve(ty))
+                        )
+                    })?;
+                    let bound = self.bound_name(v);
+                    let mut env = self.env.clone();
+                    env.push_var_decl(v, ty.clone(), crate::env::LocalDeclKind::RValue);
+                    let inner = self.under_binder(&env, v, &bound);
+                    let mut t = inner.refinement(body, w)?;
+                    self.uses
+                        .borrow_mut()
+                        .extend(inner.uses.borrow().iter().cloned());
+                    let g = needed_guards(&inner.guards.borrow());
+                    if !g.is_empty() {
+                        t = format!("pure ({}) ** {}", g, t);
+                    }
+                    format!("(exists* ({}: {}). {})", bound, fty, t)
+                }
+                (None, _) => self.value(o, w)?,
             });
         }
         let mut cs = Vec::new();
@@ -3763,6 +3981,48 @@ impl<'a> Spec<'a> {
             parts.push("pure True".to_string());
         }
         Ok(parts.join(" ** "))
+    }
+
+    /// What to call the quantified `v` in the generated term. A `this` may
+    /// stand for a parameter of the same name, which the binder would capture.
+    fn bound_name(&self, v: &Ident) -> String {
+        let mut bound = format!("var_{}", v.val);
+        while self
+            .locals
+            .iter()
+            .any(|(n, t)| **n != *v.val && mentions_ident(t, &bound))
+        {
+            bound.push('\'');
+        }
+        bound
+    }
+
+    /// This translator inside a quantifier over `v`, which `env` declares and
+    /// the generated term calls `bound`.
+    fn under_binder<'b>(&'b self, env: &'b Env, v: &Ident, bound: &str) -> Spec<'b> {
+        let mut locals = self.locals.clone();
+        locals.insert(v.val.to_string(), bound.to_string());
+        Spec {
+            tds: self.tds,
+            env,
+            pointees: self.pointees.clone(),
+            old_vals: self.old_vals.clone(),
+            olds: self.olds.clone(),
+            arrays: self.arrays.clone(),
+            olens: self.olens.clone(),
+            owns: self.owns.clone(),
+            addrs: self.addrs.clone(),
+            guarded: self.guarded.clone(),
+            guards: RefCell::new(Vec::new()),
+            ret: self.ret.clone(),
+            locals,
+            uses: RefCell::new(HashSet::new()),
+            signed_ok: false,
+            valued: RefCell::new(Vec::new()),
+            maybes: self.maybes.clone(),
+            defined: RefCell::new(Vec::new()),
+            walks: self.walks.clone(),
+        }
     }
 
     /// Make the guards pushed since `mark` needed again: the proposition
@@ -3899,36 +4159,14 @@ impl<'a> Spec<'a> {
                 let fty = fstar_type(self.tds, ty).ok_or_else(|| {
                     format!("a quantifier over {}", describe(self.tds.resolve(ty)))
                 })?;
-                let bound = format!("var_{}", v.val);
+                let bound = self.bound_name(v);
                 let pattern;
                 let mut env = self.env.clone();
                 env.push_var_decl(v, ty.clone(), crate::env::LocalDeclKind::RValue);
-                let mut locals = self.locals.clone();
-                locals.insert(v.val.to_string(), bound.clone());
                 let found = if all { None } else { exists_witness(v, body) };
                 let mut witness = None;
                 let body = {
-                    let inner = Spec {
-                        tds: self.tds,
-                        env: &env,
-                        pointees: self.pointees.clone(),
-                        old_vals: self.old_vals.clone(),
-                        olds: self.olds.clone(),
-                        arrays: self.arrays.clone(),
-                        olens: self.olens.clone(),
-                        owns: self.owns.clone(),
-                        addrs: self.addrs.clone(),
-                        guarded: self.guarded.clone(),
-                        guards: RefCell::new(Vec::new()),
-                        ret: self.ret.clone(),
-                        locals,
-                        uses: RefCell::new(HashSet::new()),
-                        signed_ok: false,
-                        valued: RefCell::new(Vec::new()),
-                        maybes: self.maybes.clone(),
-                        defined: RefCell::new(Vec::new()),
-                        walks: self.walks.clone(),
-                    };
+                    let inner = self.under_binder(&env, v, &bound);
                     let p = inner.prop(body, w)?;
                     // A trigger is the term the body reads, translated the
                     // same way so the pattern matches it, but it states
@@ -6275,13 +6513,16 @@ fn struct_value_clauses(
     env: &Env,
     ty: &Type,
     this: &str,
-) -> Vec<Result<String, String>> {
+) -> Vec<(Rc<Expr>, Result<String, String>)> {
     if is_plain(tds, ty) || is_plain_chain(ty) {
         return Vec::new();
     }
-    let mut out: Vec<Result<String, String>> = struct_refines(tds, ty)
-        .iter()
-        .map(|p| value_clause(tds, env, ty, this, &[], p))
+    let mut out: Vec<(Rc<Expr>, Result<String, String>)> = struct_refines(tds, ty)
+        .into_iter()
+        .map(|p| {
+            let c = value_clause(tds, env, ty, this, &[], &p);
+            (p, c)
+        })
         .collect();
     for field in field_refines(tds, ty) {
         let mut at = this.to_string();
@@ -6300,26 +6541,19 @@ fn struct_value_clauses(
             })
             .collect();
         let fthis = format!("({}).fld_{}", at, field.field);
-        out.push(value_clause(
-            tds,
-            env,
-            &field.ty,
-            &fthis,
-            &siblings,
-            &field.clause,
-        ));
+        let c = value_clause(tds, env, &field.ty, &fthis, &siblings, &field.clause);
+        out.push((field.clause, c));
     }
     out
 }
 
 /// Whether a struct value of this type has a refinement `struct_value_clauses`
-/// does not see: a `_refine_value` or `_refine_uninit`, or one on the elements
-/// of an array field or, with `targets`, on what a pointer field points at. An
-/// ordinary function's contract states only the last kind, with the ownership.
+/// does not see: a `_refine_uninit`, a `_refine_value` on a bit-field or a
+/// union member, or a refinement on the elements of an array field or, with
+/// `targets`, on what a pointer field points at. An ordinary function's
+/// contract states only the last kind, with the ownership.
 fn hides_refinement(tds: &Typedefs, ty: &Type, targets: bool) -> bool {
-    let other = |r: Result<Refinements, String>| {
-        r.map_or(true, |(_, us, bs)| !us.is_empty() || !bs.is_empty())
-    };
+    let other = |r: Result<Refinements, String>| r.map_or(true, |(_, us, _)| !us.is_empty());
     let TypeT::TypeRef(TypeRefKind::Struct(n)) = &peel(tds, ty).val else {
         return false;
     };
@@ -6328,6 +6562,9 @@ fn hides_refinement(tds: &Typedefs, ty: &Type, targets: bool) -> bool {
         .get(&*n.val)
         .is_some_and(|r| other(refinements(tds, r)))
     {
+        return true;
+    }
+    if unstated_value(tds, ty, Held::Contract, false).is_some() {
         return true;
     }
     let Some(si) = tds.structs.get(&*n.val) else {
@@ -6406,7 +6643,7 @@ fn pure_param_clauses(
             this
         ));
     }
-    for c in struct_value_clauses(tds, env, ty, this) {
+    for (_, c) in struct_value_clauses(tds, env, ty, this) {
         out.push(c.map_err(refused)?);
     }
     Ok(out)
@@ -6497,14 +6734,23 @@ fn emit_pure_fn(
     // does. One that cannot be stated is not promised.
     let mut promised: Vec<String> = Vec::new();
     if pointee(tds, &decl.ret_type).is_none() {
-        let (ps, _, _) = refinements(tds, &decl.ret_type)?;
-        promised = ps
-            .iter()
-            .map(|p| value_clause(tds, env, &decl.ret_type, &sp.ret, &[], p))
-            .chain(struct_value_clauses(tds, env, &decl.ret_type, &sp.ret))
-            .filter_map(|c| c.ok())
-            .filter(|c| !names_itself(c))
-            .collect();
+        let ps = tds.clauses_of(refinements(tds, &decl.ret_type)?);
+        let clauses = ps
+            .into_iter()
+            .map(|p| {
+                let c = value_clause(tds, env, &decl.ret_type, &sp.ret, &[], &p);
+                (p, c)
+            })
+            .chain(struct_value_clauses(tds, env, &decl.ret_type, &sp.ret));
+        for (p, c) in clauses {
+            match c {
+                Ok(c) if !names_itself(&c) => promised.push(c),
+                Err(why) if tds.is_value_clause(&p) => {
+                    return Err(format!("the `_refine_value` on its result: {}", why));
+                }
+                _ => {}
+            }
+        }
     }
     // The parameters' refinements are part of the `requires`, and come first:
     // the clauses after them may need them to be well typed.
@@ -7136,6 +7382,11 @@ fn emit_fn(
                     .map(|f| (base.clone(), f, false)),
             );
             collect_valued(&mut refines_value, &mut refine_err, tds, &base, &arg.ty, bs);
+            if let Some(why) =
+                unstated_value_err(tds, &arg.ty, true, &format!("parameter {}", pname))
+            {
+                refine_err.get_or_insert(why);
+            }
         }
 
         let Some(pt) = pointee(tds, &arg.ty).filter(|_| !is_arrayptr(tds, &arg.ty)) else {
@@ -7197,6 +7448,12 @@ fn emit_fn(
                 let below = refinements(tds, pt)
                     .map(|(ps, _, _)| ps)
                     .unwrap_or_default();
+                let bs = above_pointer(tds, pt, bs);
+                refines_struct.extend(
+                    pointee_values(tds, pt)
+                        .into_iter()
+                        .map(|p| (base.clone(), pt.clone(), p)),
+                );
                 for cl in ps {
                     if below.iter().any(|q| Rc::ptr_eq(q, &cl)) {
                         refines_struct.push((base.clone(), pt.clone(), cl));
@@ -7219,6 +7476,17 @@ fn emit_fn(
                         .into_iter()
                         .map(|f| (base.clone(), f, true)),
                 );
+                if !is_plain(tds, pt)
+                    && !is_plain_chain(pt)
+                    && let Some(why) = unstated_value_err(
+                        tds,
+                        pt,
+                        extent(tds, &arg.ty) == Some(Extent::One),
+                        &format!("what parameter {} points to", pname),
+                    )
+                {
+                    refine_err.get_or_insert(why);
+                }
                 refines_uninit.extend(us.into_iter().map(|p| (base.clone(), arg.ty.clone(), p)));
                 // `_refine_always` means what it says: it holds of the storage
                 // as much as of the value. For an `_out` array that is the
@@ -7421,7 +7689,9 @@ fn emit_fn(
                 // Ownership stays inside the guard. A value proposition is
                 // instead conditional on non-nullness, so it says nothing
                 // about the arbitrary pointee witness on a null path.
-                Ok((ps, us, bs)) if us.is_empty() && bs.is_empty() => {
+                Ok((ps, us, bs))
+                    if us.is_empty() && above_pointer(tds, pt, bs.clone()).is_empty() =>
+                {
                     for cl in ps {
                         if refines_struct
                             .iter()
@@ -7429,7 +7699,7 @@ fn emit_fn(
                         {
                             continue;
                         }
-                        if slprop_refine(tds, &cl).is_some() {
+                        if refine_states_own(tds, &cl) {
                             null_payload.remove(&base);
                         }
                         // A parameter with no pointee -- an `_arrayptr`, say --
@@ -7861,6 +8131,33 @@ fn emit_fn(
         if g.array.is_some() {
             arrays.insert(g.name.clone());
         }
+        // The value satisfies the `_refine_value`s of its type at both ends,
+        // as what a pointer parameter points at does.
+        let gname = Rc::<str>::from(g.name.as_str()).with_loc(decl.name.loc.clone());
+        if let Some(gv) = env.lookup_global_var(&gname) {
+            let mut ty = &gv.ty;
+            if g.array.is_some()
+                && let TypeT::FixedArray(t, _) = &peel(tds, ty).val
+            {
+                ty = t;
+            }
+            refines_struct.extend(
+                pointee_values(tds, ty)
+                    .into_iter()
+                    .chain(struct_refines(ty))
+                    .filter(|p| tds.is_value_clause(p))
+                    .map(|p| (g.name.clone(), ty.clone(), p)),
+            );
+            refines_field.extend(
+                field_refines(tds, ty)
+                    .into_iter()
+                    .filter(|f| tds.is_value_clause(&f.clause))
+                    .map(|f| (g.name.clone(), f, true)),
+            );
+            if let Some(why) = unstated_value_err(tds, ty, false, &format!("global `{}`", g.name)) {
+                refine_err.get_or_insert(why);
+            }
+        }
     }
 
     let ret = fstar_type(tds, &decl.ret_type)
@@ -7920,6 +8217,43 @@ fn emit_fn(
                 })
                 .cloned(),
         );
+        // What a returned pointer's target satisfies is stated only when the
+        // contract hands the target over, which `_allocated` does.
+        let bs = match pointee(tds, &decl.ret_type) {
+            Some(pt) => {
+                if alloc.as_ref().is_some_and(|a| a != RAW_ALLOC) {
+                    let one = extent(tds, &decl.ret_type) == Some(Extent::One);
+                    let values = pointee_values(tds, pt);
+                    if let Some(why) = unstated_value_err(tds, pt, one, "what is returned") {
+                        refine_err.get_or_insert(why);
+                    }
+                    if !one
+                        && (!values.is_empty()
+                            || unstated_value(tds, pt, Held::Bare, false).is_some())
+                    {
+                        refine_err.get_or_insert(
+                            "an `_allocated` array is returned, and the `_refine_value` of its \
+                             elements cannot be stated there"
+                                .to_string(),
+                        );
+                    }
+                    refines_struct.extend(
+                        values
+                            .into_iter()
+                            .map(|p| ("return".to_string(), pt.clone(), p)),
+                    );
+                }
+                above_pointer(tds, pt, bs)
+            }
+            None => {
+                if let Some(why) =
+                    unstated_value_err(tds, &decl.ret_type, false, "what is returned")
+                {
+                    refine_err.get_or_insert(why);
+                }
+                bs
+            }
+        };
         collect_valued(
             &mut ret_valued,
             &mut refine_err,
@@ -8452,7 +8786,7 @@ fn emit_fn(
         }
         let mut out = Vec::new();
         for (base, ty, p) in &refines {
-            if slprop_refine(tds, p).is_some() {
+            if refine_states_own(tds, p) {
                 continue;
             }
             if stated(base, w) {
@@ -8492,9 +8826,9 @@ fn emit_fn(
     let refine_own = |w: When| -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for (base, ty, p) in &refines {
-            let Some(code) = slprop_refine(tds, p) else {
+            if !refine_states_own(tds, p) {
                 continue;
-            };
+            }
             // Ownership a parameter with no storage carries is stated at both
             // ends. A pure refinement need not be -- it is derivable from the
             // precondition -- but a resource is not a fact: handing it in and
@@ -8512,7 +8846,11 @@ fn emit_fn(
             // own Pulse -- a function pointer's `is_valid`, say -- so it is
             // spliced under the same rule as an `_inline_pulse` contract
             // clause, and refused with the same words when that rule says no.
-            let stated_own = match allocated_own(tds, ty, &format!("var_{}", base), None, code)? {
+            let allocated = match slprop_refine(tds, p) {
+                Some(code) => allocated_own(tds, ty, &format!("var_{}", base), None, code)?,
+                None => None,
+            };
+            let stated_own = match allocated {
                 Some(t) => {
                     // Only if the caller is giving it up: freeing what the
                     // `ensures` still promises back would be a body that
@@ -8527,7 +8865,13 @@ fn emit_fn(
                 }
                 None => {
                     let t = with_this(base, None, ty, p, w, false, None, &[], &|sp: &Spec, w| {
-                        sp.inline_pulse(code, w)
+                        let t = sp.refinement(p, w)?;
+                        let guards = needed_guards(&sp.guards.borrow());
+                        Ok(if guards.is_empty() {
+                            t
+                        } else {
+                            format!("pure ({}) ** {}", guards, t)
+                        })
                     })?;
                     // A spliced ownership refinement on a function pointer
                     // is taken at its word: nothing else could be granting
@@ -8575,7 +8919,7 @@ fn emit_fn(
                     .is_none()
                 {
                     return Err(format!(
-                        "parameter var_{} is an array of struct {}, whose `_refine` is not a \
+                        "parameter var_{} is an array of struct {}, whose refinement is not a \
                          proposition about the value of each element",
                         base, sn.val
                     ));
@@ -8586,6 +8930,13 @@ fn emit_fn(
                     None => format!("pure ({})", t),
                 });
                 continue;
+            }
+            if spec.arrays.contains(base) && tds.is_value_clause(p) {
+                return Err(format!(
+                    "{} is an array, and the `_refine_value` on the type of its elements cannot \
+                     be stated of each",
+                    base
+                ));
             }
             let pure_guarded = null_wrap.get(base).filter(|_| !refine_states_own(tds, p));
             let t = with_this(
@@ -8614,6 +8965,26 @@ fn emit_fn(
         for (base, field, via) in &refines_field {
             let p = &field.clause;
             let owns = refine_states_own(tds, p);
+            // The elements of an array have no `this` to bind here. What the
+            // record type says of the field they already satisfy.
+            if spec.arrays.contains(base) && tds.is_value_clause(p) {
+                if !owns
+                    && tds.structs.get(&field.container).is_some_and(|si| {
+                        si.fields
+                            .iter()
+                            .any(|f| f.name == field.field && f.inv.is_some())
+                    })
+                    && field_refinements(tds, &field.ty)
+                        .is_ok_and(|r| tds.clauses_of(r).iter().any(|q| Rc::ptr_eq(p, q)))
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "{} is an array, and the `_refine_value` on field `{}` of struct {} cannot \
+                     be stated of each element",
+                    base, field.field, field.container
+                ));
+            }
             // As for a refinement on the parameter itself: ownership in a
             // field of a struct passed by value is handed back, unless the
             // struct is consumed.
@@ -8902,11 +9273,23 @@ fn emit_fn(
                 format!(r"pure ({} /\ {})", guards.join(r" /\ "), prop)
             })
         };
+        let mut unstated = |p: &Rc<Expr>, why: &str| {
+            if tds.is_value_clause(p) {
+                value_err.get_or_insert(format!(
+                    "a `_refine_value` on the type of what is returned {}",
+                    why
+                ));
+            }
+        };
         for p in &ps {
             if refine_states_own(tds, p) {
+                unstated(
+                    p,
+                    "states ownership, which a struct returned by value cannot carry",
+                );
                 continue;
             }
-            if let Ok(t) = with_this(
+            match with_this(
                 "return",
                 Some((&ret_name, None, true)),
                 &decl.ret_type,
@@ -8917,12 +9300,24 @@ fn emit_fn(
                 &[],
                 &|sp: &Spec, w| pure_clause(sp, w, p),
             ) {
-                ret_own.push(t);
+                Ok(t) => ret_own.push(t),
+                Err(why) => unstated(p, &format!("cannot be stated: {}", why)),
             }
         }
         for field in field_refines(tds, &decl.ret_type) {
             let p = &field.clause;
-            if refine_states_own(tds, p) || matches!(extent(tds, &field.ty), Some(Extent::Array)) {
+            if refine_states_own(tds, p) {
+                unstated(
+                    p,
+                    "states ownership, which a struct returned by value cannot carry",
+                );
+                continue;
+            }
+            if matches!(extent(tds, &field.ty), Some(Extent::Array)) {
+                unstated(
+                    p,
+                    "is on an array field, whose elements the result does not own",
+                );
                 continue;
             }
             let mut this = ret_name.clone();
@@ -8947,7 +9342,7 @@ fn emit_fn(
                 })
                 .unwrap_or_default();
             let fthis = format!("({}).fld_{}", this, field.field);
-            if let Ok(t) = with_this(
+            match with_this(
                 "return",
                 Some((&fthis, None, false)),
                 &field.ty,
@@ -8958,7 +9353,8 @@ fn emit_fn(
                 &sibs,
                 &|sp: &Spec, w| pure_clause(sp, w, p),
             ) {
-                ret_own.push(t);
+                Ok(t) => ret_own.push(t),
+                Err(why) => unstated(p, &format!("cannot be stated: {}", why)),
             }
         }
     }
@@ -9704,6 +10100,14 @@ fn bit_unit(
     // what a read of any of them yields and there is only one unit.
     let mut declared = None;
     for (n, ty, _, _) in run {
+        if let Ok((ps, us, bs)) = field_refinements(tds, ty)
+            && !(ps.is_empty() && us.is_empty() && bs.is_empty())
+        {
+            return Err(format!(
+                "bit-field `{}` has a refinement, which no contract can state",
+                n
+            ));
+        }
         let Some((bytes, boolean, signed)) = scalar_shape(tds, ty) else {
             return Err(format!(
                 "bit-field `{}` is {}",
@@ -9793,10 +10197,10 @@ fn refine_prop(
     this_term: &str,
     siblings: &[(String, Rc<Type>, String)],
 ) -> Option<String> {
-    let (ps, _, _) = field_refinements(tds, fty).ok()?;
-    let ps: Vec<_> = ps
+    let ps: Vec<_> = tds
+        .clauses_of(field_refinements(tds, fty).ok()?)
         .into_iter()
-        .filter(|p| slprop_refine(tds, p).is_none())
+        .filter(|p| !refine_states_own(tds, p))
         .collect();
     let first = ps.first()?;
     let mut env = env.clone();
@@ -9912,7 +10316,7 @@ fn struct_invariant(tds: &Typedefs, env: &Env, fields: &[StructField]) -> Option
 /// at the array rather than dropped (see `refine_own` in `emit_fn_sig`).
 fn struct_elem_refine(tds: &Typedefs, env: &Env, name: &str) -> Option<String> {
     let r = tds.refined_structs.get(name)?;
-    let (ps, _, _) = refinements(tds, r).ok()?;
+    let ps = tds.clauses_of(refinements(tds, r).ok()?);
     let first = ps.first()?;
     let sty = TypeT::TypeRef(TypeRefKind::Struct(
         Rc::<str>::from(name).with_loc(first.loc.clone()),
@@ -12741,7 +13145,7 @@ fn emit_struct_own(tds: &Typedefs, name: &str) -> String {
 /// generated record type could have carried.
 fn has_pure_refine(tds: &Typedefs, ty: &Type) -> bool {
     match field_refinements(tds, ty) {
-        Ok((ps, us, _)) => !us.is_empty() || ps.iter().any(|p| slprop_refine(tds, p).is_none()),
+        Ok(r) => !r.1.is_empty() || tds.clauses_of(r).iter().any(|p| refine_states_prop(tds, p)),
         Err(_) => true,
     }
 }
@@ -12761,13 +13165,19 @@ fn field_written_refine(tds: &Typedefs, ty: &Type) -> bool {
     loop {
         t = match &t.val {
             TypeT::Refine(u, p) | TypeT::RefineAlways(u, p) => {
-                if slprop_refine(tds, p).is_none() {
+                if refine_states_prop(tds, p) {
+                    return true;
+                }
+                u
+            }
+            TypeT::RefineValue(u, _, _, p) => {
+                if !refine_states_own(tds, p) {
                     return true;
                 }
                 u
             }
             TypeT::RefineUninit(..) => return true,
-            TypeT::RefineValue(u, ..) | TypeT::Nullable(u) | TypeT::Overread(u) => u,
+            TypeT::Nullable(u) | TypeT::Overread(u) => u,
             _ => return false,
         };
     }
@@ -15370,6 +15780,16 @@ fn emit_globals(tds: &Typedefs, tu: &TranslationUnit) -> Vec<Chunk> {
         }
         let name = &gv.name.val;
         let mut out = String::new();
+        // A mutable global's `_refine_value` is in the contract of whatever
+        // owns it. An immutable one is a constant that no contract owns.
+        if gv.is_pure
+            && let Some(at) = part_unstated_value(tds, &gv.ty, "its type".to_string())
+        {
+            out += &format!(
+                "(* contract dropped: an immutable global is a constant, and the `_refine_value` on {} is not stated of it *)\n",
+                at
+            );
+        }
         // An array global is published as a sequence constant rather than as
         // an object. Nothing can write it -- that is what `_pure` says -- so a
         // subscript of it is `Seq.index`, with no ownership involved at all.
@@ -17869,8 +18289,16 @@ fn defined_names(code: &str) -> Vec<String> {
         }
         // `let x = e in` binds locally, however far left it is written. A
         // spliced definition's body runs down the left margin, so without
-        // this its local names would be published as the module's.
-        if words.clone().any(|w| w == "in") {
+        // this its local names would be published as the module's. An `in`
+        // inside brackets belongs to a term of the definition: a clause with
+        // an eliminated existential is a `let` of its own.
+        let mut depth = 0i32;
+        let local = line.split_whitespace().any(|w| {
+            depth += w.matches(['(', '{', '[']).count() as i32;
+            depth -= w.matches([')', '}', ']']).count() as i32;
+            w == "in" && depth == 0
+        });
+        if local {
             continue;
         }
         let name: String = name
@@ -36914,6 +37342,7 @@ fn old_mentions(e: &Expr, names: &HashSet<String>, under: bool) -> bool {
 /// whatever conversions the comparison put on it).
 fn exists_witness<'a>(v: &Ident, body: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
     match &body.val {
+        ExprT::Cast(p, t) if matches!(t.val, TypeT::SLProp) => exists_witness(v, p),
         ExprT::BinOp(BinOp::LogAnd, a, b) => exists_witness(v, a).or_else(|| exists_witness(v, b)),
         ExprT::BinOp(BinOp::Eq, l, r) => {
             fn is_v(e: &Expr, v: &Ident) -> bool {
