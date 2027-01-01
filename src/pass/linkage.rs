@@ -832,6 +832,7 @@ impl Renamer<'_> {
                 | StmtT::Continue
                 | StmtT::Return(None)
                 | StmtT::Goto(_)
+                | StmtT::ScopeEnd(_)
                 | StmtT::Error => {}
             }
         }

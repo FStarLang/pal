@@ -98,6 +98,12 @@ smaller than the width. Parentheses and implicit value conversions (including
 default promotions) are allowed. Dereferences, member/subscript reads,
 division, signed arithmetic, side effects, and other unsupported extra
 expressions are rejected rather than silently skipping their evaluation.
+An argument that is a pointer to non-`const` storage, or a struct holding one,
+is an error unless something says the callee does not write through it
+(`test/variadic_write`, `test/variadic_write_diag`): a `_requires` or
+`_ensures` on the callee (`_ensures(true)` will do), a body that does not use
+`va_start`, or a literal `printf` format without `%n`. Casting the argument to
+a pointer to `const` also works.
 Indirect variadic calls and variadic argument extraction are not supported.
 A variadic function cannot be `_pure`, since its result could depend on the
 arguments that are dropped, and a specification cannot pass variadic arguments
@@ -141,11 +147,17 @@ fn func_f (var_x: ptr) (#val_x: erased T)
 | `union u *x`             | also `union_u_own` (the live member's `_own`) when the contract reads through a pointer that member owns: `*x->a.p`, also under `_old` or `_live`; the body needs it to read through such a pointer or to lend the member whole. It is keyed on the union's whole value: a write to a field of the live member that the `_own` does not read (`x->a.n = 4`) carries it over, but a call that may write `*x` (non-`const`) must carry it in its own contract too, or the call is refused. A write to an owned pointer (`x->a.p = q`) or a switch of the live member leaves it keyed on the old value, so the function does not verify |
 | `_core_ref T *f` (a field)| nothing: a non-owning back-pointer, left out of the struct's `_own` |
 
-A function with no `_requires`/`_ensures` and no body PAL checks (only declared, or `_pal_admit`) keeps what it owns only as far as C's `const` does. For `const struct s *x` whose `struct_s_own` holds data reached through a pointer to non-`const`, `*x` is preserved but `struct_s_own` is required at `1.0R` and comes back at a new value, so a caller that only borrows `*x` cannot make the call; what `struct_s_own` reaches only through pointers to `const` (`const int *c`, `const int *const *cc`) and the lengths of its `_array` extents come back unchanged. A `const` on a pointer typedef (`const sp x`) is ignored. A body `--only-function` excludes is checked in a run of its own, so callers get the contract its declaration has there, as if the body were present. Still assumed of such a call: that memory outside what the contract owns (behind `_core_ref`, `_nullable`, `void *` or non-`_owning` union fields, other pointers, globals) is unchanged; that what it owns comes back unfreed and not resized (e.g. by `realloc`); and that the callee does not cast `const` away to write `*x` or what `_own` reaches through pointers to `const`, which C allows when the object was not *defined* `const` (C11 6.7.3p6).
+A function with no `_requires`/`_ensures` and no body PAL checks (only declared, or `_pal_admit`) keeps what it owns only as far as C's `const` does. For `const struct s *x` whose `struct_s_own` holds data reached through a pointer to non-`const`, `*x` is preserved but `struct_s_own` is required at `1.0R` and comes back at a new value, so a caller that only borrows `*x` cannot make the call; what `struct_s_own` reaches only through pointers to `const` (`const int *c`, `const int *const *cc`) and the lengths of its `_array` extents come back unchanged. A `const` on a pointer typedef (`const sp x`) is ignored. A body `--only-function` excludes is checked in a run of its own, so callers get the contract its declaration has there, as if the body were present. Still assumed of such a call: that memory outside what the contract owns (behind `_core_ref`, `_nullable` or non-`_owning` union fields, other pointers, globals) is unchanged; that what it owns comes back unfreed and not resized (e.g. by `realloc`); and that the callee does not cast `const` away to write `*x` or what `_own` reaches through pointers to `const`, which C allows when the object was not *defined* `const` (C11 6.7.3p6).
+
+A `void *` parameter of a function with no contract and no body PAL checks is not assumed to leave what it points at alone: no ownership can be stated of it, so a call that passes anything but `NULL` there is an error. Give the function a contract saying what it writes (`_ensures(true)` if nothing the caller can see), or declare the parameter `const void *` (`test/void_ptr_write_diag`). `memcpy`, `memmove`, `wmemcpy` and `wmemmove` without a contract are the exception, since C fixes their meaning. `memcpy(d, s, n)` and `memmove` of one whole object (`n` its size) is `*d = *s`. With `n` a constant or `k * sizeof(T)`, the first `k` elements of an array of `T` are copied from another array of `T`; `d` and `s` must be the start of the two arrays, and the arrays must not be in one object. Any other copy (between types, of part of an object, to or from the middle of an array) is an error (`test/memcpy_object`).
+
+`free(p)` is translated only while `p` is known to hold the start of a block: one this body allocated, one a call returned as `_allocated`, or an `_allocated` parameter. `p` may be any local or struct field the block's address was copied to, so `c = b; b++; free(c);` verifies. After `p++`, `p -= n`, `p = NULL` or `p = q` (unless `q` holds a block), after a loop or an arm of an `if`, `switch`, `?:`, `&&` or `||` that may do one of these, and after a call that may change `p` through `&p` (unless it ensures `*x == _old(*x)` for that parameter `x`), it is refused as "a `free` of a pointer not known to hold the start of an allocated block" (`test/free_moved_block`, `test/free_moved_block_diag`).
 
 `_nullable` and `_allocated` also apply to the return value: `_allocated _nullable T *f(...)` is the shape of an allocator.
 
 `_allocated _nullable _array T *f(...)` returns a fresh heap array: under `return != 0` the `_ensures` can name its contents and length (`return[k]`, `return._length`), and every cell must have been written before it is returned. A `char`-sized `malloc(n)` (no `sizeof` factor) allocates an array of `n` elements, and `memcpy(d, s, n)` from a `T` array of the same byte-sized type fills the first `n` cells of such a fresh block; its value is `d`, so `return memcpy(d, s, n);` works (`test/alloc_array_return`). `wmemcpy(d, s, n)` likewise fills the first `n` cells of a fresh `malloc(m * sizeof(wchar_t))` block from a `wchar_t` array, as musl's `wcsdup` does (`test/alloc_wide_return`). A caller cannot yet take over such a returned array.
+
+In the function that allocates it, an array from `calloc(n, sizeof(T))` can be accessed by element or by part of one (`p[i].f = v`, `p->f`, `(p + i)->f += v`, `p[i].a[j]`, `&p[i]` or `p + i` passed for a `T *`), and what is not written stays zero. This holds for a `T` made of integers, `_Bool`s, and arrays and structs of them. For any other `T` (one with a pointer field, say), and for `malloc`, an element holds no value at first: store it whole (`p[i] = (T){ ... };`) before accessing part of it, or PAL refuses the access. A loop that changes a `calloc`ed array forgets the values its `_invariant` does not state; there `p[j].f` can be named (`test/calloc_field_store`).
 
 The body may dereference a `_nullable` parameter only where a null test on it has settled that it is not null: in the matching arm of `if (p)`, `if (p != NULL)` or `if (!p) return ...;`, of `p ? ... : ...`, of `if (p && ...)` / `if (p == NULL || ...)`, or on the right of `p && ...` / `p == NULL || ...`. The translation opens the guard there (`elim_unless_null`) and closes it again where the arm ends. A contract still cannot mention `*p` of a `_nullable T *p`, and a `_refine` behind the guard keeps the body from opening it. A `_nullable _array` parameter's contents and length (`a[k]`, `a._length`) can be named; each clause that does is read under `a != 0`.
 
@@ -223,6 +235,7 @@ Inside `_invariant`:
 - Parameters and locals are in scope by name; there is no `this`. `_old(x)` is the value at function entry.
 - `_live(x)` is accepted but unnecessary (the frame is generated).
 - A local array (`size_t bs[4] = { 0 };`, or one cleared by `memset(bs, 0, sizeof bs)`) is named by its current contents, as an `_array` parameter is: `bs[i]` reads element `i`, with `i < 4` a well-formedness guard. The same holds in an `_assert`, an `if`'s `_ensures` and a label's `_ensures`. For an array declared without an initializer, reading `bs[i]` also claims that element has been written (`test/local_array_spec`, `test/local_array_spec_bad`).
+- A local holding a checked `malloc`/`calloc` block is named the same way: `b[i]` for an array of them, with `b._length` its length, and `*b` for a single initialized object. The invariant keeps the length, and the contents only of a block the loop does not change; what a loop's stores leave in the cells is for a clause to say. Freeing the block needs nothing. Passing it to an `_array` parameter, or returning it, needs every cell written, so after a loop that fills a `malloc`ed block the clause is needed: `_invariant(_forall(size_t j, j < k ==> b[j] == 0))` also claims the cells below `k` are written (`test/heap_loop_fill`, `test/heap_loop_fill_bad`). Without it F* rejects the call, at `array_somes`.
 - Ownership PAL does not generate — a helper predicate, part of an array named through an `_arrayptr` — goes in an slprop clause: `_invariant(_inline_pulse(Helpers.claim $(lo) $`arr))`. `` $`name `` there is quantified by the invariant (see `test/arrayptrs`).
 
 #### Pointers walked through an array
@@ -356,6 +369,8 @@ A parameter that has the name of a global or a `_let` hides it in the whole func
 
 A block-scope variable may not shadow a parameter, nor -- in a block other than an `if` arm or a loop body (including a `for` loop's init) -- a local of an enclosing block: PAL does not keep such a block as a scope of its own, so the outer name would mean the inner object after the block ends. Rename the local (`test/shadow_local_bad`).
 
+A local's lifetime is its block's, as in C: once control leaves the block -- by its end, `break`, `continue`, `goto` or `return` -- PAL has given up the ownership of a local whose address was taken, and of a compound literal, so a pointer to it can no longer be dereferenced, passed on as an owned pointer, or used in a clause (`test/block_local_dangling_diag`). Declare the object outside the block when a pointer to it is used after the block. A local whose address is never taken is released at the end of the enclosing function, `if` arm or loop body, which no C code can tell apart. `test/block_local_addr` has the uses that verify.
+
 ### Refinements for data types
 
 PAL generates predicates for compound types (`palow.md`). These can be further enriched with user-supplied predicates carried by the type itself:
@@ -365,10 +380,22 @@ PAL generates predicates for compound types (`palow.md`). These can be further e
 | `_refine(p)`                | when the value is initialized             |
 | `_refine_always(p)`         | always, even when uninitialised           |
 | `_refine_uninit(p)`         | only when uninitialised (`_out` parameters) |
-| `_refine_value(bind, pred)` | as `_refine`, but binding name is `bind`  |
+| `_refine_value(T v, pred)`  | as `_refine`, for some value `v` of type `T` that `pred` relates to `this` |
 | `_refines(p)` (on a field)  | as `_refine`, with the struct's other fields in scope by name |
 
 A refinement does *not* change the runtime representation. A pure refinement is stated as a `pure` conjunct beside the ownership of a value of that type, wherever the contract states that ownership (parameter, pointee, return value), at both ends. A refinement cast to `_slprop` is ownership: it is stated in `requires`, and also in `ensures` unless the parameter is `_consumes`.
+
+`_refine_value(T v, pred)` says that `pred` holds for some `v`. On a parameter, a pointer field, a returned value or a typedef of one, `v` is an argument of the generated contract, which a `_letimpure` accessor can read. On a struct declaration, on a scalar or struct field and on what a pointer parameter points to it is `_exists(T v, pred)`, or `exists* v. pred` when `pred` is ownership, stated wherever a `_refine` in the same place is:
+
+```c
+struct _refine_value(uint32_t v, v == this.n && v < 5) small { uint32_t n; };
+
+uint32_t get(struct small *p) _ensures(return < 5) { return p->n; }
+```
+
+`T` is a single type name; `v == e` in `pred` spares the solver from having to find `v`. PAL reports an error where a contract holds a refined value but cannot state its `_refine_value`: on the elements of a flexible array member or of an owned buffer, on a member of an `_overlay` union, on a bit-field, on a typedef'd scalar that is the element of an `_array` parameter or the target of an owned pointer field, on an immutable global (except through a field, whose record type has it), and, when it states ownership, on a struct returned by value or in an `_array` (`test/refine_value_struct`, `test/refine_value_struct_bad`, `test/refine_value_struct_diag`).
+
+A refinement on part of a value holds wherever the whole does: on every element of an array field, on a union member while it is the active one, and on a mutable global in the contract of each function that owns it. PAL reports an error if it cannot state one there (`test/refine_parts`, `test/refine_parts_bad`, `test/refine_parts_diag`).
 
 **On a typedef** — the refinement fires for every use of the typedef.
 
@@ -490,7 +517,7 @@ Notes:
 
 ## Function attributes
 
-- `_pure` — function has no effects; callable in spec position. Refused on a variadic function. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, `_refine_value`, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
+- `_pure` — function has no effects; callable in spec position. Refused on a variadic function. A `_refine` on a parameter is part of its precondition, which every call must meet, in a specification too: `_ensures(return == f(x))` needs the refinement of `x` stated before the call (`_ensures(x < 100 && return == f(x))`), as it needs a `_requires` of `f`. Without a body the contract is assumed, so a function that promises something and has a refinement no term can require (`*this`, `this._length`, a `_refine_value` on the parameter, ownership, a pointer to a refined type) is an ordinary function, which a specification may not call, and is an error if its contract could not state the refinement either. With a body, or without an `_ensures`, the invariants of a struct type are not required of an argument (`test/pure_refine`, `test/pure_refine_bad`, `test/pure_refine_diag`).
 - `_total` — the function terminates. Accepted, but currently ignored: function pointers are always the divergent kind (`of_fn_div`, `call_div`).
 - `_rec` — recursive (must be paired with `_decreases`).
 - `_pal_ignore` — omit a declaration from translation.

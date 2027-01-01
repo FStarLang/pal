@@ -2,7 +2,8 @@
 //! local a name of its own.
 //!
 //! The IR has no block scopes: the frontend splices a plain `{ ... }` block,
-//! and the declarations of a `for` header, into the enclosing statement list.
+//! and the declarations of a `for` header, into the enclosing statement list,
+//! leaving a `ScopeEnd` where a local whose address is taken ends.
 //! It refuses real shadowing there, so when one list declares a name twice the
 //! earlier object's scope has ended -- `{ int i; } { int i; }`, or two
 //! `for (int i = ...)` loops. Later passes know a variable by its name, though,
@@ -181,6 +182,11 @@ fn stmts(list: &mut Stmts, inherited: &Renames, names: &mut Names) {
             StmtT::GotoBlock { body, ensures, .. } => {
                 exprs(Rc::make_mut(ensures), r);
                 stmts(Rc::make_mut(body), r, names);
+            }
+            StmtT::ScopeEnd(n) => {
+                if let Some(m) = r.get(&n.val) {
+                    *n = m.clone();
+                }
             }
             StmtT::Break | StmtT::Continue | StmtT::Goto(_) | StmtT::Error => {}
         }

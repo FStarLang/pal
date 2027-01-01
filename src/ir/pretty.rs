@@ -635,6 +635,9 @@ impl PrettyIR for StmtT {
                 .append(");")
                 .nest(2)
                 .group(),
+            StmtT::ScopeEnd(name) => RcDoc::text("_scope_end(")
+                .append(name.val.to_string())
+                .append(RcDoc::text(");")),
             StmtT::Goto(label) => RcDoc::text("goto ")
                 .append(RcDoc::text(label.val.to_string()))
                 .append(";"),
