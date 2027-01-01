@@ -470,8 +470,9 @@ hint before the first is used, and `$arg` out of range or outside a hint
 
 Inside an expression, `(_ghost_stmt(S), e)` runs `S` where C evaluates the
 comma: in an operand of `&&`, `||` or `?:`, only when that operand is
-evaluated, and in a loop condition each time it is evaluated
-(`test/ghost_in_expr`). Like a statement-level step, it grants the body
+evaluated, and in a loop condition each time it is evaluated, a name its
+`let` binds being in scope in the condition only (`test/ghost_in_expr`,
+`test/ghost_let_in_guard`). Like a statement-level step, it grants the body
 access to the objects it names. Only a plain step can stand there: PAL
 refuses a `$witness`, `pal_at_call`, `pal_next_if`, `$activate` or
 `$unfold`/`$fold`/`$scattered`/`$gathered`/`$released` step inside an
