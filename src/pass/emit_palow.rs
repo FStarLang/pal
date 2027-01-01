@@ -19469,6 +19469,26 @@ enum Scattering {
     Block(usize),
 }
 
+/// An array field of an object being filled: its slot, its elements' Palow
+/// name and size, and how many there are.
+struct FillingArray {
+    slot: usize,
+    pn: String,
+    esize: String,
+    len: u64,
+}
+
+impl FillingArray {
+    /// Put element `k` back into the array at `arr`.
+    fn unfocus(&self, arr: &str, k: &str) -> String {
+        format!(
+            "array_unfocus (maybe_repr {0}_repr (SizeT.v {1})) {2} {1} {0}_alignof {3}sz ({1} \
+             `SizeT.mul` {3}sz);",
+            self.pn, self.esize, arr, k
+        )
+    }
+}
+
 /// The array shape of an allocated block.
 #[derive(Clone)]
 struct ArrayBlock {
@@ -19946,6 +19966,9 @@ struct Body<'a> {
     /// again: a contract may hold a second, weaker validity for the same
     /// address, and `_` would let Pulse pick that one instead.
     seeded: Vec<(String, String, String, String)>,
+    /// Each array field opened to be filled: the step that opened it, and the
+    /// object it is a field of.
+    opened_fills: Vec<(String, String)>,
     /// The functions whose seeded validity has since been handed to a call
     /// inside an aggregate. What comes back is the same fact, but stated at
     /// the value the callee's postcondition binds, so the term that was
@@ -23256,10 +23279,9 @@ impl<'a> Body<'a> {
     fn scatter_started(&self, t: Scattering, a: &str) -> bool {
         !self.scattered_set(t).is_empty()
             || self.prescattered.contains(a)
-            || self
-                .nested_scatter
-                .iter()
-                .any(|(at, (pa, _, _))| pa == a && self.scatter_target(at).is_some())
+            || self.nested_scatter.iter().any(|(at, (pa, _, _))| {
+                pa == a && (self.scatter_target(at).is_some() || self.filling_array(at).is_some())
+            })
     }
 
     /// The struct a scatter-able struct's fields are, by name, when it has
@@ -23277,14 +23299,301 @@ impl<'a> Body<'a> {
             .then(|| si.fields.iter().map(|x| x.name.clone()).collect())
     }
 
+    /// The array field at `a`, if it is being filled one element at a time.
+    /// Its slot's `scattered` names the elements that hold a value.
+    fn filling_array(&self, a: &str) -> Option<FillingArray> {
+        let (_, psn, pf) = self.nested_scatter.get(a)?;
+        let slot = self
+            .slots
+            .iter()
+            .rposition(|s| s.addr == a && !s.init && s.array.is_some())?;
+        let si = self.tds.structs.get(psn.strip_prefix("struct_")?)?;
+        match &si.fields.iter().find(|f| f.name == *pf)?.shape {
+            FieldShape::Array { pn, esize, len } => Some(FillingArray {
+                slot,
+                pn: pn.clone(),
+                esize: format!("{}sz", esize),
+                len: *len,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether anything is storage that holds no value yet.
+    fn any_unfilled(&self) -> bool {
+        self.slots.iter().any(|s| !s.init) || self.blocks.iter().any(|b| !b.init)
+    }
+
+    /// The field `f` of `base` as an array being filled, if `base` is storage
+    /// that holds no value yet. The first access breaks the object into its
+    /// fields, as the first write to a scalar field does, and the array's
+    /// storage becomes a slot of its own, whose elements are `option`s.
+    fn filling_field(&mut self, base: &Expr, f: &Ident) -> Result<Option<ArrayPlace>, String> {
+        if !self.any_unfilled() {
+            return Ok(None);
+        }
+        // A union that holds no value yet has no member to fill part of.
+        let mut outer = strip_vattr(base);
+        while let ExprT::Member(b, _) | ExprT::Index(b, _) = &outer.val {
+            if self.union_of(b).is_some() {
+                return Ok(None);
+            }
+            outer = strip_vattr(b);
+        }
+        let mut probe = self.clone();
+        let Ok(ff) = probe.open_field(base, f, true) else {
+            return Ok(None);
+        };
+        let Some(t) = probe.scatter_target(&ff.a) else {
+            return Ok(None);
+        };
+        if probe.prescattered.contains(&ff.a) || probe.scatter_fields(&ff.sn).is_none() {
+            return Ok(None);
+        }
+        let fty = probe.field_ty(base, f)?;
+        let (Some(FieldShape::Array { pn, esize, len }), Some((elem, _))) =
+            (field_shape(self.tds, &fty), flat_array(self.tds, &fty))
+        else {
+            return Ok(None);
+        };
+        let whole = probe.scattered_set(t).contains(&ff.field);
+        if !whole && probe.filling_array(&ff.at).is_none() {
+            let Some(ety) = fstar_type(self.tds, &elem) else {
+                return Ok(None);
+            };
+            if !probe.scatter_started(t, &ff.a) {
+                probe
+                    .lines
+                    .push(format!("{}_scatter_uninit {};", ff.sn, ff.a));
+            }
+            let open = format!(
+                "unfold array_pts_to_uninit {}_repr {} (SizeT.v {}_alignof) {} {};",
+                pn, esize, pn, len, ff.at
+            );
+            probe.lines.push(open.clone());
+            probe.opened_fills.push((open, ff.a.clone()));
+            probe
+                .nested_scatter
+                .insert(ff.at.clone(), (ff.a, ff.sn, ff.field));
+            probe.push_filling(&ff.at, &pn, ety, Some((format!("{}sz", esize), true)));
+        }
+        *self = probe;
+        Ok(Some(ArrayPlace {
+            addr: ff.at,
+            pn,
+            esize: format!("{}sz", esize),
+            base: 0,
+            close_read: ff.close_read,
+            close_write: ff.close_write,
+            maybe: !whole,
+            walk: None,
+        }))
+    }
+
+    /// A slot for a part of an object being filled. Its storage is the
+    /// enclosing object's, which is where it is released.
+    fn push_filling(
+        &mut self,
+        at: &str,
+        pn: &str,
+        fstar_ty: String,
+        array: Option<(String, bool)>,
+    ) {
+        self.slots.push(Slot {
+            name: format!("*{}", at),
+            addr: at.to_string(),
+            palow_ty: pn.to_string(),
+            fstar_ty,
+            init: false,
+            array,
+            global: true,
+            union_arm: None,
+            filling: None,
+            holds_fn: BTreeMap::new(),
+            holds_block: BTreeMap::new(),
+            scattered: BTreeSet::new(),
+            ended: None,
+        });
+    }
+
+    /// Move the steps that open an array field to be filled out of the arms of
+    /// an `if` that both take them, to before it. They bind the array's
+    /// contents, and Pulse does not join two arms that each bind their own.
+    fn hoist_fills(&mut self, then: &mut Vec<String>, els: &mut Vec<String>) {
+        for (open, obj) in self.opened_fills.clone() {
+            if !then.contains(&open) || !els.contains(&open) {
+                continue;
+            }
+            // The object has to be in pieces first, and so what it is part of.
+            let scatters = |arm: &[String]| -> Vec<String> {
+                arm.iter()
+                    .take_while(|l| **l != open)
+                    .filter(|l| {
+                        l.split_once("_scatter_uninit ")
+                            .and_then(|(_, a)| a.strip_suffix(';'))
+                            .is_some_and(|a| obj == a || obj.contains(&format!("{} +!", a)))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let steps = scatters(then);
+            if steps != scatters(els) || steps.iter().any(|l| l.contains("`SizeT.mul`")) {
+                continue;
+            }
+            for l in steps.into_iter().chain([open]) {
+                for arm in [&mut *then, &mut *els] {
+                    let at = arm.iter().position(|x| *x == l).unwrap();
+                    arm.remove(at);
+                }
+                self.lines.push(l);
+            }
+        }
+    }
+
+    /// Refuse an access to element `k` of an array being filled that the
+    /// record of what was written cannot follow.
+    fn check_filling(&self, arr: &str, k: Option<u64>, writing: bool) -> Result<(), String> {
+        let Some(fa) = self.filling_array(arr) else {
+            return Ok(());
+        };
+        let field = &self.nested_scatter[arr].2;
+        // The array is held around an element being filled field by field, so
+        // no other element is in reach.
+        if let Some((_, (_, _, open))) = self
+            .nested_scatter
+            .iter()
+            .find(|(at, (pa, _, _))| pa == arr && self.scatter_target(at).is_some())
+        {
+            return Err(format!(
+                "an access to array field `{}` while only some fields of its element {} have \
+                 been written; write the others first",
+                field, open
+            ));
+        }
+        match k {
+            Some(k) if !writing && !self.slots[fa.slot].scattered.contains(&k.to_string()) => {
+                Err(format!(
+                    "a read of element {} of array field `{}`, which has not been written",
+                    k, field
+                ))
+            }
+            None if writing => Err(format!(
+                "a write at a variable index of array field `{}`, in an object that holds no \
+                 value yet; write its elements at constant indices, or give the whole object a \
+                 value first",
+                field
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// `a[i]` as the base of a field access, where `a` is an array field being
+    /// filled and the element holds no value yet: the element's storage is
+    /// taken out of the array, to be filled field by field. Returns its
+    /// address; the write to its last field puts it back.
+    fn filling_elem(
+        &mut self,
+        base: &Expr,
+        writing: bool,
+    ) -> Result<Option<(String, Vec<String>, Vec<String>)>, String> {
+        let ExprT::Index(arr, idx) = &strip_vattr(base).val else {
+            return Ok(None);
+        };
+        let mut root = strip_vattr(arr);
+        while let ExprT::Index(inner, _) = &root.val {
+            root = strip_vattr(inner);
+        }
+        if !matches!(root.val, ExprT::Member(..)) || !self.any_unfilled() {
+            return Ok(None);
+        }
+        let mut probe = self.clone();
+        let Ok(ap) = probe.array_place(arr) else {
+            return Ok(None);
+        };
+        let Some(fa) = probe.filling_array(&ap.addr) else {
+            return Ok(None);
+        };
+        let Some(k) = const_index(&strip_vattr(idx).val) else {
+            probe.check_filling(&ap.addr, None, writing)?;
+            return Ok(None);
+        };
+        let k = k + ap.base;
+        let key = k.to_string();
+        if probe.slots[fa.slot].scattered.contains(&key) {
+            return Ok(None);
+        }
+        let off = format!("({} `SizeT.mul` {}sz)", fa.esize, k);
+        let at = format!("({} +! {})", ap.addr, off);
+        if !(probe.nested_scatter.contains_key(&at) && probe.scatter_target(&at).is_some()) {
+            probe.check_filling(&ap.addr, Some(k), writing)?;
+            if probe.scatter_fields(&fa.pn).is_none() {
+                return Err(format!(
+                    "a write to part of an element of array field `{}`, which holds no value yet; \
+                     store the whole element first",
+                    probe.nested_scatter[&ap.addr].2
+                ));
+            }
+            let repr = format!("(maybe_repr {}_repr (SizeT.v {}))", fa.pn, fa.esize);
+            probe.lines.extend([
+                format!(
+                    "array_offset_fits {} {} {} {}_alignof {}sz;",
+                    repr, ap.addr, fa.esize, fa.pn, k
+                ),
+                format!(
+                    "array_focus {} {} {} {}_alignof {}sz {};",
+                    repr, ap.addr, fa.esize, fa.pn, k, off
+                ),
+                format!("elem_maybe_reveal {}_repr {} {};", fa.pn, fa.esize, at),
+                format!("{}_claim_uninit {};", fa.pn, at),
+            ]);
+            let ety = probe.slots[fa.slot].fstar_ty.clone();
+            probe
+                .nested_scatter
+                .insert(at.clone(), (ap.addr, String::new(), key));
+            probe.push_filling(&at, &fa.pn, ety, None);
+        }
+        *self = probe;
+        Ok(Some((at, ap.close_read, ap.close_write)))
+    }
+
+    /// Element `k` of the array being filled at `arr` now holds a value. The
+    /// last one makes the array a value, and so a written field of the object
+    /// around it.
+    fn fill_element(&mut self, arr: &str, k: &str, close: &mut Vec<String>) {
+        let Some(fa) = self.filling_array(arr) else {
+            return;
+        };
+        let done = &mut self.slots[fa.slot].scattered;
+        done.insert(k.to_string());
+        if done.len() as u64 == fa.len {
+            close.push(format!(
+                "array_somes {}_repr {} {} {}_alignof;",
+                fa.pn, arr, fa.esize, fa.pn
+            ));
+            done.clear();
+            self.mark_slot_initialized(fa.slot);
+            self.gather_enclosing(arr, close);
+        }
+    }
+
     /// The object at `a` has just become a value. If it is a struct-typed
     /// field of an object that is still being filled, that field now counts
     /// as written there -- and if it was the last one, the enclosing object
-    /// is gathered too, and so on outwards.
+    /// is gathered too, and so on outwards. An element of an array goes back
+    /// into the array first.
     fn gather_enclosing(&mut self, a: &str, close: &mut Vec<String>) {
         let Some((pa, psn, pf)) = self.nested_scatter.remove(a) else {
             return;
         };
+        if let Some(fa) = self.filling_array(&pa) {
+            close.extend([
+                format!("{}_to_elem {};", fa.pn, a),
+                format!("elem_maybe_put {}_repr {} {};", fa.pn, fa.esize, a),
+                fa.unfocus(&pa, &pf),
+            ]);
+            self.fill_element(&pa, &pf, close);
+            return;
+        }
         let (Some(t), Some(names)) = (self.scatter_target(&pa), self.scatter_fields(&psn)) else {
             return;
         };
@@ -23490,7 +23799,8 @@ impl<'a> Body<'a> {
         // the steps are simply abandoned here.
         let mark = self.lines.len();
         let closing = self.pending_close.len();
-        let a = match self.tracked_place_key(b2) {
+        let elem = self.filling_elem(b2, writing)?.map(|(at, _, _)| at);
+        let a = match elem.or_else(|| self.tracked_place_key(b2)) {
             Some(a) => a,
             None => match self.addr_only(b2) {
                 Ok(a) if self.lines.len() == mark && self.pending_close.len() == closing => a,
@@ -23811,6 +24121,9 @@ impl<'a> Body<'a> {
         if let Some((g, i)) = self.global_elem(base)? {
             let (at, close) = self.acquire_global_elem(&g, &i);
             return Ok((at, vec![close.clone()], vec![close]));
+        }
+        if let Some(r) = self.filling_elem(base, writing)? {
+            return Ok(r);
         }
         // The same for `a[i].f`, and for every kind of array there is: a
         // parameter, a local, a global, an allocated block. Which of them the
@@ -24773,6 +25086,9 @@ impl<'a> Body<'a> {
                         walk: None,
                     });
                 }
+                if let Some(ap) = self.filling_field(base, f)? {
+                    return Ok(ap);
+                }
                 let ff = self.focus_field(base, f, false)?;
                 // A read goes back with the field's read-only unfocus, which
                 // hands the struct back at the very value it had. The general
@@ -24827,13 +25143,28 @@ impl<'a> Body<'a> {
             let ff = probe.open_field(base, f, true)?;
             if let Some(target) = probe.scatter_target(&ff.a) {
                 let maybe = !probe.scattered_set(target).contains(&*f.val);
+                // A write to an element has already taken the array out.
+                probe.check_filling(&ff.at, Some(0), true)?;
+                let started = probe.filling_array(&ff.at);
+                if let Some(fa) = &started {
+                    probe.nested_scatter.remove(&ff.at);
+                    probe.slots[fa.slot].scattered.clear();
+                    probe.slots[fa.slot].init = true;
+                    // Keeps the object in pieces until the field is recorded.
+                    probe.prescattered.insert(ff.a.clone());
+                }
                 if let Some(focus) = probe.scattered_field(&ff, f, &pn, true) {
                     let mut close_write = Vec::new();
+                    if started.is_some() {
+                        probe.prescattered.remove(&ff.a);
+                    }
                     if maybe {
-                        probe.lines.push(format!(
-                            "unfold array_pts_to_uninit {}_repr {} (SizeT.v {}_alignof) {} {};",
-                            pn, esize, pn, len, ff.at
-                        ));
+                        if started.is_none() {
+                            probe.lines.push(format!(
+                                "unfold array_pts_to_uninit {}_repr {} (SizeT.v {}_alignof) {} {};",
+                                pn, esize, pn, len, ff.at
+                            ));
+                        }
                         close_write.push(format!(
                             "array_somes {}_repr {} {}sz {}_alignof;",
                             pn, ff.at, esize, pn
@@ -24958,6 +25289,8 @@ impl<'a> Body<'a> {
                 }
             }
         };
+        let constant = i.strip_suffix("sz").and_then(|d| d.parse::<u64>().ok());
+        self.check_filling(&arr, constant, writing)?;
         let off = format!("({} `SizeT.mul` {})", esize, i);
         // A walked pointer is focused where it points, but the ownership is
         // the array's, so the element is found relative to the base.
@@ -25089,6 +25422,9 @@ impl<'a> Body<'a> {
                 close_write.push(format!("{}_unfocus_{} {};", un, arm, arr));
                 self.slots.remove(si);
             }
+        }
+        if writing && let Some(k) = constant {
+            self.fill_element(&arr, &k.to_string(), &mut close_write);
         }
         close_read.extend(cl_read);
         close_write.extend(cl_write);
@@ -35357,6 +35693,7 @@ impl<'a> Body<'a> {
                     }
                 }
                 let pure_join = pure_join || join.is_some();
+                self.hoist_fills(&mut then.lines, &mut els.lines);
                 self.lines.push(format!("if ({})", c));
                 if let Some(contract) = &source_contract {
                     self.lines.push(format!("  {contract}"));
@@ -36326,11 +36663,16 @@ impl<'a> Body<'a> {
                     .collect(),
                 nested_scatter: self.nested_scatter.clone(),
                 prescattered: self.prescattered.clone(),
-                extra_slots: self.slots[mark..]
-                    .iter()
-                    .filter(|s| self.nested_scatter.contains_key(&s.addr))
-                    .cloned()
-                    .collect(),
+                extra_slots: {
+                    let mut extra: Vec<Slot> = self.slots[mark..]
+                        .iter()
+                        .filter(|s| self.nested_scatter.contains_key(&s.addr))
+                        .cloned()
+                        .collect();
+                    // Arms may open the same parts in a different order.
+                    extra.sort_by(|a, b| a.addr.cmp(&b.addr));
+                    extra
+                },
                 holds: self.slots[..mark]
                     .iter()
                     .map(|s| (s.holds_fn.clone(), s.holds_block.clone()))
@@ -36421,22 +36763,30 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// The written fields of a scattered slot, with the ghost step that turns
-    /// each back into storage.
-    fn scattered_field_names(&self, i: usize) -> Vec<(String, String)> {
-        let sn = self.slots[i].palow_ty.strip_prefix("struct_").unwrap_or("");
-        let Some(si) = self.tds.structs.get(sn) else {
-            return Vec::new();
+    /// Give up the values of the fields written so far in slot `i`, at `addr`.
+    fn forget_scattered(&mut self, i: usize, addr: &str) {
+        let pn = self.slots[i].palow_ty.clone();
+        let Some(si) = pn
+            .strip_prefix("struct_")
+            .and_then(|sn| self.tds.structs.get(sn))
+        else {
+            return;
         };
-        si.fields
-            .iter()
-            .filter(|f| self.slots[i].scattered.contains(&f.name))
-            .filter_map(|f| match &f.shape {
-                FieldShape::One { pn } => Some((f.name.clone(), format!("{}_forget", pn))),
-                FieldShape::Unaligned { pn } => Some((f.name.clone(), format!("{}_forget_u", pn))),
-                FieldShape::Array { .. } | FieldShape::Flex { .. } => None,
-            })
-            .collect()
+        for f in &si.fields {
+            if !self.slots[i].scattered.contains(&f.name) {
+                continue;
+            }
+            let at = format!("({} +! {}_offsetof_{})", addr, pn, f.name);
+            self.lines.push(match &f.shape {
+                FieldShape::One { pn } => format!("{}_forget {};", pn, at),
+                FieldShape::Unaligned { pn } => format!("{}_forget_u {};", pn, at),
+                FieldShape::Array { pn, esize, len } => format!(
+                    "array_forget_all {}_repr {} {}sz {}_alignof {}sz;",
+                    pn, at, esize, pn, len
+                ),
+                FieldShape::Flex { .. } => continue,
+            });
+        }
     }
 
     /// Put back every struct-typed field of the object at `a` that is still
@@ -36451,20 +36801,40 @@ impl<'a> Body<'a> {
             .map(|(k, _)| k.clone())
             .collect();
         let mut any = false;
+        let parent = self.filling_array(a);
         for k in kids {
-            self.nested_scatter.remove(&k);
-            let Some(j) = self.slots.iter().rposition(|s| s.addr == k && !s.init) else {
+            let array = self.filling_array(&k);
+            let slot = self.slots.iter().rposition(|s| s.addr == k && !s.init);
+            if slot.is_some() {
+                self.unwind_nested(&k);
+            }
+            let (_, _, field) = self.nested_scatter.remove(&k).unwrap();
+            let Some(j) = slot else {
                 continue;
             };
             any = true;
-            self.unwind_nested(&k);
             let pn = self.slots[j].palow_ty.clone();
-            for (name, p) in self.scattered_field_names(j) {
-                self.lines
-                    .push(format!("{} ({} +! {}_offsetof_{});", p, k, pn, name));
+            if let Some(fa) = array {
+                self.lines.push(format!(
+                    "fold (array_pts_to_uninit {}_repr (SizeT.v {}) (SizeT.v {}_alignof) {} {});",
+                    pn, fa.esize, pn, fa.len, k
+                ));
+                self.slots[j].scattered.clear();
+                continue;
             }
+            self.forget_scattered(j, &k);
             self.lines.push(format!("{}_gather_uninit {};", pn, k));
             self.slots[j].scattered.clear();
+            if let Some(fa) = &parent {
+                self.lines.extend([
+                    format!("{}_reveal_uninit {};", pn, k),
+                    format!(
+                        "fold (elem_pts_to (maybe_repr {}_repr (SizeT.v {})) {} 1.0R (None #{}));",
+                        pn, fa.esize, k, self.slots[j].fstar_ty
+                    ),
+                    fa.unfocus(a, &field),
+                ]);
+            }
         }
         any
     }
@@ -36617,11 +36987,7 @@ impl<'a> Body<'a> {
         // own value up, and what is left is the storage the slot started
         // with.
         if !scattered.is_empty() || nested {
-            let fpn = self.scattered_field_names(i);
-            for (name, p) in fpn {
-                self.lines
-                    .push(format!("{} ({} +! {}_offsetof_{});", p, addr, pn, name));
-            }
+            self.forget_scattered(i, &addr);
             self.lines.push(format!("{}_gather_uninit {};", pn, addr));
         } else if init {
             self.lines.push(format!("{}_forget {};", pn, addr));
@@ -41052,6 +41418,7 @@ fn emit_body(
         consumed: &sig.consumed,
         divergent: false,
         seeded: Vec::new(),
+        opened_fills: Vec::new(),
         seed_pending: seeds.values().cloned().collect(),
         seeds,
         laundered: HashSet::new(),

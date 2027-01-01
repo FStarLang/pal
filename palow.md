@@ -3784,6 +3784,20 @@ Limitations:
    started the fill over, scattering storage that was already out of its
    parent. `test/nested_scatter` covers all of it.
 
+   An array field is filled one element at a time. The first access scatters
+   the object and unfolds the field's storage into an array of `option`s, and
+   that array becomes a slot whose written parts are its elements. An element
+   written field by field is taken out of the array as a slot of its own, and
+   goes back in with its last field. When every element is written,
+   `array_somes` makes the array a value, and it counts as a written field.
+   The record of what was written is by index, so a write at a variable index
+   is refused; so is an access to another element while one is partly
+   written, since the array is held in pieces around it, and a write to one
+   member of a union element. Unfolding binds the array's contents, which
+   Pulse would not join if both arms of an `if` did it, so a field both arms
+   open is opened before the `if`. `test/out_array_field`,
+   `test/out_array_field_bad` and `test/out_array_field_diag` cover this.
+
    This is what the old model's source-level `$unfold-uninit` was for, so
    under `PALOW` that annotation is now a no-op macro in the one test that
    uses it. One wrinkle came with it: a validity seeded for a function stored
