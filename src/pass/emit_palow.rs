@@ -23616,30 +23616,70 @@ impl<'a> Body<'a> {
     }
 
     /// The element of an allocated array block a pointer expression points
-    /// at, `p`, `p + i` or `&*p`, written as a subscript.
-    fn block_cell(&self, p: &Expr) -> Option<Rc<Expr>> {
-        let mut p = strip_casts(p);
+    /// at, `p`, `p + i` or `&*p`, written as a subscript. `None` where the
+    /// offset is not known to be a whole number of elements.
+    fn block_cell(&self, p: &Rc<Expr>) -> Option<Rc<Expr>> {
+        let mut p = strip_pointer_casts(self.tds, p);
         while let ExprT::Ref(x) = &p.val
             && let ExprT::Deref(q) = &strip_vattr(x).val
         {
-            p = strip_casts(q);
+            p = strip_pointer_casts(self.tds, q);
         }
         let (arr, idx) = match &p.val {
-            ExprT::BinOp(BinOp::Add, a, b) => match self.array_block(strip_casts(a)) {
-                Some(_) => (Rc::new(strip_casts(a).clone()), b.clone()),
-                None => (Rc::new(strip_casts(b).clone()), a.clone()),
-            },
+            ExprT::BinOp(BinOp::Add, a, b) => {
+                let (a, b) = match self.array_block(strip_pointer_casts(self.tds, a)) {
+                    Some(_) => (a, b),
+                    None => (b, a),
+                };
+                let arr = strip_pointer_casts(self.tds, a);
+                self.array_block(arr)?;
+                (arr, self.elem_index(arr, a, b)?)
+            }
             _ => {
-                let zero = Rc::new(BigInt::from(0));
-                let ty = TypeT::SizeT.with_loc(p.loc.clone());
-                (
-                    Rc::new(p.clone()),
-                    ExprT::IntLit(zero, ty).with_loc(p.loc.clone()),
-                )
+                self.array_block(p)?;
+                (p, size_lit(0, &p.loc))
             }
         };
-        self.array_block(&arr)?;
-        Some(ExprT::Index(arr, idx).with_loc(p.loc.clone()))
+        Some(ExprT::Index(arr.clone(), idx).with_loc(p.loc.clone()))
+    }
+
+    /// The index, in elements of `arr`, that `p + i` is at, where `p` is `arr`
+    /// converted to some pointer type: C counts `i` in elements of that type.
+    fn elem_index(&self, arr: &Expr, p: &Expr, i: &Rc<Expr>) -> Option<Rc<Expr>> {
+        let esize = self.elem_size(&*self.ty_of(arr).ok()?)?;
+        let stride = self.elem_size(&*self.ty_of(p).ok()?)?;
+        if stride == esize {
+            return Some(i.clone());
+        }
+        if let Some(k) = const_size(self.tds, i) {
+            let bytes = k.checked_mul(stride)?;
+            return (bytes % esize == 0).then(|| size_lit(bytes / esize, &i.loc));
+        }
+        // In a narrower type the product could wrap around and still be in
+        // bounds.
+        if stride != 1 || !matches!(self.ty_of(i).ok()?.val, TypeT::SizeT) {
+            return None;
+        }
+        match element_count(self.tds, i, esize)? {
+            Count::Expr(n) => Some(n),
+            Count::Const(n) => Some(size_lit(n, &i.loc)),
+        }
+    }
+
+    /// The allocated array block a pointer expression is computed from,
+    /// wherever in it the pointer is.
+    fn block_under(&self, p: &Expr) -> Option<usize> {
+        let p = strip_casts(p);
+        self.array_block(p).or_else(|| match &p.val {
+            ExprT::BinOp(BinOp::Add | BinOp::Sub, a, b) => {
+                self.block_under(a).or_else(|| self.block_under(b))
+            }
+            ExprT::Ref(x) => match &strip_vattr(x).val {
+                ExprT::Deref(q) => self.block_under(q),
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     /// `*b` or `*(b + i)` on an allocated array block, or `*(a + i)` on an
@@ -23650,7 +23690,7 @@ impl<'a> Body<'a> {
         let ExprT::Deref(p) = &strip_vattr(e).val else {
             return None;
         };
-        let q = strip_casts(p);
+        let q = strip_pointer_casts(self.tds, p);
         let (cell, pn) = match (&q.val, self.block_cell(p)) {
             (_, Some(cell)) => {
                 let ExprT::Index(arr, _) = &cell.val else {
@@ -23660,12 +23700,12 @@ impl<'a> Body<'a> {
                 (cell, pn)
             }
             (ExprT::BinOp(BinOp::Add, a, i), None) => {
-                let arr = strip_casts(a);
+                let arr = strip_pointer_casts(self.tds, a);
                 let ExprT::Var(v) = &arr.val else {
                     return None;
                 };
                 let ap = self.arrays.get(&*v.val)?;
-                let cell = ExprT::Index(Rc::new(arr.clone()), i.clone());
+                let cell = ExprT::Index(arr.clone(), self.elem_index(arr, a, i)?);
                 (cell.with_loc(q.loc.clone()), &ap.pn)
             }
             _ => return None,
@@ -23726,12 +23766,7 @@ impl<'a> Body<'a> {
         match &e.val {
             ExprT::Ref(x) | ExprT::Member(x, _) => self.note_elem_write(x),
             ExprT::Deref(x) | ExprT::Index(x, _) => {
-                let cell = self.block_cell(x);
-                let arr = match cell.as_ref().map(|c| &c.val) {
-                    Some(ExprT::Index(a, _)) => a.clone(),
-                    _ => x.clone(),
-                };
-                if let Some(i) = self.array_block(&arr) {
+                if let Some(i) = self.block_under(x) {
                     if let Some(a) = self.blocks[i].array.as_mut() {
                         a.written = true;
                     }
@@ -41079,6 +41114,11 @@ fn strip_pointer_casts<'e>(tds: &Typedefs, e: &'e Rc<Expr>) -> &'e Rc<Expr> {
         }
         _ => e,
     }
+}
+
+fn size_lit(n: u64, loc: &Rc<SourceInfo>) -> Rc<Expr> {
+    let ty = TypeT::SizeT.with_loc(loc.clone());
+    ExprT::IntLit(Rc::new(BigInt::from(n)), ty).with_loc(loc.clone())
 }
 
 /// The value of a constant byte count.
