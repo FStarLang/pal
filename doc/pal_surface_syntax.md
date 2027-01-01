@@ -81,6 +81,14 @@ source-range JSON remain provenance, not portable module identity.
 This does not add cross-translation-unit read-only analysis, expose later
 definitions to eager argument classification, or extend expression lowering.
 
+## Compound assignment to an operand with side effects
+
+The operand of `+=` and the like, of `++` and of `--` is evaluated once, as in
+C: `a[i++] += 2`, `*p++ += 2` and `*next(s) += 2` step `i`, `p` and `s` once. In a
+loop condition, in an arm of `?:` and to the right of `&&` or `||` such an
+operand is refused; give it a statement of its own. See
+`test/compound_assign_once` and `test/compound_assign_once_diag`.
+
 ## Variadic calls with an ignored tail
 
 PAL supports direct calls to variadic functions whose bodies do not access

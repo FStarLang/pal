@@ -2161,6 +2161,14 @@ Limitations:
    elaboration has already inserted that conversion, so the emitted store and
    the emitted value are the same term.
 
+   A compound assignment, `++` or `--` reads its operand and then writes it, so
+   the emitted code names the operand twice, and what the operand did when
+   evaluated -- `a[i++] += 2` -- was done twice (#730). `bindUpdatedOperands`
+   in `cpp/impl.cpp` now evaluates each such part once, into a `__pal_lhs_N`
+   ahead of the statement. Where C may not evaluate it at all, or evaluates it
+   again on every iteration, `trUpdated` refuses it (`compound_assign_once`,
+   `compound_assign_once_bad`, `compound_assign_once_diag`).
+
    The array-local design went in as designed, and the pleasing part is how
    little of it is new. `maybe_repr` makes an element an `option t` -- `None`
    represents any bytes of the right width -- and `array_pts_to` at that

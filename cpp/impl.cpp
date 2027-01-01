@@ -2287,6 +2287,12 @@ public:
   Rc<ir::Expr> trRValue(Expr *e) {
     auto loc = getRange(e->getSourceRange());
 
+    if (auto bound = boundOperands.find(e); bound != boundOperands.end()) {
+      auto id = ctx.mk_ident(toStr(StringRef(bound->second)), loc.clone());
+      return mk_rvalue_lvalue(loc.clone(),
+                              mk_lvalue_var(loc.clone(), std::move(id)));
+    }
+
     if (auto folded = foldIntConstant(e))
       return std::move(*folded);
 
@@ -2856,13 +2862,13 @@ public:
                               trRValue(uo->getSubExpr()));
 
       case UO_PreInc:
-        return mk_pre_incr(std::move(loc), trLValue(uo->getSubExpr()));
+        return mk_pre_incr(std::move(loc), trUpdated(uo->getSubExpr()));
       case UO_PostInc:
-        return mk_post_incr(std::move(loc), trLValue(uo->getSubExpr()));
+        return mk_post_incr(std::move(loc), trUpdated(uo->getSubExpr()));
       case UO_PreDec:
-        return mk_pre_decr(std::move(loc), trLValue(uo->getSubExpr()));
+        return mk_pre_decr(std::move(loc), trUpdated(uo->getSubExpr()));
       case UO_PostDec:
-        return mk_post_decr(std::move(loc), trLValue(uo->getSubExpr()));
+        return mk_post_decr(std::move(loc), trUpdated(uo->getSubExpr()));
 
       default:;
         // continue to error case
@@ -2964,11 +2970,12 @@ public:
           }
         };
         auto op = getBinOp(bo->getOpcode());
-        auto lhsRval = mk_rvalue_lvalue(loc.clone(), trLValue(bo->getLHS()));
+        auto lhs = trUpdated(bo->getLHS());
+        auto lhsRval = mk_rvalue_lvalue(loc.clone(), lhs.clone());
         auto rhs = trRValue(bo->getRHS());
         auto result = mk_rvalue_binop(loc.clone(), std::move(op),
                                       std::move(lhsRval), std::move(rhs));
-        return mk_assign_expr(std::move(loc), trLValue(bo->getLHS()),
+        return mk_assign_expr(std::move(loc), std::move(lhs),
                               std::move(result));
       }
 
@@ -3796,6 +3803,122 @@ public:
     hoistedRValues[base] = name;
   }
 
+  /// Operands of an updated lvalue that do something when evaluated, bound to
+  /// a local ahead of the statement: `i++` in `a[i++] += 2`. C evaluates the
+  /// left operand of a compound assignment once (C11 6.5.16.2p3), but its
+  /// translation reads and then writes it.
+  std::map<const Expr *, std::string> boundOperands;
+
+  void bindOperand(Vec<Rc<ir::Stmt>> &stmts, Expr *e) {
+    bindUpdatedOperands(stmts, e);
+    hoistAddressedCompoundLiterals(stmts, e);
+    hoistRValueMembers(stmts, e);
+    boundOperands.erase(e);
+    auto loc = getRange(e->getSourceRange());
+    auto ty = trQualType(e->getType(), e->getSourceRange());
+    auto name = "__pal_lhs_" + std::to_string(rvalueHoistCounter++);
+    auto id = ctx.mk_ident(toStr(StringRef(name)), loc.clone());
+    auto value = trRValue(e);
+    // A pointer is a variable, as a cursor written in C would be.
+    if (e->getType()->isPointerType()) {
+      stmts.push(mk_var_decl(loc.clone(), id.clone(), std::move(ty)));
+      stmts.push(mk_assign(loc.clone(), mk_lvalue_var(loc.clone(), id.clone()),
+                           std::move(value)));
+    } else {
+      stmts.push(mk_let_stmt(loc.clone(), std::move(id), std::move(ty),
+                             std::move(value)));
+    }
+    boundOperands[e] = name;
+  }
+
+  /// The operands with effects on the way to the object `e` designates, or to
+  /// the one the pointer `e` points into. `found` is called on each; what it
+  /// returns says whether to go on.
+  bool forEffectfulOperand(Expr *e, llvm::function_ref<bool(Expr *)> found) {
+    e = e->IgnoreParens();
+    if (!e->HasSideEffects(*astCtx))
+      return true;
+    if (auto *c = dyn_cast<CastExpr>(e);
+        c && (c->getCastKind() == CK_NoOp ||
+              c->getCastKind() == CK_ArrayToPointerDecay ||
+              c->getCastKind() == CK_BitCast))
+      return forEffectfulOperand(c->getSubExpr(), found);
+    if (auto *m = dyn_cast<MemberExpr>(e))
+      return forEffectfulOperand(m->getBase(), found);
+    if (auto *uo = dyn_cast<UnaryOperator>(e);
+        uo && (uo->getOpcode() == UO_Deref || uo->getOpcode() == UO_AddrOf ||
+               uo->getOpcode() == UO_Extension))
+      return forEffectfulOperand(uo->getSubExpr(), found);
+    if (auto *sub = dyn_cast<ArraySubscriptExpr>(e))
+      return forEffectfulOperand(sub->getBase(), found) &&
+             forEffectfulOperand(sub->getIdx(), found);
+    if (auto *bo = dyn_cast<BinaryOperator>(e);
+        bo && bo->isAdditiveOp() && e->getType()->isPointerType())
+      return forEffectfulOperand(bo->getLHS(), found) &&
+             forEffectfulOperand(bo->getRHS(), found);
+    return found(e);
+  }
+
+  static bool isUpdate(Expr *e) {
+    if (auto *uo = dyn_cast<UnaryOperator>(e))
+      return uo->isIncrementDecrementOp();
+    return isa<CompoundAssignOperator>(e);
+  }
+
+  /// Bind the effectful operands of every lvalue that `e` updates in a
+  /// position evaluated unconditionally; see `hoistRValueMembers`.
+  void bindUpdatedOperands(Vec<Rc<ir::Stmt>> &stmts, Expr *e) {
+    if (!e)
+      return;
+    e = e->IgnoreParens();
+    if (!(e = skipUnevaluated(e)))
+      return;
+    if (auto *co = dyn_cast<ConditionalOperator>(e))
+      return bindUpdatedOperands(stmts, co->getCond());
+    if (auto *co = dyn_cast<BinaryConditionalOperator>(e))
+      return bindUpdatedOperands(stmts, co->getCommon());
+    if (auto *call = dyn_cast<CallExpr>(e))
+      if (auto id = call->getBuiltinCallee();
+          id && astCtx->BuiltinInfo.isUnevaluated(id))
+        return;
+    auto *bo = dyn_cast<BinaryOperator>(e);
+    if (bo && (bo->isLogicalOp() || bo->getOpcode() == BO_Comma))
+      return bindUpdatedOperands(stmts, bo->getLHS());
+    if (isUpdate(e)) {
+      auto *lhs = bo ? bo->getLHS() : cast<UnaryOperator>(e)->getSubExpr();
+      if (lhs->HasSideEffects(*astCtx)) {
+        forEffectfulOperand(lhs, [&](Expr *x) {
+          if (x->isPRValue() && (x->getType()->isPointerType() ||
+                                 x->getType()->isIntegralOrEnumerationType()))
+            bindOperand(stmts, x);
+          return true;
+        });
+        if (bo)
+          bindUpdatedOperands(stmts, bo->getRHS());
+        return;
+      }
+    }
+    for (auto *child : e->children())
+      if (auto *ce = dyn_cast_or_null<Expr>(child))
+        bindUpdatedOperands(stmts, ce);
+  }
+
+  /// The lvalue of an update, whose translation evaluates it twice. What it
+  /// does when evaluated has to have been bound already.
+  Rc<ir::Expr> trUpdated(Expr *e) {
+    bool once = forEffectfulOperand(
+        e, [&](Expr *x) { return boundOperands.count(x) != 0; });
+    if (once)
+      return trLValue(e);
+    auto loc = getRange(e->getSourceRange());
+    ctx.report_diag(
+        loc.clone(), true,
+        "the operand of a compound assignment, `++` or `--` has a side effect "
+        "that cannot be evaluated once here; do it in a statement of its own"_rs);
+    return mk_lvalue_err(std::move(loc),
+                         trQualType(e->getType(), e->getSourceRange()));
+  }
+
   void hoistAddressedCompoundLiterals(Vec<Rc<ir::Stmt>> &stmts, Expr *e) {
     if (!e)
       return;
@@ -3863,12 +3986,17 @@ public:
     auto loc = getRange(stmt->getSourceRange());
 
     if (auto *e = dyn_cast<Expr>(stmt)) {
+      bindUpdatedOperands(stmts, e);
       hoistAddressedCompoundLiterals(stmts, e);
       hoistRValueMembers(stmts, e);
     } else if (auto *ret = dyn_cast<ReturnStmt>(stmt)) {
+      bindUpdatedOperands(stmts, ret->getRetValue());
       hoistAddressedCompoundLiterals(stmts, ret->getRetValue());
       hoistRValueMembers(stmts, ret->getRetValue());
+    } else if (auto *sw = dyn_cast<SwitchStmt>(stmt)) {
+      bindUpdatedOperands(stmts, sw->getCond());
     } else if (auto *ifs = dyn_cast<IfStmt>(stmt)) {
+      bindUpdatedOperands(stmts, ifs->getCond());
       hoistAddressedCompoundLiterals(stmts, ifs->getCond());
       hoistRValueMembers(stmts, ifs->getCond());
     } else if (auto *ds = dyn_cast<DeclStmt>(stmt)) {
@@ -3932,19 +4060,21 @@ public:
           }
         };
         auto op = getBinOp(bo->getOpcode());
-        auto lhsRval = mk_rvalue_lvalue(loc.clone(), trLValue(bo->getLHS()));
+        auto lhs = trUpdated(bo->getLHS());
+        auto lhsRval = mk_rvalue_lvalue(loc.clone(), lhs.clone());
         auto rhs = trRValue(bo->getRHS());
         auto result = mk_rvalue_binop(loc.clone(), std::move(op),
                                       std::move(lhsRval), std::move(rhs));
-        return stmts.push(mk_assign(std::move(loc), trLValue(bo->getLHS()),
-                                    std::move(result)));
+        return stmts.push(
+            mk_assign(std::move(loc), std::move(lhs), std::move(result)));
       }
 
       default:;
         // continue to error case
       }
     } else if (auto *uo = dyn_cast<UnaryOperator>(stmt)) {
-      auto lhs = trLValue(uo->getSubExpr());
+      auto lhs = uo->isIncrementDecrementOp() ? trUpdated(uo->getSubExpr())
+                                              : trLValue(uo->getSubExpr());
       switch (uo->getOpcode()) {
       case UO_PreInc: {
         auto exprLoc = loc.clone();
@@ -4932,6 +5062,7 @@ public:
               // in the expression to cross, so a statement expression in it
               // may put its statements here -- between the declaration and
               // the assignment.
+              bindUpdatedOperands(stmts, vd->getInit());
               auto savedHoist = hoistTarget;
               hoistTarget = &stmts;
               // Such statements declare in the statement expression's own

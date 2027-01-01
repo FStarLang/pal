@@ -1,0 +1,5 @@
+# Expected translation diagnostic substrings
+the operand of a compound assignment, `++` or `--` has a side effect that cannot be evaluated once here
+`Func_in_loop_condition`: its body is not translated
+`Func_maybe_evaluated`: its body is not translated
+`Func_in_arm`: its body is not translated
