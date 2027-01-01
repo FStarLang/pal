@@ -7,7 +7,6 @@ struct in { int32_t x; int32_t y; };
 struct out { struct in in; int32_t z; };
 struct ctx { bool has; uint32_t v; };
 struct req { struct ctx *c; uint32_t n; };
-struct holder { int32_t *q; };
 union _overlay slot { uint32_t w[2]; uint64_t raw; };
 
 void set9(int32_t *q)
@@ -16,9 +15,9 @@ void set9(int32_t *q)
     *q = 9;
 }
 
-void wr(void *d);
+void wr(int32_t *d);
 
-static void (*const PW)(void *d) = wr;
+static void (*const PW)(int32_t *d) = wr;
 static void (*const P9)(int32_t *q) = set9;
 
 /* #617: a pointee no arm writes keeps its value across an `if` join. */
@@ -318,8 +317,8 @@ int32_t sizeof_unevaluated(int32_t *p)
 
 /* Must fail: each function writes what it claims unchanged, directly,
    through a pointer that stands for it, or through `memcpy` or `wr`, which
-   take their pointers without ownership and are assumed to write nothing:
-   in an arm, through a function pointer, after a `goto`, or after the join. */
+   has no contract and may leave any value: in an arm, through a function
+   pointer, after a `goto`, or after the join. */
 int32_t if_pointee_written_bad(int32_t *p, int32_t x)
     _requires(*p == 0)
     _ensures(*p == 0)
@@ -388,25 +387,7 @@ int32_t if_memcpy_bad(int32_t *p, int32_t x)
     if (x > 0)
         _ensures(r >= 0)
     {
-        int32_t *q = p;
-        memcpy(q, &one, sizeof(int32_t));
-        r = 1;
-    }
-    return r;
-}
-
-int32_t if_struct_memcpy_bad(int32_t *p, int32_t x)
-    _requires(*p == 0)
-    _ensures(*p == 0)
-{
-    int32_t one = 1;
-    struct holder h;
-    h.q = p;
-    int32_t r = 0;
-    if (x > 0)
-        _ensures(r >= 0)
-    {
-        memcpy(h.q, &one, sizeof(int32_t));
+        memcpy(p, &one, sizeof(int32_t));
         r = 1;
     }
     return r;

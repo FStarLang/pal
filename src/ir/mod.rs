@@ -500,6 +500,11 @@ pub enum StmtT {
     Return(Option<Rc<Expr>>),
     Assert(Rc<Expr>),
     GhostStmt(Rc<InlinePulseCode>),
+    /// The C scope of this local ends here. The frontend splices a nested block
+    /// into the enclosing list, so this is what is left of its closing brace.
+    /// Only a local whose address is taken gets one: nothing else can be
+    /// reached once its name is out of scope.
+    ScopeEnd(Rc<Ident>),
     Goto(Rc<Ident>),
     Label {
         name: Rc<Ident>,

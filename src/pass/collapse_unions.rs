@@ -310,7 +310,12 @@ fn stmt(env: &mut Env, c: &Collapsed, s: &mut Stmt) {
             stmts(env, c, Rc::make_mut(body));
             exprs(env, c, Rc::make_mut(ensures));
         }
-        StmtT::Break | StmtT::Continue | StmtT::Return(None) | StmtT::Goto(_) | StmtT::Error => {}
+        StmtT::Break
+        | StmtT::Continue
+        | StmtT::Return(None)
+        | StmtT::Goto(_)
+        | StmtT::ScopeEnd(_)
+        | StmtT::Error => {}
     }
 }
 

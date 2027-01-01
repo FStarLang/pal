@@ -1,0 +1,9 @@
+# Expected translation diagnostic substrings
+`Func_read_after`: its body is not translated: a use of local `x` through a pointer after the block it belongs to has ended
+`Func_write_after`: its body is not translated: a use of local `w` through a pointer after the block it belongs to has ended
+`Func_read_after_goto`: its body is not translated: a use of local `g` through a pointer after the block it belongs to has ended
+`Func_read_in_sibling`: its body is not translated: a use of local `s` through a pointer after the block it belongs to has ended
+`Func_read_after_switch`: its body is not translated: a use of local `d` through a pointer after the block it belongs to has ended
+`Func_call_after`: its body is not translated: a use of local `a` through a pointer after the block it belongs to has ended
+`Func_field_after`: its body is not translated: a use of local `t` through a pointer after the block it belongs to has ended
+`Func_literal_after`: its body is not translated: a use of a compound literal through a pointer after the block it belongs to has ended
