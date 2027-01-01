@@ -410,6 +410,8 @@ void f(uds_array a) { ... }
 
 `_refine_always` on a typedef is the form to use when the type also appears in `_out` position, since the refinement then has to hold in the uninit precondition too.
 
+**In a function typedef** — annotations on the parameters are those of every function declared through the typedef, whose contracts can also name the parameters. Annotations on the typedef itself, such as `_requires`, are an error there; write them on the declaration of the function (`test/fn_typedef_params`, `test/annotation_place_diag`).
+
 **On a struct declaration** — `this` is the whole record; reach into fields with `this.<field>`. The annotation must be written *after* the `struct` keyword, otherwise clang ignores it.
 
 ```c
@@ -427,7 +429,7 @@ struct _refine(_inline_pulse (int32_t_pts_to $(this.y) 1.0R $(this.x)))
     _plain selfref { int x; int *y; };
 ```
 
-Record-level annotations on `union` declarations are not supported yet; use a typedef for those.
+PAL reports an error for annotations on a `union` or `enum` declaration; write them on a typedef of it.
 
 **On a field type** — the refinement applies to that field's value; `this` is the field, not the surrounding record. A pure field refinement is also part of the generated record type (`fld_x: v:Int32.t{0 < Int32.v v}`), so every value of the struct satisfies it. A field refinement cast to `_slprop` — typically `Pulse.Lib.C.Palow.FnPtr.is_valid` on a function-pointer field — is stated in the contract of every function holding the struct, and makes calls through the field possible (see `test/fnptr_spec`).
 

@@ -455,6 +455,56 @@ public:
     }
   }
 
+  // The parameters of `fn` as written. The ones clang makes for a function
+  // declared through a typedef (`typedef int cb(_plain int *p); cb f;`) have
+  // neither the names nor the annotations written in the typedef.
+  ArrayRef<ParmVarDecl *> writtenParams(const FunctionDecl *fn) {
+    if (!findFnProtoTypeLoc(fn->getTypeSourceInfo()))
+      for (auto *t = fn->getType()->getAs<TypedefType>(); t;
+           t = t->getDecl()->getUnderlyingType()->getAs<TypedefType>())
+        if (auto loc = findFnProtoTypeLoc(t->getDecl()->getTypeSourceInfo());
+            loc && loc.getNumParams() == fn->getNumParams())
+          return loc.getParams();
+    return fn->parameters();
+  }
+
+  // Annotations on a function typedef itself are not read where a function
+  // is declared through it.
+  void rejectTypedefAnnotations(const FunctionDecl *fn) {
+    if (findFnProtoTypeLoc(fn->getTypeSourceInfo()))
+      return;
+    for (auto *t = fn->getType()->getAs<TypedefType>(); t;
+         t = t->getDecl()->getUnderlyingType()->getAs<TypedefType>())
+      for (auto *ann : t->getDecl()->specific_attrs<AnnotateAttr>())
+        if (ann->getAnnotation().starts_with("pal-") &&
+            ann->getAnnotation() != "pal-ignore") {
+          ctx.report_diag(
+              getRange(fn->getSourceRange()), true,
+              toStr("`" + fn->getNameAsString() + "` is declared through `" +
+                    t->getDecl()->getNameAsString() +
+                    "`, whose annotations would be dropped; write them on "
+                    "the declaration of the function"));
+          return;
+        }
+  }
+
+  // Annotations on a union or enum tag have no counterpart in the IR.
+  void rejectTagAnnotations(const TagDecl *tag) {
+    for (auto *ann : tag->specific_attrs<AnnotateAttr>()) {
+      auto name = ann->getAnnotation();
+      if (ann->isInherited() || !name.starts_with("pal-") ||
+          name == "pal-ignore" || (name == "pal-overlay" && tag->isUnion()))
+        continue;
+      ctx.report_diag(
+          getRange(ann->getRange()), true,
+          toStr("annotations on " +
+                std::string(tag->isUnion() ? "a union" : "an enum") +
+                " declaration are not supported; write them on a "
+                "typedef of it"));
+      return;
+    }
+  }
+
   void resolveShadowing(const FunctionDecl *fn) {
     shadowingDecls.clear();
     localNames.clear();
@@ -469,7 +519,7 @@ public:
           specNames[attr] = names;
     };
     std::vector<std::set<std::string>> scopes{{}};
-    for (auto *p : fn->parameters())
+    for (auto *p : writtenParams(fn))
       if (p->getIdentifier())
         scopes.back().insert(p->getName().str());
     // Whether each open scope is one the IR keeps: the function body and the
@@ -685,7 +735,7 @@ public:
     };
     if (fn->doesThisDeclarationHaveABody())
       visit(fn->getBody(), false);
-    for (auto *p : fn->parameters())
+    for (auto *p : writtenParams(fn))
       if (p->getIdentifier())
         scopedDecls.push_back({p, SourceLocation()});
     collectScopedDecls(fn, scopes);
@@ -1264,6 +1314,8 @@ public:
                     AnonNameGen *liftStructs) {
     if (hasAnnotation(decl, "pal-ignore"))
       return;
+    if (decl->isUnion())
+      rejectTagAnnotations(decl);
     auto key = recordKey(decl);
     if (!decl->isCompleteDefinition()) {
       if (decl->getTagKind() == TagTypeKind::Struct) {
@@ -5296,7 +5348,7 @@ public:
                           bool skipInherited) {
     auto builder =
         DeclBuilder::new_(getRange(FD->getSourceRange()), ident.clone());
-    for (auto param : FD->parameters()) {
+    for (auto param : writtenParams(FD)) {
       auto ty = trQualType(param->getType(), param->getSourceRange(), nullptr,
                            findFnProtoTypeLoc(param->getTypeSourceInfo()));
       ty = trTypeAttrs(param->getAttrs(), std::move(ty), param->getType(),
@@ -5607,6 +5659,7 @@ public:
       }
 
       rejectVariadicPure(FD);
+      rejectTypedefAnnotations(FD);
 
       if (auto *old = aliasTarget(FD)) {
         handleFnAlias(FD, old);
@@ -5731,6 +5784,7 @@ public:
       // so contracts can name it rather than repeat its value. Enumerators
       // reached through a header are dropped again by the pruner unless a
       // contract actually mentions them.
+      rejectTagAnnotations(ED);
       for (auto *ecd : ED->enumerators()) {
         auto ecdLoc = getRange(ecd->getSourceRange());
         auto ecdId = ctx.mk_ident(toStr(ecd->getName()), ecdLoc.clone());

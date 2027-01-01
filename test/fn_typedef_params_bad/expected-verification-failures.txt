@@ -1,0 +1,6 @@
+FuncImpl_block_scope_call
+FuncImpl_chained_call
+FuncImpl_direct_call
+FuncImpl_get_first
+FuncImpl_type_of_call
+FuncImpl_typedef_of_union
