@@ -502,6 +502,29 @@ ghost fn array_checkpoint (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esi
   ()
 }
 
+(* The contents, or one element, restated as a term the caller names, which
+   has to be equal to them. In an arm that is joined a fresh name would not
+   survive the join, so a run of `a[i].f = v` there states each element it
+   opens in terms of the contents before the run, which mentions those once. *)
+ghost fn array_rebase (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esize: SZ.t) (ealign: SZ.t)
+                      (#p: perm) (#xs: Seq.seq t) (ys: Seq.seq t)
+  requires array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs
+  requires pure (xs == ys)
+  ensures  array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p ys
+{
+  rewrite array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs
+       as array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p ys;
+}
+
+ghost fn elem_rebase (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr)
+                     (#p: perm) (#x: t) (y: t)
+  requires elem_pts_to t_repr a p x
+  requires pure (x == y)
+  ensures  elem_pts_to t_repr a p y
+{
+  rewrite elem_pts_to t_repr a p x as elem_pts_to t_repr a p y;
+}
+
 ghost fn array_fits (#t: Type0) (t_repr: t -> bytes -> prop) (a: ptr) (esize: SZ.t) (ealign: SZ.t)
                     (#p: perm) (#xs: Seq.seq t)
   preserves array_pts_to t_repr (SZ.v esize) (SZ.v ealign) a p xs
