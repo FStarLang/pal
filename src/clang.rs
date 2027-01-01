@@ -388,6 +388,7 @@ impl<'a> Ctx<'a> {
                 fields: builder.fields,
                 eager_unfold_pred: builder.eager_unfold_pred,
                 const_pointees: builder.field_consts,
+                owning: builder.owning,
             }),
         })
     }

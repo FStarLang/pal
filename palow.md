@@ -1651,8 +1651,10 @@ A contract on a `union req *` states `union_req_own` next to
 
 At most one member may be `_owning`, and it has to be a struct whose `_own`
 is not empty; otherwise the union is skipped with the reason. `_owning`
-anywhere else (a struct field, a member of a union that is not `_overlay`)
-is reported rather than ignored.
+anywhere else (a struct field other than a `_nullable` pointer to one
+object, or one to a struct that is not complete before it, as in a
+recursive struct; a member of a union that is not `_overlay`) is reported
+rather than ignored.
 Tests: `overlay_union_own` (including `set_last`, `clear_ev_then_count`,
 `clear_base_ev_then_count`, `call_then_count` and
 the `const` lends `peek_flags`, `peek_then_count`, `peek_only`),

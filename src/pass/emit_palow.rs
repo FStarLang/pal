@@ -1639,6 +1639,8 @@ struct Typedefs<'a> {
     /// `_refine`, and a generated conjunct beside it would be claiming the
     /// same memory twice.
     plain_structs: HashSet<String>,
+    /// `_owning _nullable` fields, as (struct, field).
+    owning_fields: HashSet<(String, String)>,
     /// The `_refine` chain written on each struct declaration that carries
     /// one, keyed by struct name.
     ///
@@ -1773,6 +1775,18 @@ impl<'a> Typedefs<'a> {
             aggregate_layouts: HashMap::new(),
             sized_flex_tails: HashSet::new(),
             layout_fields: HashMap::new(),
+            owning_fields: tu
+                .decls
+                .iter()
+                .flat_map(|d| match &d.val {
+                    DeclT::StructDefn(sd) => sd
+                        .owning
+                        .iter()
+                        .map(|f| (sd.name.val.to_string(), f.val.to_string()))
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .collect(),
             plain_structs: tu
                 .decls
                 .iter()
@@ -4815,6 +4829,27 @@ impl<'a> Spec<'a> {
     /// fields, at the value the struct has at `w`.
     fn own_field(&self, base: &Expr, f: &str, w: When) -> Result<String, String> {
         let sv = self.value(base, w)?;
+        // An `_owning _nullable` field's pointee exists only while it is not
+        // null. A guard on its `_old` value would be a fact about the entry
+        // state that only the callee proves, so that read is refused.
+        if let Ok(ty) = self.ty_of(base)
+            && let TypeT::TypeRef(TypeRefKind::Struct(n)) = &peel(self.tds, &ty).val
+            && self
+                .tds
+                .structs
+                .get(&*n.val)
+                .is_some_and(|si| si.own.iter().any(|i| i.name == f && i.guard))
+        {
+            if w == When::Old {
+                return Err(format!(
+                    "`_old` of what `.{}`, an `_owning _nullable` field, points at",
+                    f
+                ));
+            }
+            self.guards
+                .borrow_mut()
+                .push(format!("not (is_null (({}).fld_{}))", sv, f));
+        }
         let Some((pre, post)) = self.owns.get(&sv) else {
             if let ExprT::Member(parent, field) = &strip_vattr(base).val
                 && let Ok(ty) = self.ty_of(parent)
@@ -11022,6 +11057,32 @@ fn finish_struct(
             inv,
         });
     }
+    if ok
+        && let Some(f) = fields.iter().find(|f| {
+            tds.owning_fields.contains(&(name.clone(), f.name.clone()))
+                && (tds.plain_structs.contains(&name)
+                    || owning_pointee(tds, &f.ty).is_none_or(|to| {
+                        palow_name(tds, to).is_none() || fstar_type(tds, to).is_none()
+                    }))
+        })
+    {
+        ok = false;
+        let to = owning_pointee(tds, &f.ty).map(|to| &tds.resolve(to).val);
+        bad = match to {
+            _ if tds.plain_structs.contains(&name) => {
+                format!("field `{}` is `_owning` in a `_plain` struct", f.name)
+            }
+            // The pointee is modelled only once its struct is complete.
+            Some(TypeT::TypeRef(TypeRefKind::Struct(n))) => format!(
+                "field `{}` is `_owning`, but `struct {}`, which it points at, is not complete before this struct, as in a recursive struct",
+                f.name, n.val
+            ),
+            _ => format!(
+                "field `{}` is `_owning`, which is only for a `_nullable` pointer to one object",
+                f.name
+            ),
+        };
+    }
     // A packed struct -- or one with a packed struct inside -- can be
     // less aligned than its fields. The struct keeps the alignment C gives
     // it, which is what an allocator or an enclosing object guarantees,
@@ -13209,6 +13270,8 @@ struct OwnItem {
     inv: Option<String>,
     /// C lets a callee given a `const` pointer to the struct write it.
     writable: bool,
+    /// An `_owning _nullable` field's pointee, claimed under `unless_null`.
+    guard: bool,
 }
 
 impl OwnItem {
@@ -13229,12 +13292,16 @@ impl OwnItem {
         if self.embedded {
             return format!("{}_own {} {} {}", self.pn, self.at, p, v);
         }
-        match self.esize {
+        let claim = match self.esize {
             None => format!("{}_pts_to {} {} {}", self.pn, self.at, p, v),
             Some(es) => format!(
                 "array_pts_to {}_repr {} (SizeT.v {}_alignof) {} {} {}",
                 self.pn, es, self.pn, self.at, p, v
             ),
+        };
+        match self.guard {
+            true => format!("unless_null {} ({})", self.at, claim),
+            false => claim,
         }
     }
 }
@@ -13319,6 +13386,22 @@ fn owned_pointer<'a>(tds: &'a Typedefs, ty: &'a Type) -> Option<&'a Rc<Type>> {
     }
 }
 
+/// What an `_owning _nullable` field owns: the one object it points at.
+fn owning_pointee<'a>(tds: &'a Typedefs, ty: &'a Type) -> Option<&'a Rc<Type>> {
+    let mut ty = tds.resolve(ty);
+    while let TypeT::Refine(t, _)
+    | TypeT::RefineAlways(t, _)
+    | TypeT::RefineUninit(t, _)
+    | TypeT::RefineValue(t, ..) = &ty.val
+    {
+        ty = tds.resolve(t);
+    }
+    let TypeT::Nullable(inner) = &ty.val else {
+        return None;
+    };
+    owned_pointer(tds, inner)
+}
+
 /// Walk one owned pointer as far as the chain of owned pointers goes.
 ///
 /// `int **z` reaches two objects and the second one's address is the first
@@ -13350,6 +13433,7 @@ fn own_chain(
         esize: None,
         inv: owned_target_inv(tds, ty),
         writable: consts & 1 == 0,
+        guard: false,
     });
     if let Some(to) = owned_pointer(tds, ty) {
         let to = to.clone();
@@ -13404,6 +13488,7 @@ fn collect_own_items(
                 esize: Some(es),
                 inv: f.inv.clone(),
                 writable: consts & 1 == 0,
+                guard: false,
             });
             continue;
         }
@@ -13430,6 +13515,27 @@ fn collect_own_items(
                 esize: None,
                 inv: None,
                 writable: nested.own.iter().any(|i| i.writable),
+                guard: false,
+            });
+            continue;
+        }
+        if tds
+            .owning_fields
+            .contains(&(self_name.to_string(), f.name.clone()))
+            && let Some(to) = owning_pointee(tds, &f.ty)
+            && let (Some(pn), Some(fty)) = (palow_name(tds, to), fstar_type(tds, to))
+        {
+            out.push(OwnItem {
+                name: f.name.clone(),
+                ty: fty,
+                pn,
+                at: format!("((x).fld_{})", f.name),
+                embedded: false,
+                field: Some(f.name.clone()),
+                esize: None,
+                inv: owned_target_inv(tds, to),
+                writable: consts & 1 == 0,
+                guard: true,
             });
             continue;
         }
@@ -19642,6 +19748,8 @@ struct OpenOwn {
     /// For a tagged union, its record before the scatter, which the gather
     /// keeps the other members' fields of.
     spec: Option<String>,
+    /// `_owning _nullable` fields whose guard this statement opened.
+    unguarded: Vec<String>,
 }
 
 /// Cloneable so that a speculative attempt can be rolled back *in full*
@@ -21192,6 +21300,29 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// `open_own_path`, then the guard of an `_owning _nullable` item, which
+    /// needs the field to be known not null.
+    fn open_own_item(&mut self, path: &OwnPath, item: &str) -> Result<(), String> {
+        let k = self.open_own_path(path)?;
+        if self.own_open[k].unguarded.iter().any(|i| i == item)
+            || !self
+                .own_items_of(path.struct_name())
+                .iter()
+                .any(|i| i.name == item && i.guard)
+        {
+            return Ok(());
+        }
+        let o = &self.own_open[k];
+        let mut value = o.root.struct_value(&o.root.value);
+        for f in &o.fields {
+            value = format!("(({}).fld_{})", value, f);
+        }
+        self.lines
+            .push(format!("elim_unless_null (({}).fld_{}) _;", value, item));
+        self.own_open[k].unguarded.push(item.to_string());
+        Ok(())
+    }
+
     /// Name the root of `path` and open its union's ownership, if any, into
     /// the member's: all a member lent whole needs.
     fn open_own_root(&mut self, path: &OwnPath) -> Result<Rc<OwnRoot>, String> {
@@ -21268,15 +21399,18 @@ impl<'a> Body<'a> {
                 sn: u.clone(),
                 union_level: true,
                 spec,
+                unguarded: Vec::new(),
             });
         }
         Ok(root)
     }
 
-    fn open_own_path(&mut self, path: &OwnPath) -> Result<(), String> {
+    /// Returns the position in `own_open` of the innermost struct of `path`.
+    fn open_own_path(&mut self, path: &OwnPath) -> Result<usize, String> {
         let root = self.open_own_root(path)?;
         let mut fields = Vec::new();
         let mut value = root.struct_value(&root.value);
+        let mut innermost = 0;
         for (field, sn) in std::iter::once((None, &path.root_sn))
             .chain(path.fields.iter().map(|(f, sn)| (Some(f), sn)))
         {
@@ -21284,11 +21418,12 @@ impl<'a> Body<'a> {
                 fields.push(f.clone());
                 value = format!("(({}).fld_{})", value, f);
             }
-            if self
+            if let Some(k) = self
                 .own_open
                 .iter()
-                .any(|o| Rc::ptr_eq(&o.root, &root) && o.fields == fields && !o.union_level)
+                .position(|o| Rc::ptr_eq(&o.root, &root) && o.fields == fields && !o.union_level)
             {
+                innermost = k;
                 continue;
             }
             self.lines
@@ -21300,15 +21435,17 @@ impl<'a> Body<'a> {
             for l in self.owned_targets_not_null(sn, &value) {
                 self.lines.push(l);
             }
+            innermost = self.own_open.len();
             self.own_open.push(OpenOwn {
                 root: root.clone(),
                 fields: fields.clone(),
                 sn: sn.clone(),
                 union_level: false,
                 spec: None,
+                unguarded: Vec::new(),
             });
         }
-        Ok(())
+        Ok(innermost)
     }
 
     /// Fold back every deep ownership this statement unfolded, innermost
@@ -21351,6 +21488,14 @@ impl<'a> Body<'a> {
             value = o.root.struct_value(&value);
             for f in &o.fields {
                 value = format!("(({}).fld_{})", value, f);
+            }
+            let items = self.own_items_of(&o.sn);
+            for i in items.iter().filter(|i| o.unguarded.contains(&i.name)) {
+                let at = format!("(({}).fld_{})", value, i.name);
+                self.lines.push(format!(
+                    "intro_unless_null {} ({}_pts_to {} _ _);",
+                    at, i.pn, at
+                ));
             }
             self.lines
                 .push(format!("struct_{}_own_gather {};", o.sn, value));
@@ -21614,8 +21759,8 @@ impl<'a> Body<'a> {
                 // gather is owed at the end of the statement, like any other
                 // borrow.
                 _ if self.own_item(inner).is_some() => {
-                    let (path, _) = self.own_item(inner).unwrap();
-                    self.open_own_path(&path)?;
+                    let (path, item) = self.own_item(inner).unwrap();
+                    self.open_own_item(&path, &item)?;
                     self.rvalue(inner)
                 }
                 // A contract that spliced its own ownership in can have
@@ -28490,12 +28635,15 @@ impl<'a> Body<'a> {
             }
         }
         // A read-only callee leaves the union as it was, and the ownership
-        // with it; only a callee that may store needs the follow.
+        // with it; only a callee that may store needs the follow. `set(&s->a)`
+        // stores into `s` as `s->a = 1` does.
         let mut follows: Vec<(String, String, String)> = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if consts.get(i) != Some(&true)
                 && let ExprT::Ref(lv) = &strip_vattr(a).val
-                && let Some(f) = self.union_own_before_lend(lv)
+                && let Some(f) = self
+                    .union_own_before_lend(lv)
+                    .or_else(|| self.own_before_write(lv))
                 && !follows.iter().any(|g| g.1 == f.1)
             {
                 follows.push(f);
@@ -28573,7 +28721,7 @@ impl<'a> Body<'a> {
                 && matches!(peel(self.tds, &aty).val, TypeT::Pointer(..))
             {
                 match self.own_item(a) {
-                    Some((path, _)) => self.open_own_path(&path)?,
+                    Some((path, _)) => _ = self.open_own_path(&path)?,
                     // Nothing in the generated model owns it -- but a
                     // contract that spliced its own ownership in may, and the
                     // emitter cannot read those words. It says nothing and
@@ -28882,6 +29030,14 @@ impl<'a> Body<'a> {
             }
         }
         for (f, at, w) in follows {
+            // Another argument opened this ownership (`&o->i` beside `&o->c`):
+            // `close_own` gathers it at the value then current.
+            if self.own_open.iter().any(|o| {
+                o.root.at.as_deref() == Some(at.as_str())
+                    && f.strip_suffix("_own_follow") == o.root.pts_to().strip_suffix("_pts_to")
+            }) {
+                continue;
+            }
             self.pending_close.push(format!("{} {} {};", f, at, w));
         }
         Ok(format!("({})", out))

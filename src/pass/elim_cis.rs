@@ -236,6 +236,7 @@ pub fn elim_simple_cis(_diags: &mut Diagnostics, tu: &mut TranslationUnit) {
                     fields: vec![info.named_field.clone()],
                     eager_unfold_pred: false,
                     const_pointees: vec![],
+                    owning: Vec::new(),
                 });
             }
         }
