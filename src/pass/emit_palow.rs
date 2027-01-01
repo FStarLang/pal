@@ -34222,6 +34222,14 @@ impl<'a> Body<'a> {
                     }
                 };
 
+                // A case that leaves on every path, by `return` or `goto`, does
+                // not reach the join, even where it does not end in a `return`.
+                let case_arm = |b: &mut Self, body: &Stmts| {
+                    b.branch(body).map(|mut a| {
+                        a.returned |= returns(body);
+                        a
+                    })
+                };
                 let mut arms: Vec<(String, BranchResult)> = Vec::new();
                 let mut arm_blocks: Vec<(Vec<Block>, &Rc<Stmts>)> = Vec::new();
                 // What a case freed is freed after the `switch` only if the
@@ -34240,7 +34248,7 @@ impl<'a> Body<'a> {
                             _ => return Err("a `case` that is not a literal".to_string()),
                         };
                         restore(self);
-                        arms.push((format!("({})", lit), self.branch(&br.body)?));
+                        arms.push((format!("({})", lit), case_arm(self, &br.body)?));
                         arm_blocks.push((self.blocks.clone(), &br.body));
                         if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
                             freed_after.extend(self.consumed_freed.drain());
@@ -34248,7 +34256,7 @@ impl<'a> Body<'a> {
                     }
                 }
                 restore(self);
-                arms.push(("_".to_string(), self.branch(default_branch)?));
+                arms.push(("_".to_string(), case_arm(self, default_branch)?));
                 arm_blocks.push((self.blocks.clone(), default_branch));
                 if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
                     freed_after.extend(self.consumed_freed.drain());

@@ -1302,6 +1302,11 @@ fn mk_if(loc: Rc<SourceInfo>, cond: Rc<Expr>, a: Stmts, b: Stmts, ensures: Exprs
 fn stmts_may_exit(stmts: &Stmts) -> bool {
     crate::pass::emit_palow::may_exit(stmts)
 }
+/// Appends `more` to `stmts`: a `switch` case that falls through goes on
+/// with the next case's statements.
+fn stmts_append(stmts: &mut Stmts, more: &Stmts) {
+    stmts.extend(more.iter().cloned());
+}
 fn mk_match_branch(patterns: Exprs, body: Stmts) -> Rc<MatchBranch> {
     Rc::new(MatchBranch {
         patterns: Rc::new(patterns),

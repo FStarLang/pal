@@ -114,3 +114,23 @@ int32_t many_groups(int32_t x)
     }
     return r;
 }
+
+/* A switch whose case that another falls into holds a switch keeps one `if`
+   per case. Copied into the arm of the case that falls into it, each level
+   of this nest would double the output, and it would not translate in
+   hours. */
+#define NEST(inner)              \
+    switch (x)                   \
+        _ensures(_live(r))       \
+    {                            \
+    case 1: r = 1;               \
+    case 2: inner break;         \
+    default: break;              \
+    }
+#define NEST4(inner) NEST(NEST(NEST(NEST(inner))))
+int32_t nested_fall_through(int32_t x)
+{
+    int32_t r = 0;
+    NEST4(NEST4(NEST4(NEST4(NEST(r = 2;)))))
+    return r;
+}
