@@ -113,6 +113,54 @@ impl<'a> Elaborator<'a> {
         });
     }
 
+    /// A function converted to a function-pointer type that disagrees with it
+    /// on `_out`. C does not see the annotation, so this is only a warning: a
+    /// call through a pointer known to hold the function follows the
+    /// function's contract, and one whose target is not known hands over
+    /// storage where the pointer's type says `_out`, and is checked against
+    /// the `is_valid` it has.
+    fn check_out_agree(&mut self, env: &Env, g: &Ident, loc: &SourceInfo, ty: &Type) {
+        let Some(decl) = env.lookup_fn(g) else {
+            return;
+        };
+        let ty = env.vtype_whnf(ty.clone().into());
+        let TypeT::FnPtr { outs, .. } = &ty.val else {
+            return;
+        };
+        let Some((i, a)) = decl
+            .args
+            .iter()
+            .zip(&outs.0)
+            .enumerate()
+            .find_map(|(i, (a, o))| ((a.mode == ParamMode::Out) != *o).then_some((i, a)))
+        else {
+            return;
+        };
+        let g = crate::pass::linkage::source_name(&g.val);
+        let name = a
+            .name
+            .as_ref()
+            .map_or(String::new(), |n| format!(" (`{}`)", n.val));
+        let (with, without) = if a.mode == ParamMode::Out {
+            (format!("`{}`", g), "the pointer type".to_string())
+        } else {
+            ("the pointer type".to_string(), format!("`{}`", g))
+        };
+        self.diags.report(Diagnostic {
+            loc: loc.location().clone(),
+            level: DiagnosticLevel::Warning,
+            msg: format!(
+                "`{}` is converted to a function-pointer type that disagrees with it on \
+                 `_out`: parameter {}{} is `_out` in {} but not in {}",
+                g,
+                i + 1,
+                name,
+                with,
+                without
+            ),
+        });
+    }
+
     fn infer_expr(&mut self, env: &Env, rval: &Expr) -> Option<MaybeRc<Type>> {
         match env.infer_expr(rval) {
             Ok(ty) => Some(ty),
@@ -239,7 +287,7 @@ impl<'a> Elaborator<'a> {
             TypeT::FlexArray(elem_ty) => {
                 self.elab_type(env, Rc::make_mut(elem_ty));
             }
-            TypeT::FnPtr { args, ret } => {
+            TypeT::FnPtr { args, ret, .. } => {
                 for a in args.iter_mut() {
                     self.elab_type(env, Rc::make_mut(a));
                 }
@@ -600,7 +648,11 @@ impl<'a> Elaborator<'a> {
                     }
                 }
             }
-            ExprT::FnRef(_) => {}
+            ExprT::FnRef(g) => {
+                if let Some(ty) = expected {
+                    self.check_out_agree(env, g, &rval.loc, ty);
+                }
+            }
             ExprT::FnPtrCall(f, args) => {
                 self.elab_rvalue(env, Rc::make_mut(f), None);
                 // Collect the callee's parameter types (tupled arg types of the

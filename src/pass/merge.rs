@@ -69,7 +69,7 @@ fn has_type_annotation(ty: &Type) -> bool {
         TypeT::Pointer(inner, _) | TypeT::FixedArray(inner, _) | TypeT::FlexArray(inner) => {
             has_type_annotation(inner)
         }
-        TypeT::FnPtr { args, ret } => {
+        TypeT::FnPtr { args, ret, .. } => {
             args.iter().any(|a| has_type_annotation(a)) || has_type_annotation(ret)
         }
         _ => false,
@@ -97,7 +97,14 @@ fn annotations_agree(a: &Type, b: &Type) -> bool {
         (TypeT::Pointer(x, _), TypeT::Pointer(y, _))
         | (TypeT::FixedArray(x, _), TypeT::FixedArray(y, _))
         | (TypeT::FlexArray(x), TypeT::FlexArray(y)) => annotations_agree(x, y),
-        (TypeT::FnPtr { args: xs, ret: x }, TypeT::FnPtr { args: ys, ret: y }) => {
+        (
+            TypeT::FnPtr {
+                args: xs, ret: x, ..
+            },
+            TypeT::FnPtr {
+                args: ys, ret: y, ..
+            },
+        ) => {
             xs.len() == ys.len()
                 && xs.iter().zip(ys).all(|(x, y)| annotations_agree(x, y))
                 && annotations_agree(x, y)
@@ -444,7 +451,7 @@ pub(crate) fn rename_type_in_place(ty: &mut Type, renames: &HashMap<Rc<str>, Rc<
             rename_type_in_place(Rc::make_mut(binder_ty), renames);
             rename_shadowed_expr(binder, pred, renames);
         }
-        TypeT::FnPtr { args, ret } => {
+        TypeT::FnPtr { args, ret, .. } => {
             for a in args {
                 rename_type_in_place(Rc::make_mut(a), renames);
             }

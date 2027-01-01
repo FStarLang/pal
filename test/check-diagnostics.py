@@ -6,7 +6,9 @@ Usage: check-diagnostics.py <diagnostics.json> <expected-diagnostics.txt>
 Each non-blank, non-comment line of the expectations file is a substring that
 must appear in the message of some diagnostic PAL reported. A line may be
 prefixed with `<file>:<line>: ` to also pin the diagnostic to a source
-location, where `<line>` is 1-based as it is in an editor.
+location, where `<line>` is 1-based as it is in an editor. A line starting
+with `!` is a substring that no diagnostic may contain, or, with the same
+prefix after the `!`, none at that location.
 """
 
 import json
@@ -33,11 +35,14 @@ def load_expectations(path):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
+            absent = line.startswith("!")
+            if absent:
+                line = line[1:]
             m = re.match(r"^([^\s:]+):(\d+):\s*(.*)$", line)
             if m:
-                out.append((lineno, m.group(1), int(m.group(2)), m.group(3)))
+                out.append((lineno, absent, m.group(1), int(m.group(2)), m.group(3)))
             else:
-                out.append((lineno, None, None, line))
+                out.append((lineno, absent, None, None, line))
     return out
 
 
@@ -50,17 +55,23 @@ def main():
         sys.exit(f"{expected_path}: no expectations listed")
 
     failures = []
-    for lineno, want_file, want_line, want_msg in expectations:
-        for name, line, msg in diags:
-            if want_msg not in msg:
-                continue
-            if want_file is not None and (name != want_file or line != want_line):
-                continue
-            break
-        else:
-            where = ""
-            if want_file is not None:
-                where = f" at {want_file}:{want_line}"
+    for lineno, absent, want_file, want_line, want_msg in expectations:
+        where = ""
+        if want_file is not None:
+            where = f" at {want_file}:{want_line}"
+        found = [
+            (name, line)
+            for name, line, msg in diags
+            if want_msg in msg
+            and (want_file is None or (name == want_file and line == want_line))
+        ]
+        if absent:
+            for name, line in found:
+                failures.append(
+                    f"{expected_path}:{lineno}: unexpected diagnostic at "
+                    f"{name}:{line} containing {want_msg!r}"
+                )
+        elif not found:
             failures.append(
                 f"{expected_path}:{lineno}: no diagnostic{where} containing {want_msg!r}"
             )

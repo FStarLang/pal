@@ -78,7 +78,7 @@ fn ty(env: &Env, c: &Collapsed, t: &mut Rc<Type>) {
         | TypeT::Plain(inner)
         | TypeT::Nullable(inner)
         | TypeT::Overread(inner) => ty(env, c, inner),
-        TypeT::FnPtr { args, ret } => {
+        TypeT::FnPtr { args, ret, .. } => {
             for a in args {
                 ty(env, c, a);
             }

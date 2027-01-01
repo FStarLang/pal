@@ -27977,10 +27977,17 @@ impl<'a> Body<'a> {
                     // context is stated at -- which is what makes slprop
                     // matching find it.
                     let callee = self.rvalue(f)?;
-                    let mut vs = Vec::new();
-                    for a in args.iter() {
-                        vs.push(self.arg_value(a)?);
-                    }
+                    // What the target is not known to say, the pointer's type
+                    // does: which arguments are storage for `_out`.
+                    let fty = self.ty_of(f)?;
+                    let (outs, nullables) = match &peel(self.tds, &fty).val {
+                        TypeT::FnPtr { args, outs, .. } => (
+                            outs.0.clone(),
+                            args.iter().map(|a| is_nullable(self.tds, a)).collect(),
+                        ),
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    let vs = self.fp_args(args, &outs, &nullables)?;
                     let tuple = match vs.len() {
                         0 => "()".to_string(),
                         1 => vs[0].clone(),
@@ -28005,7 +28012,6 @@ impl<'a> Body<'a> {
                     // a call F* rejects, not a body that verifies for the
                     // wrong reason.
                     let wide = !matches!(&strip_vattr(f).val, ExprT::Var(_));
-                    let fty = self.ty_of(f)?;
                     // The deep half of a struct with owned pointer fields is
                     // a component of its own, at a pointer to one and at one
                     // passed by value alike, as in the wrapper's witness.
@@ -28020,7 +28026,14 @@ impl<'a> Body<'a> {
                     let nwit = match &peel(self.tds, &fty).val {
                         TypeT::FnPtr { args, .. } => args
                             .iter()
-                            .map(|a| {
+                            .enumerate()
+                            .map(|(i, a)| {
+                                // A single object handed over as storage has
+                                // no value to name; an `_out` array has its
+                                // length.
+                                if outs.get(i) == Some(&true) {
+                                    return (extent(self.tds, a) != Some(Extent::One)) as usize;
+                                }
                                 let base = if wide {
                                     matches!(peel(self.tds, a).val, TypeT::Pointer(..))
                                 } else {
@@ -28082,28 +28095,7 @@ impl<'a> Body<'a> {
                 }
                 let (outs, nullables) = (c.outs.clone(), c.nullables.clone());
                 self.uses.insert(g.clone());
-                let mut vs = vec![String::new(); args.len()];
-                // An `_out` argument is storage, handed over as in a direct call,
-                // after the other arguments are read.
-                for out in [false, true] {
-                    for (i, a) in args.iter().enumerate() {
-                        if outs.get(i).copied().unwrap_or(false) != out {
-                            continue;
-                        }
-                        if out && nullables.get(i) == Some(&true) {
-                            return Err(format!(
-                                "a call through a function pointer to `{}`, which has a \
-                                 `_nullable _out` parameter",
-                                g
-                            ));
-                        }
-                        vs[i] = if out {
-                            self.out_arg(a)?
-                        } else {
-                            self.arg_value(a)?
-                        };
-                    }
-                }
+                let vs = self.fp_args(args, &outs, &nullables)?;
                 // C does not say whether the pointer is read before or after
                 // the arguments are evaluated.
                 if self.target_of(f).as_ref() != Some(&g) {
@@ -29571,6 +29563,39 @@ impl<'a> Body<'a> {
         if let Some(name) = s.name.strip_prefix('*') {
             self.out_params.retain(|n| n != name);
         }
+    }
+
+    /// The arguments of a call through a function pointer. An `_out` one is
+    /// storage, handed over as in a direct call after the other arguments are
+    /// read, and a `_nullable _out` one goes to the callee behind its guard.
+    fn fp_args(
+        &mut self,
+        args: &Exprs,
+        outs: &[bool],
+        nullables: &[bool],
+    ) -> Result<Vec<String>, String> {
+        let mut vs = vec![String::new(); args.len()];
+        for out in [false, true] {
+            for (i, a) in args.iter().enumerate() {
+                if outs.get(i).copied().unwrap_or(false) != out {
+                    continue;
+                }
+                if !out {
+                    vs[i] = self.arg_value(a)?;
+                    continue;
+                }
+                let mark = self.pending_close.len();
+                vs[i] = self.out_arg(a)?;
+                if nullables.get(i) == Some(&true) {
+                    // `&s->f` is a field `out_arg` opened for the call.
+                    let field = matches!(&strip_casts(a).val, ExprT::Ref(inner)
+                        if matches!(strip_vattr(inner).val, ExprT::Member(..)));
+                    let v = vs[i].clone();
+                    self.take_back_nullable(a, &v, true, None, field.then_some(mark));
+                }
+            }
+        }
+        Ok(vs)
     }
 
     /// The storage passed for an `_out` parameter.

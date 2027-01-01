@@ -179,6 +179,9 @@ pub enum TypeT {
     FnPtr {
         args: Vec<Rc<Type>>,
         ret: Rc<Type>,
+        /// Which parameters are `_out`: not part of the C type, but what a
+        /// call through a pointer whose target is not known hands over.
+        outs: OutParams,
     },
     /// Fixed-size C array type `T[N]`. Decays to `Pointer(T, Array)` in
     /// function parameters (handled by the decay pass).
@@ -220,6 +223,25 @@ pub enum TypeT {
     /// Placeholder for type inference (resolved during elaboration).
     Unknown,
     Error,
+}
+
+/// Which parameters of a function-pointer type are `_out`, empty where the
+/// parameters as written are not known. It is not part of the type's
+/// identity: C does not see it, and two declarations of one object may spell
+/// the type with the parameters written out and without.
+#[derive(Debug, Clone, Default)]
+pub struct OutParams(pub Vec<bool>);
+
+impl PartialEq for OutParams {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for OutParams {}
+
+impl Hash for OutParams {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 /// The element type of an `_array`/`_arrayptr` pointer to `elem`. A `void *`

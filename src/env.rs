@@ -431,6 +431,7 @@ impl Env {
                         .reuse_loc(TypeT::FnPtr {
                             args,
                             ret: f_decl.ret_type.clone(),
+                            outs: OutParams::default(),
                         })
                         .into())
                 }

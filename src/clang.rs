@@ -954,8 +954,20 @@ fn mk_fixed_array_type(loc: Rc<SourceInfo>, elem_ty: Rc<Type>, length: u64) -> R
 fn mk_flex_array_type(loc: Rc<SourceInfo>, elem_ty: Rc<Type>) -> Rc<Type> {
     mk_ast(loc, TypeT::FlexArray(elem_ty))
 }
-fn mk_type_fnptr(loc: Rc<SourceInfo>, args: Vec<Rc<Type>>, ret: Rc<Type>) -> Rc<Type> {
-    mk_ast(loc, TypeT::FnPtr { args, ret })
+fn mk_type_fnptr(
+    loc: Rc<SourceInfo>,
+    args: Vec<Rc<Type>>,
+    ret: Rc<Type>,
+    outs: Vec<bool>,
+) -> Rc<Type> {
+    mk_ast(
+        loc,
+        TypeT::FnPtr {
+            args,
+            ret,
+            outs: OutParams(outs),
+        },
+    )
 }
 fn mk_type_struct(loc: Rc<SourceInfo>, n: Rc<Ident>) -> Rc<Type> {
     mk_ast(loc, TypeT::TypeRef(TypeRefKind::Struct(n)))

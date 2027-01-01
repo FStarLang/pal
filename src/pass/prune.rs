@@ -106,7 +106,7 @@ fn scan_type(deps: &mut HashSet<DeclName>, ty: &Type) {
         TypeT::FlexArray(elem_ty) => {
             scan_type(deps, elem_ty);
         }
-        TypeT::FnPtr { args, ret } => {
+        TypeT::FnPtr { args, ret, .. } => {
             for a in args {
                 scan_type(deps, a);
             }
