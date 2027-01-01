@@ -8366,3 +8366,11 @@ Limitations:
     multidimensional array, or one that is ownership. An immutable global is
     a constant that no contract owns, and a plain `_refine` on it is still
     not stated (`refine_parts`, `refine_parts_bad`, `refine_parts_diag`).
+120. **`*(b + i)` on an array is `b[i]`.** An array is owned as a sequence, so
+    an element has to be focused out of it before it can be read or written.
+    A subscript did that, but the same access spelled as a dereference went to
+    the address directly and failed in F\* with a bare Error 228 (#710).
+    `deref_cell` rewrites `*b`, `*(b + i)`, `(b + i)->f` and `&*b` to the
+    subscript, for an allocated block and an array parameter. It does so only
+    if the access is at the element type: through a cast it is another access
+    (`array_deref_add`, `array_deref_add_bad`).
