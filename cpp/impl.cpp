@@ -1,12 +1,14 @@
 #include "generated.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Driver/Driver.h"
 #include "clang/Frontend/FrontendActions.h"
 #include "clang/Lex/MacroArgs.h"
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #ifdef _WIN32
@@ -90,16 +92,19 @@ static bool hasTopLevelBreak(const Stmt *s) {
   return false;
 }
 
-// Whether control never reaches the end of `s`: its last statement, looking
-// through nested blocks, is a `break`, `continue`, `return` or `goto`. Only
-// the plain last statement counts; an `if` whose arms both jump is not
-// recognized, which is the conservative answer.
+// The last statement of `s`, looking through nested blocks.
+static const Stmt *lastStmt(const Stmt *s) {
+  while (auto *c = dyn_cast_or_null<CompoundStmt>(s))
+    s = c->body_empty() ? nullptr : c->body_back();
+  return s;
+}
+
+// Whether control never reaches the end of `s`: its last statement is a
+// `break`, `continue`, `return` or `goto`. Only the plain last statement
+// counts; an `if` whose arms both jump is not recognized, which is the
+// conservative answer.
 static bool endsInJump(const Stmt *s) {
-  while (auto *c = dyn_cast_or_null<CompoundStmt>(s)) {
-    if (c->body_empty())
-      return false;
-    s = c->body_back();
-  }
+  s = lastStmt(s);
   return s && (isa<BreakStmt>(s) || isa<ContinueStmt>(s) ||
                isa<ReturnStmt>(s) || isa<GotoStmt>(s));
 }
@@ -302,6 +307,8 @@ public:
   std::unordered_map<RecordDecl *, std::string>
       structNames; // map record decls to generated struct names
   Expr *forLoopIncrement = nullptr;
+  // How many scopes are open where that `for`'s body starts.
+  size_t forLoopScopes = 0;
   std::unordered_map<const VarDecl *, std::string> blockObjects;
   // Numbers for the names of generated locals, counted per function body so
   // that a function's translation does not depend on what was translated
@@ -339,7 +346,8 @@ public:
   }
 
   // The IR has no block scopes: a block's statements are spliced into the
-  // enclosing ones, and every analysis after the frontend knows a variable by
+  // enclosing ones (with a marker where a local whose address is taken ends,
+  // see `Scope`), and every analysis after the frontend knows a variable by
   // its name. A block-scope variable that shadows a parameter, or -- in a
   // block the IR splices into the one around it -- a local of an enclosing
   // block would therefore stand for the outer object too, after its block
@@ -511,6 +519,61 @@ public:
           }
         };
     visit(fn->getBody(), nullptr);
+  }
+
+  // One open C scope of the function being translated: a block, a `for` with
+  // its header's declarations, an `if`, a `switch`, or an unbraced arm or loop
+  // body. `ends` are the locals declared in it so far that need a marker when
+  // it closes, because their address is taken: storage is only reachable past
+  // its scope through a pointer, and any other local can stay allocated until
+  // the function returns without anyone noticing.
+  struct Scope {
+    const Stmt *stmt;
+    std::vector<std::string> ends;
+  };
+  std::vector<Scope> scopes;
+  const FunctionDecl *currentFn = nullptr;
+  // The statements each label of the function is nested in, itself included.
+  std::map<const LabelDecl *, std::set<const Stmt *>> labelScopes;
+
+  void indexLabels(const Stmt *s, std::vector<const Stmt *> &path) {
+    if (!s)
+      return;
+    path.push_back(s);
+    if (auto *ls = dyn_cast<LabelStmt>(s))
+      labelScopes[ls->getDecl()].insert(path.begin(), path.end());
+    for (auto *child : s->children())
+      indexLabels(child, path);
+    path.pop_back();
+  }
+
+  void declareInScope(const VarDecl *vd) {
+    if (scopes.empty() || !currentFn)
+      return;
+    if (!takesAddressOf(vd, currentFn->getBody()))
+      return;
+    auto it = localNames.find(vd);
+    scopes.back().ends.push_back(it != localNames.end() ? it->second
+                                                        : vd->getName().str());
+  }
+
+  void pushScopeEnds(Vec<Rc<ir::Stmt>> &stmts, const Scope &scope,
+                     const Rc<ir::SourceInfo> &loc) {
+    for (auto it = scope.ends.rbegin(); it != scope.ends.rend(); ++it)
+      stmts.push(
+          mk_scope_end(loc.clone(), ctx.mk_ident(toStr(*it), loc.clone())));
+  }
+
+  // Close the innermost scope. A `break` out of a `switch` only sets a flag,
+  // so unlike the other jumps it reaches the marker.
+  void closeScope(Vec<Rc<ir::Stmt>> &stmts, bool inSwitch) {
+    auto scope = std::move(scopes.back());
+    scopes.pop_back();
+    if (scope.ends.empty() ||
+        (endsInJump(scope.stmt) &&
+         !(inSwitch && isa<BreakStmt>(lastStmt(scope.stmt)))))
+      return;
+    pushScopeEnds(stmts, scope, getRange(scope.stmt->getSourceRange()));
   }
 
   // The declarations of the function being translated that a specification in
@@ -1048,7 +1111,10 @@ public:
       unsigned width = f->getBitWidthValue();
       builder.field_bitfield(
           ctx.mk_ident(toStr(fieldNameStr(f)), std::move(floc)),
-          trQualType(f->getType(), f->getSourceRange(), liftStructs), width);
+          trTypeAttrs(
+              f->getAttrs(),
+              trQualType(f->getType(), f->getSourceRange(), liftStructs)),
+          width);
       return;
     }
     auto qt = f->getType();
@@ -1977,6 +2043,90 @@ public:
     if (!arr)
       return 0;
     return astCtx->getTypeSizeInChars(arr->getElementType()).getQuantity();
+  }
+
+  // Whether a value of this type gives its receiver memory it may write.
+  bool carriesWritablePointer(QualType ty) {
+    if (auto *ptr = ty->getAs<PointerType>()) {
+      auto to = ptr->getPointeeType();
+      return !to.isConstQualified() && !to->isFunctionType();
+    }
+    if (auto *arr = astCtx->getAsArrayType(ty))
+      return carriesWritablePointer(arr->getElementType());
+    if (auto *rec = ty->getAsRecordDecl())
+      for (auto *f : rec->fields())
+        if (carriesWritablePointer(f->getType()))
+          return true;
+    return false;
+  }
+
+  static bool readsVariadicArguments(Stmt const *s) {
+    if (!s)
+      return false;
+    if (auto *c = dyn_cast<CallExpr>(s))
+      switch (c->getBuiltinCallee()) {
+      case Builtin::BI__builtin_va_start:
+      case Builtin::BI__builtin_c23_va_start:
+      case Builtin::BI__builtin_ms_va_start:
+      case Builtin::BI__va_start:
+        return true;
+      }
+    for (auto *child : s->children())
+      if (readsVariadicArguments(child))
+        return true;
+    return false;
+  }
+
+  // The index of the parameter of `fd` that is a `printf` format. The frontend
+  // may run without builtins, and then the library's own functions have no
+  // format attribute.
+  static std::optional<unsigned> printfFormatParam(FunctionDecl *fd) {
+    for (auto *attr : fd->specific_attrs<FormatAttr>())
+      if (attr->getType()->getName() == "printf")
+        return attr->getFormatIdx() - 1;
+    if (fd->getIdentifier() && fd->isExternC() && fd->getNumParams() > 0 &&
+        llvm::StringSwitch<bool>(fd->getName())
+            .Cases({"printf", "fprintf", "sprintf", "snprintf", "dprintf"},
+                   true)
+            .Default(false))
+      return fd->getNumParams() - 1;
+    return std::nullopt;
+  }
+
+  // Whether this call's `printf` format is a literal with no `%n`, the only
+  // conversion that writes through its argument.
+  static bool printfOnlyReads(FunctionDecl *fd, CallExpr *c) {
+    auto idx = printfFormatParam(fd);
+    if (!idx || *idx >= c->getNumArgs())
+      return false;
+    auto *lit =
+        dyn_cast<clang::StringLiteral>(c->getArg(*idx)->IgnoreParenCasts());
+    if (!lit || lit->getCharByteWidth() != 1)
+      return false;
+    auto fmt = lit->getString();
+    for (size_t i = 0; (i = fmt.find('%', i)) != StringRef::npos; ++i) {
+      i = fmt.find_first_not_of("-+ #'0123456789.*$hlLqjztwI", i + 1);
+      if (i == StringRef::npos)
+        break;
+      if (fmt[i] == 'n')
+        return false;
+    }
+    return true;
+  }
+
+  // Whether the function called may write through its variadic arguments
+  // without anything having said so. A contract is the author's word, and a
+  // body that never reads the arguments cannot.
+  bool mayWriteVariadic(FunctionDecl *fd, CallExpr *c) {
+    for (auto *decl : fd->redecls())
+      for (auto *attr : decl->specific_attrs<AnnotateAttr>())
+        if (attr->getAnnotation() == "pal-requires" ||
+            attr->getAnnotation() == "pal-ensures")
+          return false;
+    FunctionDecl const *def = nullptr;
+    if (fd->hasBody(def) && !readsVariadicArguments(def->getBody()))
+      return false;
+    return !printfOnlyReads(fd, c);
   }
 
   // Whether an ignored variadic argument can be dropped without losing a
@@ -3153,6 +3303,21 @@ public:
         for (unsigned i = 0; i < c->getNumArgs(); ++i) {
           auto *arg = c->getArg(i);
           if (fd->isVariadic() && i >= fd->getNumParams()) {
+            if (carriesWritablePointer(arg->getType()) &&
+                !arg->isNullPointerConstant(
+                    *astCtx, Expr::NPC_ValueDependentIsNotNull) &&
+                !isa<clang::StringLiteral>(arg->IgnoreParenImpCasts()) &&
+                mayWriteVariadic(fd, c)) {
+              auto name = fd->getNameAsString();
+              reportUnsupported(
+                  arg->getSourceRange(), getRange(arg->getSourceRange()),
+                  "a variadic argument through which `",
+                  name + "` may write, since `" + name +
+                      "` has no contract; give it one (`_ensures(true)` if it "
+                      "writes nothing the caller can see), or cast the "
+                      "argument to a pointer to `const`");
+              continue;
+            }
             if (!canOmitVariadicArgument(arg) && !hoistedVarargs.count(arg)) {
               reportUnsupported(
                   arg->getSourceRange(), getRange(arg->getSourceRange()),
@@ -3497,8 +3662,11 @@ public:
 
   Vec<Rc<ir::Stmt>> trStmts(Stmt *stmt) {
     auto stmts = Vec<Rc<ir::Stmt>>::new_();
-    if (stmt)
+    if (stmt) {
+      scopes.push_back({stmt, {}});
       trStmt(stmts, stmt);
+      closeScope(stmts, switchBreakId != nullptr);
+    }
     return stmts;
   }
 
@@ -3644,6 +3812,8 @@ public:
                                mk_lvalue_var(baseLoc.clone(), id.clone()),
                                trRValue(cl)));
           hoistedCompoundLiterals[base] = name;
+          if (!scopes.empty())
+            scopes.back().ends.push_back(name);
         }
         return;
       }
@@ -3656,6 +3826,16 @@ public:
   }
 
   rust::Unit trStmt(Vec<Rc<ir::Stmt>> &stmts, Stmt *stmt) {
+    if (!isa<CompoundStmt, ForStmt, IfStmt, SwitchStmt>(stmt) ||
+        (currentFn && stmt == currentFn->getBody()))
+      return trStmtInScope(stmts, stmt);
+    scopes.push_back({stmt, {}});
+    trStmtInScope(stmts, stmt);
+    closeScope(stmts, switchBreakId != nullptr);
+    return {};
+  }
+
+  rust::Unit trStmtInScope(Vec<Rc<ir::Stmt>> &stmts, Stmt *stmt) {
     if (auto *e = dyn_cast<Expr>(stmt)) {
       if (auto *value = ignoreCCleanups(e); value != e) {
         return trStmt(stmts, value);
@@ -4147,6 +4327,9 @@ public:
         bool isDefault;
         std::vector<Expr *> caseValues;
         std::vector<Stmt *> body;
+        // The blocks `body` was flattened out of, outermost first, each with
+        // the index its statements start at. Each extends to the end.
+        std::vector<std::pair<size_t, Stmt *>> blocks;
       };
       std::vector<SwitchGroup> groups;
       bool seenDefault = false;
@@ -4160,7 +4343,7 @@ public:
             break;
           }
 
-          groups.push_back({child, false, {}, {}});
+          groups.push_back({child, false, {}, {}, {}});
           currentGroup = &groups.back();
           Stmt *caseBody = child;
           while (auto *innerCs = dyn_cast<CaseStmt>(caseBody)) {
@@ -4179,7 +4362,7 @@ public:
             currentGroup->body.push_back(caseBody);
         } else if (auto *ds = dyn_cast<DefaultStmt>(child)) {
           seenDefault = true;
-          groups.push_back({child, true, {}, {}});
+          groups.push_back({child, true, {}, {}, {}});
           currentGroup = &groups.back();
           if (ds->getSubStmt())
             currentGroup->body.push_back(ds->getSubStmt());
@@ -4193,13 +4376,13 @@ public:
       }
 
       // A case written as a block, `case v: { ...; break; }`, ends in the
-      // block's last statement. A block opens no scope here (see the
-      // `CompoundStmt` case of `trStmt`), so the block's statements are the
-      // case's own.
+      // block's last statement. A block is no list of its own in the IR, so
+      // its statements are the case's own; `blocks` keeps its scope.
       for (auto &group : groups) {
         while (!group.body.empty() && isa<CompoundStmt>(group.body.back())) {
           auto *last = cast<CompoundStmt>(group.body.back());
           group.body.pop_back();
+          group.blocks.push_back({group.body.size(), last});
           for (auto *s : last->body())
             group.body.push_back(s);
         }
@@ -4240,12 +4423,31 @@ public:
           break;
       }
 
+      // Declarations directly in the switch's body belong to that body, but
+      // a case is a list of its own, so they end with the case as well.
+      auto trGroup = [&](Vec<Rc<ir::Stmt>> &out, SwitchGroup &group, size_t n) {
+        scopes.push_back({comp, {}});
+        size_t next = 0;
+        for (size_t i = 0; i < n; i++) {
+          for (; next < group.blocks.size() && group.blocks[next].first == i;
+               next++)
+            scopes.push_back({group.blocks[next].second, {}});
+          trStmt(out, group.body[i]);
+        }
+        for (; next > 0; next--)
+          closeScope(out, true);
+        auto own = std::move(scopes.back());
+        scopes.pop_back();
+        if (group.body.empty() || !endsInJump(group.body.back()) ||
+            isa<BreakStmt>(lastStmt(group.body.back())))
+          pushScopeEnds(out, own, getRange(group.label->getSourceRange()));
+      };
+
       auto makeBody = [&](SwitchGroup &group) {
         auto bodyStmts = Vec<Rc<ir::Stmt>>::new_();
-        size_t bodySize =
-            group.body.size() - (isa<BreakStmt>(group.body.back()) ? 1 : 0);
-        for (size_t i = 0; i < bodySize; i++)
-          trStmt(bodyStmts, group.body[i]);
+        trGroup(bodyStmts, group,
+                group.body.size() -
+                    (isa<BreakStmt>(group.body.back()) ? 1 : 0));
         return bodyStmts;
       };
 
@@ -4444,8 +4646,7 @@ public:
           thenStmts.push(mk_assign(
               childLoc.clone(), mk_lvalue_var(childLoc.clone(), hitId.clone()),
               mk_bool_lit(childLoc.clone(), true)));
-          for (auto *bodyStmt : group.body)
-            trStmt(thenStmts, bodyStmt);
+          trGroup(thenStmts, group, group.body.size());
 
           auto elseStmts = Vec<Rc<ir::Stmt>>::new_();
           auto enss = caseEnss(thenStmts);
@@ -4461,8 +4662,7 @@ public:
             stmts.push(mk_assign(childLoc.clone(),
                                  mk_lvalue_var(childLoc.clone(), hitId.clone()),
                                  mk_bool_lit(childLoc.clone(), true)));
-            for (auto *bodyStmt : group.body)
-              trStmt(stmts, bodyStmt);
+            trGroup(stmts, group, group.body.size());
             continue;
           }
           // Condition: !brk
@@ -4475,8 +4675,7 @@ public:
           thenStmts.push(mk_assign(
               childLoc.clone(), mk_lvalue_var(childLoc.clone(), hitId.clone()),
               mk_bool_lit(childLoc.clone(), true)));
-          for (auto *bodyStmt : group.body)
-            trStmt(thenStmts, bodyStmt);
+          trGroup(thenStmts, group, group.body.size());
 
           auto elseStmts = Vec<Rc<ir::Stmt>>::new_();
           auto enss = caseEnss(thenStmts);
@@ -4532,7 +4731,10 @@ public:
 
       switchBreakId = nullptr;
       forLoopIncrement = f->getInc();
+      auto savedLoopScopes = forLoopScopes;
+      forLoopScopes = scopes.size();
       auto bodyStmts = trStmts(body);
+      forLoopScopes = savedLoopScopes;
       // The increment runs where an iteration reaches the end of the body. A
       // body whose last statement is a jump never does (a `continue` already
       // carries its own copy), and the increment after the jump would be
@@ -4554,8 +4756,12 @@ public:
       }
       return stmts.push(mk_break(std::move(loc)));
     } else if (dyn_cast<ContinueStmt>(stmt)) {
-      if (forLoopIncrement)
+      if (forLoopIncrement) {
+        // The increment runs after the body's scopes have ended.
+        for (size_t i = scopes.size(); i > forLoopScopes; i--)
+          pushScopeEnds(stmts, scopes[i - 1], loc);
         trStmt(stmts, forLoopIncrement);
+      }
       return stmts.push(mk_continue(std::move(loc)));
     } else if (auto *r = dyn_cast<ReturnStmt>(stmt)) {
       if (auto *rv = r->getRetValue()) {
@@ -4565,6 +4771,10 @@ public:
       }
     } else if (auto *g = dyn_cast<GotoStmt>(stmt)) {
       auto label = ctx.mk_ident(toStr(g->getLabel()->getName()), loc.clone());
+      auto &around = labelScopes[g->getLabel()];
+      for (size_t i = scopes.size(); i > 0; i--)
+        if (!around.count(scopes[i - 1].stmt))
+          pushScopeEnds(stmts, scopes[i - 1], loc);
       return stmts.push(mk_goto(std::move(loc), std::move(label)));
     } else if (auto *ls = dyn_cast<LabelStmt>(stmt)) {
       auto label =
@@ -4682,6 +4892,7 @@ public:
             continue;
           }
           auto id = symbolIdent(vd, dloc.clone(), false);
+          declareInScope(vd);
           auto qt = vd->getType();
           if (auto *vat =
                   dyn_cast<VariableArrayType>(qt.IgnoreParens().getTypePtr())) {
@@ -4705,11 +4916,15 @@ public:
               // the assignment.
               auto savedHoist = hoistTarget;
               hoistTarget = &stmts;
+              // Such statements declare in the statement expression's own
+              // scope, which ends once the initializer has its value.
+              scopes.push_back({vd->getInit(), {}});
               auto init = trRValue(vd->getInit());
               hoistTarget = savedHoist;
               stmts.push(mk_assign(dloc.clone(),
                                    mk_lvalue_var(dloc.clone(), id.clone()),
                                    std::move(init)));
+              closeScope(stmts, false);
             }
           }
         } else if (auto fd = dyn_cast<FunctionDecl>(d); fd && !fd->hasBody()) {
@@ -4745,7 +4960,7 @@ public:
     } else if (auto *p = dyn_cast<ParenExpr>(stmt)) {
       return trStmt(stmts, p->getSubExpr());
     } else if (auto *comp = dyn_cast<CompoundStmt>(stmt)) {
-      // TODO: scope
+      // `trStmt` has opened the block's scope.
       for (auto stmt : comp->body())
         trStmt(stmts, stmt);
       return rust::Unit();
@@ -5330,7 +5545,13 @@ public:
           indexBlockObjects(FD->getBody(), FD, site);
         doCounter = doContCounter = switchCounter = 0;
         resolveShadowing(FD);
-        auto body = trStmts(FD->getBody());
+        currentFn = FD;
+        labelScopes.clear();
+        std::vector<const Stmt *> path;
+        indexLabels(FD->getBody(), path);
+        auto body = Vec<Rc<ir::Stmt>>::new_();
+        trStmt(body, FD->getBody());
+        currentFn = nullptr;
         inSystemBody = outer;
         return ctx.add_fn_defn(std::move(builder), std::move(body));
       } else {
@@ -5376,8 +5597,11 @@ public:
     } else if (auto *VD = dyn_cast<VarDecl>(D)) {
       auto loc = getRange(VD->getSourceRange());
       auto id = symbolIdent(VD, loc.clone(), false);
-      auto ty = trQualType(VD->getType(), VD->getSourceRange(), nullptr,
-                           findFnProtoTypeLoc(VD->getTypeSourceInfo()));
+      auto ty =
+          trTypeAttrs(VD->getAttrs(),
+                      trQualType(VD->getType(), VD->getSourceRange(), nullptr,
+                                 findFnProtoTypeLoc(VD->getTypeSourceInfo())),
+                      VD->getType(), VD->getSourceRange());
       OptExpr init = VD->hasInit() ? OptExpr::Some(trRValue(VD->getInit()))
                                    : OptExpr::None();
       // Purity is immutability, which is a property of the type alone. Whether

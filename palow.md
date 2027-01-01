@@ -3060,7 +3060,10 @@ Limitations:
    for it: `malloc` and `calloc` take a byte count, so `T *a = malloc(n *
    sizeof(T))` is a sized allocation followed by a claim that the range is an
    array of `T`, and after the claim the state is exactly what a fixed local
-   array already leaves behind. The only genuinely new obligation is `calloc`'s
+   array already leaves behind. A loop's invariant holds such a block, with its
+   contents bound afresh, whenever the loop may change it: left out, it would be
+   framed at the contents it had on entry, which no iteration that stores into it
+   gives back (`test/heap_loop_fill`). The only genuinely new obligation is `calloc`'s
    promise that the storage arrives readable: that needs an all-zero range to
    *be* the encoding of the value zero, which is now a lemma (`encode_zero`)
    and is named explicitly at the claim, since the fact is wanted at `encode 4
@@ -3703,6 +3706,18 @@ Limitations:
    than a load keeps `is_valid` and the callee the same term, which is what
    slprop matching needs.
 
+   A watched store is only good until something else may have written the
+   place, so the record is dropped wherever that can happen (#668): at a call
+   given the place's address at a non-`const` type that can hold a pointer, or
+   given any pointer that may lead there; at a store through a pointer; on
+   both sides of a loop, for everything its condition or body may write; and
+   after an arm of `?:`, `&&` or `||`. Which block a place holds is recorded
+   the same way and dropped with it. A callee that ensures `*p == _old(*p)`
+   is taken at its word: the record of what `p` points at stays. The call is
+   then made through the pointer's current value if a validity is held for
+   it, and refused as "a call through `fp`, whose target is not known here"
+   if not.
+
    The second is that the contract said so. A spliced ownership `_refine` on
    a function-pointer parameter was already taken at its word; a spliced
    `_refine_value` on a pointer is now taken at its word too, and that is
@@ -4282,7 +4297,18 @@ Limitations:
    opening ones dropped, which for an ordinary array is no loss (there is
    nothing to open) and for a block whose elements may be uninitialised is the
    whole step. `a[i].f` on `calloc`ed storage now says `elem_maybe_get` before
-   it says `_focus_f`.
+   it says `_focus_f`. A *store* to `a[i].f` says so too, because it keeps the
+   other fields and so needs the element to hold a value; the write-only view
+   is for replacing an element whole. An element of a `malloc`ed block has no
+   value until it is stored whole, and PAL refuses a partial access before
+   that (`holds_value`). An array element may also be a struct with array and
+   `_Bool` fields, whose zero is proved field by field (`zero_elem_proof`).
+
+   A loop that changes such a block binds its elements in the invariant, at
+   the block's length and with every element still holding a value. What the
+   values are is for the `_invariant` to say. A loop that only reads the block
+   leaves it to Pulse's frame, so the zeros stay known
+   (`test/calloc_field_store`, `test/malloc_field_store_diag`).
 
    The allocator-null deviation shrank at the same time, and not by changing
    the model: where the function returns `void`, testing `malloc`'s result and
@@ -5334,6 +5360,17 @@ Limitations:
    through such a field resolves to the block it names. Both notes are
    cleared by an overwrite and survive a join only where every arm agrees,
    which is what stops a stale name from outliving the thing it named.
+
+   The local a block was allocated into carries that note like any other
+   place, rather than naming the block for good (#703): after `b++` or
+   `b = 0`, `free(b)` freed the recorded block instead of what `b` held. The
+   note names the block by the variable its allocation was bound to, so
+   `c = b; b++; free(c)` still finds it, and so does a field that kept the
+   first block when `b` was given a second. A `free` of a pointer without a
+   note is refused, unless the contract grants the ownership in words of its
+   own; a null test, a dereference or a `_consumes` argument without one is
+   about the pointer's current value. Overwriting the last pointer to a block
+   does not free it: its `freeable` is left over and F\* rejects the function.
 
    A `break` leaves a loop from the middle, and two things have to follow it
    out. The first is the releases: the storage a local declared inside the
@@ -6684,6 +6721,13 @@ Limitations:
     `?:` arm or behind `&&`) are still refused. `test/variadic_args` covers
     these. `_pure` on a variadic function is refused (#666): with the
     arguments dropped, calls that differ only in them would be equal.
+    A dropped pointer to non-`const` storage is refused if the callee may
+    write through it (#708), since the caller would keep the old value. As
+    for a `void *` (item 117), a contract settles it; so does a body with no
+    `va_start`, or a literal `printf` format with no `%n`. The `printf`
+    family is known by name, since the frontend runs with `-fno-builtin` and
+    clang then gives it no `format` attribute (`variadic_write`,
+    `variadic_write_diag`).
 
 30. **Loops in functions with `_out` parameters** (#347). `loop_` used to
     refuse any loop in such a function. A single, non-struct `_out` is now
@@ -8243,10 +8287,84 @@ Limitations:
     `ensures`. With no body and something promised, the invariants of a
     struct passed by value are required too, and a refinement a term cannot
     require makes the function an ordinary one; where that one's contract
-    would lose it as well (a `_refine_value` on a struct, refined elements of
-    an array field) it is an error. A function with a body does not require
+    would lose it as well (refined elements of an array field) it is an error. A function with a body does not require
     the struct's invariants: it is checked without them, and may be what they
     are written with. Also, `_plain _refine(p) T x` lost `p` for every
     function, because the clause sits below the `_plain`; it is written on
     the parameter, so it is stated (`pure_refine`, `pure_refine_bad`,
     `pure_refine_diag`).
+116. **A block's locals end with the block.** The frontend splices a plain
+    block, a `for` header and a `switch` case into the statement list around
+    them, and the emitter released a local where that list ended, so a
+    pointer to a block's local could be read after the block. The frontend
+    now marks the end of such a local's scope (`StmtT::ScopeEnd`): where its
+    block falls through, before a `goto` out of it, and before the copy of a
+    `for`'s increment at a `continue`. `return`, `break` and the end of a
+    list release what is left, as before. The emitter gives the storage back
+    at the marker and keeps the slot as ended: positions into the slots stay
+    valid, joins compare only what is still live, and an alias of an ended
+    local is refused by name.
+
+    Only a local whose address is taken is marked. Nothing can reach the others once their name is out of scope, so
+    releasing them later is not observable, and their translation is
+    unchanged (`test/block_local_dangling_diag`, `test/block_local_addr`).
+117. **A `void *` the specification is silent about is not left unchanged.**
+    A function with no body and no contract gets its specification from its
+    parameter types, and a `void *` says nothing there: the specification
+    was `emp` to `emp`, and a caller kept the value `memcpy(&a, &b, 4)` had
+    just replaced (#702). A call that passes such a parameter anything but
+    `NULL` is now an error. The generated declaration requires the pointer
+    to be null as well, so a use the call site does not see, such as one
+    through a function pointer, has a precondition to prove. A function with
+    a checked body is no exception: `void g(void *d) { fill(d); }` is refused
+    in `g`, since `g`'s callers would be misled in turn. `memcpy` and
+    `memmove` of one object of one type are rewritten to `*d = *s` before
+    anything asks what a body writes, so joins, loops and labels see an
+    ordinary assignment. Between two arrays of one type they are
+    `array_copy` (`Palow.Local`), whose result is the term `seq_copy` and
+    not an `exists*`, which a join would lose; into storage not yet written
+    they are `array_copy_maybe` (item 81) at any element type
+    (`memcpy_object`, `memcpy_object_bad`, `void_ptr_write_diag`).
+118. **A `_refine_value` on a struct is an existential.** One written on a
+    parameter binds an implicit of the contract, but one on a struct's
+    declaration or field was collected and then dropped by every consumer, so
+    `struct _refine_value(uint32_t v, v == this.n && v < 5) S` promised
+    nothing (#704). Each is now the clause `_exists(T v, p)`, made once
+    (`Typedefs::value_clause`) and handed to the code that carries a
+    `_refine`: contracts at both ends, the record's field types, the
+    `seq_forall` of an array's elements, a returned value, a `Pure` type, and
+    -- for these clauses only -- a mutable global. A `v == e` conjunct
+    eliminates the binder, as for any `_exists`. An ownership clause is
+    `exists* v. ...`, a conjunct of its own beside the points-to. The binder
+    is renamed if `this` stands for a parameter of the same name.
+
+    What a `_refine_value` on a pointer parameter's target says is about the
+    pointee, not about the pointer, and is stated of the pointee's value.
+
+    Not every place can carry a clause. `unstated` walks the type of each
+    value a contract holds and finds a refinement nothing states -- the
+    target of an owned pointer field where the ownership predicate has no
+    refinement, a flexible array member -- and that is an error. Bit-fields
+    lost their annotations in the frontend; a refined one is now refused,
+    whichever annotation it has (`refine_value_struct`,
+    `refine_value_struct_bad`, `refine_value_struct_diag`).
+119. **A refinement on part of a value is a clause of the whole.** The
+    `_refine` on the elements of an array field, on a union member and on a
+    mutable global was dropped in silence, so a body could break it and a
+    caller was not told of it (#709). `part_clauses` now writes it as a
+    clause of the struct or union that holds the part: `_forall(_specint k,
+    0 <= k && k < N ==> P(this.a[k]))` for an array, `this.m._active ==>
+    P(this.m)` for a union, nested as the types are. `decl_clauses` hands
+    these out next to the clauses written on the declaration, so every
+    consumer of those carries them. The quantifier is over `_specint`: with a
+    `size_t`, F\* does not instantiate it for a read at a constant index. The
+    rows of a multidimensional array are one sequence, so its clause is about
+    `this.a[0][k]` for every `k` in it.
+
+    A conjunct about storage that a pointer in the part reaches
+    (`this._length`, `*this.p`, `_allocated`) is left out, since a part does
+    not own it. A clause with no such spelling is refused through `unstated`:
+    on a flexible array member, a member of an `_overlay` union, a row of a
+    multidimensional array, or one that is ownership. An immutable global is
+    a constant that no contract owns, and a plain `_refine` on it is still
+    not stated (`refine_parts`, `refine_parts_bad`, `refine_parts_diag`).

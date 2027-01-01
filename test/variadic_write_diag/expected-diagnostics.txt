@@ -1,0 +1,11 @@
+# Expected translation diagnostic substrings
+a variadic argument through which `on_address` may write, since `on_address` has no contract
+a variadic argument through which `on_array` may write, since `on_array` has no contract
+a variadic argument through which `on_local` may write, since `on_local` has no contract
+a variadic argument through which `on_field` may write, since `on_field` has no contract
+a variadic argument through which `on_const_pointer` may write, since `on_const_pointer` has no contract
+a variadic argument through which `on_conditional` may write, since `on_conditional` has no contract
+a variadic argument through which `reads_them` may write, since `reads_them` has no contract
+a variadic argument through which `printf` may write, since `printf` has no contract
+a variadic argument through which `dprintf` may write, since `dprintf` has no contract
+a variadic argument through which `logf_` may write, since `logf_` has no contract

@@ -1,0 +1,2 @@
+Func_other_field_bad
+FuncImpl_after_loop_bad

@@ -331,6 +331,7 @@ fn rewrite_stmt(env: &Env, stmt: &mut Stmt, elim: &HashMap<Rc<IdentT>, ElimUnion
         | StmtT::Return(None)
         | StmtT::GhostStmt(_)
         | StmtT::Goto(_)
+        | StmtT::ScopeEnd(_)
         | StmtT::Error => {}
     }
 }
@@ -655,6 +656,7 @@ fn rewrite_types_stmt(stmt: &mut Stmt, elim: &HashSet<Rc<IdentT>>) {
         | StmtT::Return(None)
         | StmtT::GhostStmt(_)
         | StmtT::Goto(_)
+        | StmtT::ScopeEnd(_)
         | StmtT::Error => {}
     }
 }
