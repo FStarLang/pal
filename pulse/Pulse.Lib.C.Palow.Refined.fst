@@ -43,3 +43,17 @@ ghost fn name_value
 {
   ()
 }
+
+let named #a x = x
+
+let named_eq #a x = ()
+
+ghost fn name_value_refined
+  (#a: Type0)
+  (pts: a -> slprop)
+  (#v: erased a)
+  requires pts v
+  ensures  exists* (joined: (x: a{x == reveal v})). pts (named joined)
+{
+  rewrite (pts v) as (pts (named #a (reveal v)));
+}

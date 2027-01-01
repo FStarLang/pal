@@ -1,0 +1,8 @@
+Func_arm_bad
+Func_arm_else_bad
+Func_nested_bad
+FuncImpl_loop_bad
+Func_ptr_bad
+Func_field_bad
+Func_global_bad
+Func_top_bad

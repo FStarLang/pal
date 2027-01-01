@@ -58,3 +58,24 @@ ghost fn name_value
   (#v: erased a)
   requires pts v
   ensures  exists* (joined: a). pts joined ** pure (joined == reveal v)
+
+(* The value a name of `name_value_refined` stands for: the value itself,
+   under a head Pulse does not take apart. *)
+val named (#a: Type0) (x: a) : a
+
+val named_eq (#a: Type0) (x: a)
+  : Lemma (named x == x)
+          [SMTPat (named x)]
+
+(* A fresh name for the value in a points-to, with the equation in the name's
+   type. Where Pulse infers the join of an `if`, it replaces an arm's name by
+   one common to both arms only if nothing else mentions it, so one
+   constrained by a separate equation is kept apart and the other arm's value
+   is then lost. Under `named`, Pulse does not match the name against what
+   the other arm holds piece by piece, which would mix the two types. *)
+ghost fn name_value_refined
+  (#a: Type0)
+  (pts: a -> slprop)
+  (#v: erased a)
+  requires pts v
+  ensures  exists* (joined: (x: a{x == reveal v})). pts (named joined)
