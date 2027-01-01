@@ -1754,6 +1754,23 @@ public:
     return false;
   }
 
+  // Whether a typedef this type names, at any level, carries an annotation.
+  static bool namesAnnotatedTypedef(QualType qt) {
+    while (true) {
+      const Type *t = qt.getTypePtr();
+      if (auto *td = dyn_cast<TypedefType>(t))
+        for (auto *ann : td->getDecl()->specific_attrs<AnnotateAttr>())
+          if (ann->getAnnotation().starts_with("pal-"))
+            return true;
+      QualType next = isa<PointerType>(t)
+                          ? t->getPointeeType()
+                          : t->getLocallyUnqualifiedSingleStepDesugaredType();
+      if (next.getTypePtr() == t)
+        return false;
+      qt = next;
+    }
+  }
+
   bool hasCoreRefAttr(AttrVec const &attrs) {
     for (auto attr : attrs) {
       if (auto ann = dyn_cast<AnnotateAttr>(attr)) {
@@ -5375,10 +5392,18 @@ public:
         break;
       }
     }
+    // Clang gives a redeclaration the return type of the declaration before
+    // it, so a typedef that says more or less is only in the type as written.
+    const FunctionDecl *def = nullptr;
+    bool written = namesAnnotatedTypedef(FD->getDeclaredReturnType()) ||
+                   (FD->hasBody(def) && FD != def);
+    for (auto *ann : FD->specific_attrs<AnnotateAttr>())
+      written |=
+          !ann->isInherited() && ann->getAnnotation().starts_with("pal-refine");
+    auto retType = written ? FD->getDeclaredReturnType() : FD->getReturnType();
     builder.return_type(trTypeAttrs(
-        FD->getAttrs(),
-        trQualType(FD->getReturnType(), FD->getReturnTypeSourceRange()),
-        FD->getReturnType(), FD->getReturnTypeSourceRange()));
+        FD->getAttrs(), trQualType(retType, FD->getReturnTypeSourceRange()),
+        retType, FD->getReturnTypeSourceRange()));
     for (auto attr : FD->getAttrs()) {
       if (skipInherited && attr->isInherited())
         continue;
