@@ -1,0 +1,40 @@
+# Expected translation diagnostic substrings
+ptr_int_offset_refused.c:27: `Func_misaligned_field`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:35: `Func_packed_offset`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:43: `Func_ua4_offset`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:50: `Func_pair1_offset`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:57: `Func_other_type`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:63: `Func_bitfield`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:70: `Func_flex_data`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:76: `Func_variable_offset`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:83: `Func_signed_offset`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:89: `Func_narrow`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:96: `Func_below`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:109: `Func_mask`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:116: `Func_mask_write`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:122: `Func_align_up`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:129: `Func_mask_field`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:137: `Func_mask_stored`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:148: `Func_sp_mask`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:155: `Func_rt_mask_bad`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:166: `Func_wide_mask`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:172: `Func_typedef_mask`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:178: `Func_struct_mask`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:188: `Func_packed_field_mask`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:194: `Func_ua4_mask_bad`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:201: `Func_ua0_mask_bad`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:210: `Func_pair1_mask_bad`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:217: `Func_u32a1_mask_bad`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:224: `Func_local_mask`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:231: `Func_changed_mask`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:241: `Func_stored_changed`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:249: `Func_stored_volatile`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:256: `Func_stored_addressed`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:265: `Func_stored_ptr_changed`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:273: `Func_stored_ptr_addressed`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:282: `Func_stored_volatile_ptr`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:290: `Func_stored_global`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:296: `Func_stored_case`: its body is not translated
+ptr_int_offset_refused.c:309: `Func_stored_goto`: its body is not translated
+ptr_int_offset_refused.c:321: `Func_assert_offset`: its body is not translated: a dereference of a pointer converted from an integer that PAL does not trace
+ptr_int_offset_refused.c:328: `Func_freed_offset`: its body is not translated: a dereference of `b`'s block after it is freed

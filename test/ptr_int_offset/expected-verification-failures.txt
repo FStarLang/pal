@@ -1,0 +1,16 @@
+Func_field_b_bad
+Func_second_bad
+Func_past_end_bad
+Func_one_past_bad
+Func_write_b_bad
+Func_sub_offset_bad
+Func_arr_field_bad
+Func_struct_elems_bad
+Func_via_void_struct_bad
+Func_ret_offset_bad
+Func_ret_void_bad
+Func_in_and_bad
+Func_mask_addr_bad
+Func_stored_offset_bad
+FuncImpl_stored_loop_bad
+FuncImpl_stored_for_bad

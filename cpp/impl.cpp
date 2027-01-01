@@ -160,6 +160,63 @@ static bool takesAddressOf(const VarDecl *vd, const Stmt *s) {
   return false;
 }
 
+// Whether a jump can land in `s`: it has a label, or a `case` of a `switch`
+// that is not itself in `s`.
+static bool hasJumpTarget(const Stmt *s, bool inSwitch = false) {
+  if (!s)
+    return false;
+  if (isa<LabelStmt>(s) || (isa<SwitchCase>(s) && !inSwitch))
+    return true;
+  inSwitch = inSwitch || isa<SwitchStmt>(s);
+  for (const Stmt *child : s->children())
+    if (hasJumpTarget(child, inSwitch))
+      return true;
+  return false;
+}
+
+// The variables in `s` that a read may find holding another value than the
+// one their declaration gave them: assigned, incremented or decremented, with
+// their address taken, or declared where a jump may skip the initialization
+// -- followed by a label or a `case` in their block or `for`, or `scoped` in
+// neither.
+static void collectUnsettled(const Stmt *s, std::set<const VarDecl *> &out,
+                             bool scoped = false) {
+  if (!s)
+    return;
+  auto declares = [&](const Stmt *d) {
+    if (auto *ds = dyn_cast_or_null<DeclStmt>(d))
+      for (auto *x : ds->decls())
+        if (auto *v = dyn_cast<VarDecl>(x))
+          out.insert(v);
+  };
+  const Expr *target = nullptr;
+  if (auto *uo = dyn_cast<UnaryOperator>(s);
+      uo && (uo->getOpcode() == UO_AddrOf || uo->isIncrementDecrementOp()))
+    target = uo->getSubExpr();
+  else if (auto *bo = dyn_cast<BinaryOperator>(s); bo && bo->isAssignmentOp())
+    target = bo->getLHS();
+  if (auto *v = target ? lvalueRoot(target) : nullptr)
+    out.insert(v);
+  if (!scoped)
+    declares(s);
+  if (auto *cs = dyn_cast<CompoundStmt>(s)) {
+    bool jumpAfter = false;
+    for (auto it = cs->body_rbegin(); it != cs->body_rend(); ++it) {
+      if (jumpAfter)
+        declares(*it);
+      jumpAfter = jumpAfter || hasJumpTarget(*it);
+      collectUnsettled(*it, out, true);
+    }
+    return;
+  }
+  auto *fs = dyn_cast<ForStmt>(s);
+  if (fs && (hasJumpTarget(fs->getCond()) || hasJumpTarget(fs->getInc()) ||
+             hasJumpTarget(fs->getBody())))
+    declares(fs->getInit());
+  for (const Stmt *child : s->children())
+    collectUnsettled(child, out, fs && child == fs->getInit());
+}
+
 using SnipMap = rust::pal::hauntedc::SnippetMap;
 using TargetIntWidths = rust::pal::hauntedc::TargetIntWidths;
 
@@ -2419,51 +2476,30 @@ public:
       // CStyleCastExpr", which is much worse than it sounds: PAL then emits
       // `(admit())` for the whole enclosing expression, so the *rest* of the
       // function's obligations go unchecked too.
-      case CK_IntegralToPointer:
+      case CK_IntegralToPointer: {
         if (isNull(ic)) {
           return mk_int_lit(std::move(loc), mk_bigint("0"_rs),
                             trQualType(ic->getType(), ic->getSourceRange()));
         }
-        // `(T *)(uintptr_t)p` between object pointers, through an integer that
-        // keeps every bit of the address, is `(T *)p`: C17 7.20.1.4 for
-        // `void *`, and clang's flat conversions otherwise. Contracts read it
-        // the same way (`Spec::value`), so a change of address space, which
-        // they cannot see, is refused.
-        if (auto *toInt = dyn_cast<CastExpr>(ic->getSubExpr()->IgnoreParens());
-            toInt && toInt->getCastKind() == CK_PointerToIntegral) {
-          Expr *src = toInt->getSubExpr();
-          QualType from = src->getType(), to = ic->getType();
-          // An array operand is left to the path below, which keeps its decay.
-          if (from->isObjectPointerType() && to->isObjectPointerType() &&
-              !src->IgnoreParenImpCasts()->getType()->isArrayType() &&
-              astCtx->getIntWidth(toInt->getType()) >=
-                  astCtx->getTypeSize(to)) {
-            if (from->getPointeeType().getAddressSpace() !=
-                to->getPointeeType().getAddressSpace()) {
-              reportUnsupported(e->getSourceRange(), loc,
-                                "unsupported pointer round trip into another "
-                                "address space",
-                                "");
-              return mk_rvalue_err(std::move(loc),
-                                   trQualType(to, e->getSourceRange()));
-            }
-            auto kind = astCtx->hasSameUnqualifiedType(from->getPointeeType(),
-                                                       to->getPointeeType())
-                            ? CK_NoOp
-                            : CK_BitCast;
-            return trRValue(ImplicitCastExpr::Create(*astCtx, to, kind, src,
-                                                     nullptr, VK_PRValue,
-                                                     FPOptionsOverride()));
-          }
-        }
+        if (auto held = trHeldPointer(ic, ic, loc))
+          return std::move(*held);
         return mk_rvalue_cast(std::move(loc), trRValue(ic->getSubExpr()),
                               trQualType(ic->getType(), ic->getSourceRange()));
+      }
 
       default:;
         if (isNull(ic)) {
           return mk_int_lit(std::move(loc), mk_bigint("0"_rs),
                             trQualType(ic->getType(), ic->getSourceRange()));
         }
+
+        // `(T *)(void *)n`, `n` an integer that holds an address: the object
+        // is the one `T` reads.
+        if (auto *toPtr = dyn_cast<CastExpr>(ic->getSubExpr()->IgnoreParens());
+            ic->getCastKind() == CK_BitCast && toPtr &&
+            toPtr->getCastKind() == CK_IntegralToPointer && !isNull(toPtr))
+          if (auto held = trHeldPointer(toPtr, ic, loc))
+            return std::move(*held);
 
         // Detect (T*) malloc(sizeof(T)) and (T*) malloc(sizeof(T) * n)
         if (auto *call =
@@ -3714,6 +3750,270 @@ public:
                   : nullptr;
     return m && isNull(m->getBase()) ? dyn_cast<FieldDecl>(m->getMemberDecl())
                                      : nullptr;
+  }
+
+  // An integer that holds an address computed from a pointer: the address of
+  // `base` plus `offset` bytes, modulo 2^N for N-bit addresses.
+  struct HeldAddress {
+    Expr *base;
+    llvm::APInt offset;
+  };
+
+  // What `e` holds when it is `(uintptr_t)p`, plus or minus constants, in
+  // unsigned types that keep every bit of an address; or a local that
+  // `storedInit` says holds that. A signed sum is not followed, since it may
+  // overflow. Nor is a mask `& ~(2^k - 1)`: it keeps the address only if `p`
+  // is aligned, and a declaration can give an object less alignment than its
+  // type (an `aligned(1)` typedef or variable), where the model holds every
+  // object aligned as its type.
+  std::optional<HeldAddress>
+  heldAddress(Expr *e, unsigned bits, bool stored = false, unsigned depth = 0) {
+    e = e->IgnoreParens();
+    auto wide = [&](QualType t) {
+      return t->isIntegerType() && astCtx->getIntWidth(t) >= bits;
+    };
+    if (depth > 8 || !wide(e->getType()))
+      return std::nullopt;
+    if (auto *c = dyn_cast<CastExpr>(e)) {
+      switch (c->getCastKind()) {
+      case CK_PointerToIntegral: {
+        Expr *src = c->getSubExpr();
+        // An array operand is left to the path that keeps its decay.
+        if (!src->getType()->isObjectPointerType() ||
+            src->IgnoreParenImpCasts()->getType()->isArrayType())
+          return std::nullopt;
+        // A stored integer is read again where it is used, so the pointer
+        // has to be one that still has the same value there.
+        if (stored && !unchangedLocal(src->IgnoreParenCasts()))
+          return std::nullopt;
+        return HeldAddress{src, llvm::APInt(bits, 0)};
+      }
+      case CK_IntegralCast:
+      case CK_NoOp:
+        return heldAddress(c->getSubExpr(), bits, stored, depth);
+      case CK_LValueToRValue:
+        if (auto *dre = dyn_cast<DeclRefExpr>(c->getSubExpr()->IgnoreParens()))
+          if (auto *init = storedInit(dyn_cast<VarDecl>(dre->getDecl())))
+            return heldAddress(init, bits, true, depth + 1);
+        return std::nullopt;
+      default:
+        return std::nullopt;
+      }
+    }
+    auto *bo = dyn_cast<BinaryOperator>(e);
+    if (!bo || !bo->getType()->isUnsignedIntegerType())
+      return std::nullopt;
+    auto constant = [&](Expr *k) -> std::optional<llvm::APInt> {
+      Expr::EvalResult res;
+      if (!k->isIntegerConstantExpr(*astCtx) ||
+          !k->EvaluateAsInt(res, *astCtx, Expr::SE_NoSideEffects) ||
+          res.HasUndefinedBehavior)
+        return std::nullopt;
+      return res.Val.getInt().extOrTrunc(bits);
+    };
+    auto op = bo->getOpcode();
+    if (op != BO_Add && op != BO_Sub)
+      return std::nullopt;
+    // The address is on the left of `-`, and on either side of `+`.
+    for (auto [h, k] : {std::pair{bo->getLHS(), bo->getRHS()},
+                        std::pair{bo->getRHS(), bo->getLHS()}}) {
+      auto held = heldAddress(h, bits, stored, depth);
+      if (auto n = held ? constant(k) : std::nullopt) {
+        if (op == BO_Add)
+          held->offset += *n;
+        else
+          held->offset -= *n;
+        return held;
+      }
+      if (op == BO_Sub)
+        break;
+    }
+    return std::nullopt;
+  }
+
+  // `collectUnsettled` of the body of `currentFn`, gathered once per
+  // function.
+  const FunctionDecl *factsFn = nullptr;
+  std::set<const VarDecl *> unsettled;
+
+  void gatherFacts() {
+    if (factsFn == currentFn)
+      return;
+    unsettled.clear();
+    if (currentFn)
+      collectUnsettled(currentFn->getBody(), unsettled);
+    factsFn = currentFn;
+  }
+
+  // Whether every read of `v`, a parameter or a local of the function being
+  // translated, finds the value its declaration gave it.
+  bool settled(const VarDecl *v) {
+    if (!v || !currentFn || !v->hasLocalStorage() ||
+        v->getType().isVolatileQualified())
+      return false;
+    gatherFacts();
+    return !unsettled.count(v);
+  }
+
+  // The initializer of the local `n`, when every read of `n` sees it.
+  Expr *storedInit(VarDecl *n) {
+    return n && n->getInit() && settled(n) ? n->getInit() : nullptr;
+  }
+
+  // Whether `e` names a parameter or a local every read of which sees the
+  // value it had on entry or was initialized with.
+  bool unchangedLocal(const Expr *e) {
+    auto *dre = dyn_cast<DeclRefExpr>(e);
+    return dre && settled(dyn_cast<VarDecl>(dre->getDecl()));
+  }
+
+  // `(T *)n` for the conversion `toPtr` of an integer `n` that holds an
+  // address (`heldAddress`), `T` the type `outer` gives it: `toPtr` itself,
+  // or a conversion of its result to another object pointer type, which is
+  // what is read. This is the pointer the same arithmetic on `(char *)p`
+  // gives: C17 7.20.1.4 for `void *`, and clang's flat conversions
+  // otherwise. That is `(T *)p` for the round trip itself, and otherwise the
+  // `T` at that address in the array `p` points into (`trObjectAt`).
+  // Contracts read the round trip the same way (`Spec::value`), so a change of
+  // address space, which they cannot see, is refused. Empty for anything else:
+  // an address with no object behind it.
+  std::optional<Rc<ir::Expr>> trHeldPointer(CastExpr *toPtr, Expr *outer,
+                                            Rc<ir::SourceInfo> const &loc) {
+    QualType to = outer->getType();
+    if (!to->isObjectPointerType())
+      return std::nullopt;
+    auto held = heldAddress(toPtr->getSubExpr(), astCtx->getTypeSize(to));
+    if (!held)
+      return std::nullopt;
+    Expr *src = held->base;
+    QualType from = src->getType();
+    auto range = outer->getSourceRange();
+    if (from->getPointeeType().getAddressSpace() !=
+        to->getPointeeType().getAddressSpace()) {
+      reportUnsupported(range, loc,
+                        "unsupported pointer round trip into another "
+                        "address space",
+                        "");
+      return mk_rvalue_err(loc.clone(), trQualType(to, range));
+    }
+    if (held->offset.isZero()) {
+      auto kind = astCtx->hasSameUnqualifiedType(from->getPointeeType(),
+                                                 to->getPointeeType())
+                      ? CK_NoOp
+                      : CK_BitCast;
+      return trRValue(ImplicitCastExpr::Create(
+          *astCtx, to, kind, src, nullptr, VK_PRValue, FPOptionsOverride()));
+    }
+    return trObjectAt(src, held->offset, to, range, loc);
+  }
+
+  // `(to)` of the address `offset` bytes into the array `base` points into,
+  // spelled as C would: `base + n`, or the address of a field or of an
+  // element of an array field, nested in `base[n]`, whose type is `to`'s
+  // pointee (or any such object, for `void *`). Empty if there is none: the
+  // offset is below `base`, in padding, inside a scalar, at an object of
+  // another type, or in a field a packed layout leaves unaligned, which C
+  // reads only as a member: through a `T *` at that address the read is
+  // undefined (C17 6.3.2.3p7). So is an object whose typedef gives it less
+  // alignment than its type.
+  std::optional<Rc<ir::Expr>> trObjectAt(Expr *base, llvm::APInt const &offset,
+                                         QualType to, SourceRange range,
+                                         Rc<ir::SourceInfo> const &loc) {
+    // A conversion to another object pointer type keeps the address; the
+    // type it converts from is the one the offset counts in.
+    while (auto *c = dyn_cast<CastExpr>(base->IgnoreParens())) {
+      if ((c->getCastKind() != CK_BitCast && c->getCastKind() != CK_NoOp) ||
+          !c->getSubExpr()->getType()->isObjectPointerType())
+        break;
+      base = c->getSubExpr();
+    }
+    QualType at = base->getType()->getPointeeType(),
+             want = to->getPointeeType();
+    if (offset.isNegative() || at->isIncompleteType() ||
+        !at->isConstantSizeType())
+      return std::nullopt;
+    // A typedef that lowers a type's alignment lets an object of it, a local
+    // say, be anywhere, while the model holds it aligned as its type.
+    if (astCtx->getTypeAlignInChars(at) <
+        astCtx->getTypeAlignInChars(at.getCanonicalType()))
+      return std::nullopt;
+    uint64_t size = astCtx->getTypeSizeInChars(at).getQuantity();
+    if (size == 0)
+      return std::nullopt;
+    uint64_t n = offset.getZExtValue() / size, r = offset.getZExtValue() % size;
+    // A struct with a flexible array member is never an element of an array.
+    if (auto *rt = at->getAsStructureType();
+        n != 0 && rt && rt->getDecl()->hasFlexibleArrayMember())
+      return std::nullopt;
+    std::vector<std::pair<FieldDecl *, uint64_t>> path;
+    while (r != 0 ||
+           !(want->isVoidType() || astCtx->hasSameUnqualifiedType(at, want))) {
+      if (auto *rt = at->getAsStructureType()) {
+        auto *rd = rt->getDecl()->getDefinition();
+        if (!rd || rd->isInvalidDecl())
+          return std::nullopt;
+        auto &layout = astCtx->getASTRecordLayout(rd);
+        FieldDecl *in = nullptr;
+        for (auto *f : rd->fields()) {
+          QualType ft = f->getType();
+          if (f->isBitField() || ft->isIncompleteType() ||
+              !ft->isConstantSizeType())
+            continue;
+          uint64_t off = layout.getFieldOffset(f->getFieldIndex()) / 8;
+          if (off <= r &&
+              r < off + astCtx->getTypeSizeInChars(ft).getQuantity()) {
+            // Aligned as the model has it (`FieldShape::Unaligned`): by the
+            // field's type, not by an `aligned` attribute on its typedef.
+            uint64_t fa = astCtx->getTypeAlignInChars(ft.getCanonicalType())
+                              .getQuantity();
+            if (layout.getAlignment().getQuantity() % fa != 0 || off % fa != 0)
+              return std::nullopt;
+            in = f;
+            r -= off;
+            break;
+          }
+        }
+        if (!in)
+          return std::nullopt;
+        path.push_back({in, 0});
+        at = in->getType();
+      } else if (auto *arr = astCtx->getAsConstantArrayType(at)) {
+        uint64_t esize =
+            astCtx->getTypeSizeInChars(arr->getElementType()).getQuantity();
+        if (esize == 0)
+          return std::nullopt;
+        path.push_back({nullptr, r / esize});
+        r %= esize;
+        at = arr->getElementType();
+      } else {
+        return std::nullopt;
+      }
+    }
+    auto lit = [&](uint64_t v) {
+      QualType t = v <= INT32_MAX ? astCtx->IntTy : astCtx->LongTy;
+      return mk_int_lit(loc.clone(),
+                        toBigInt(llvm::APSInt(llvm::APInt(64, v), true)),
+                        trQualType(t, range));
+    };
+    auto ptr = trRValue(base);
+    if (n != 0)
+      ptr = mk_rvalue_binop(loc.clone(), ir::BinOp::Add(), std::move(ptr),
+                            lit(n));
+    if (!path.empty()) {
+      auto place = mk_deref(loc.clone(), std::move(ptr));
+      for (auto &[field, index] : path)
+        place = field
+                    ? mk_lvalue_member(
+                          loc.clone(), std::move(place),
+                          ctx.mk_ident(toStr(fieldNameStr(field)), loc.clone()))
+                    : mk_index(loc.clone(),
+                               mk_rvalue_lvalue(loc.clone(), std::move(place)),
+                               lit(index));
+      ptr = mk_rvalue_ref(loc.clone(), std::move(place));
+    }
+    if (!astCtx->hasSameUnqualifiedType(at, want))
+      ptr = mk_rvalue_cast(loc.clone(), std::move(ptr), trQualType(to, range));
+    return ptr;
   }
 
   Vec<Rc<ir::Stmt>> trStmts(Stmt *stmt) {

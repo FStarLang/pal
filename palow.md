@@ -8383,3 +8383,30 @@ Limitations:
     subscript, for an allocated block and an array parameter. It does so only
     if the access is at the element type: through a cast it is another access
     (`array_deref_add`, `array_deref_add_bad`).
+121. **An integer that holds a pointer's address points where the pointer
+    does.** `(T *)(uintptr_t)p` was already `p` (#644), but the same address
+    plus a constant, or kept in a local first, became PNVI's invalid pointer,
+    and a read through it was refused as a dereference "whose target the
+    contract does not grant" (#641). The front end now follows such an
+    integer (`heldAddress`): `(uintptr_t)p` plus or minus constants in
+    unsigned types as wide as an address, and a local initialised with one,
+    if neither the local nor `p` is assigned, has its address taken or is
+    declared where a label or a `case` lets a jump skip the initialisation
+    (`collectUnsettled`). An offset counts bytes and becomes the object C
+    means at that address in the array `p` points into (`trObjectAt`):
+    `p + n`, or `&p[n].f.a[i]` down to an object of the type read -- through
+    a `(T *)(void *)` too -- so the access needs what it needs written
+    directly. One in padding, inside a scalar, below `p`, at an object of
+    another type, or in a field a packed layout leaves unaligned is not
+    followed: `*(T *)` at a misaligned address is undefined even where the
+    member access `t->x` is not. Alignment is judged as the model judges it
+    (`FieldShape::Unaligned`), by the field's type rather than by an
+    `aligned` attribute on its typedef, and no offset is followed from a
+    pointer whose pointee's typedef lowers its alignment. An alignment mask
+    `& ~(2^k - 1)` is not followed: it keeps the address only if `p` is
+    aligned, and a local declared with `aligned(1)`, through a typedef or on
+    the variable, may be anywhere, while the model holds every object
+    aligned as its type. What is not followed stays the invalid pointer, and
+    a dereference of it says so; after `free(b)`, a dereference of `b` or
+    `b + k` says the block is freed (`ptr_int_offset`,
+    `ptr_int_offset_refused`).
