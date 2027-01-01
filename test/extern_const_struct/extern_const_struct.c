@@ -29,7 +29,7 @@ struct Late;
 struct ops {
     const char *name;
     int (*fn)(int);
-    void *priv;
+    const void *priv;
     _core_ref int *back;
     struct ops *next;
     struct In ins[2];

@@ -8332,6 +8332,14 @@ Limitations:
     not an `exists*`, which a join would lose; into storage not yet written
     they are `array_copy_maybe` (item 81) at any element type
     (`memcpy_object`, `memcpy_object_bad`, `void_ptr_write_diag`).
+    The check first looked only at a direct `void *` parameter (#726). Now
+    the frontend marks every parameter type that leads to a `void *`
+    (`FnArg::leads_to_void`; C++ decides it because the IR has dropped the
+    nested `const`s and the structs it cannot model). An address cast to an
+    integer or an incomplete pointer has no such type, so `exposed` follows
+    values instead: what a body stores where, without regard to order, and,
+    to a fixpoint over the calls, which parameters reach a function with no
+    contract (`void_ptr_hidden`, `void_ptr_hidden_diag`).
 118. **A `_refine_value` on a struct is an existential.** One written on a
     parameter binds an implicit of the contract, but one on a struct's
     declaration or field was collected and then dropped by every consumer, so

@@ -1,0 +1,16 @@
+# Expected translation diagnostic substrings
+`Func_at_struct`: its body is not translated: a call to `by_struct`, which has no contract and may write through a `void *` reached from its parameter `c`; give `by_struct` a contract saying what it writes
+`Func_at_value`: its body is not translated: a call to `by_value`, which has no contract and may write through a `void *`
+`Func_at_union`: its body is not translated: a call to `by_union`, which has no contract and may write through a `void *`
+`Func_at_pointer`: its body is not translated: a call to `by_pointer`, which has no contract and may write through a `void *`
+`Func_at_const_pointer`: its body is not translated: a call to `by_const_pointer`, which has no contract and may write through a `void *`
+`Func_at_outer`: its body is not translated: a call to `by_outer`, which has no contract and may write through a `void *`
+`Func_at_list`: its body is not translated: a call to `by_list`, which has no contract and may write through a `void *`
+`Func_at_op`: its body is not translated: a call to `by_op` with the address of an object in `o`, as an integer or a pointer to `void` or an incomplete type; `by_op` has no contract and may write the object
+`Func_at_op_local`: its body is not translated: a call to `by_op` with the address of an object in `o`
+`Func_at_number`: its body is not translated: a call to `by_number` with the address of an object in `x`
+`Func_at_num`: its body is not translated: a call to `by_num` with the address of an object in `n`
+`Func_at_number_later`: its body is not translated: a call to `by_number` with the address of an object in `x`
+`Func_at_forward`: its body is not translated: a call to `forward_twice` with the address of an object in `x`, as an integer or a pointer to `void` or an incomplete type; `forward_twice` passes it to a function that has no contract and may write the object
+`Func_at_void`: its body is not translated: a call to `by_op` with the address of an object in `o`
+`Func_at_param`: its body is not translated: a call to `by_number` with the address of an object in `x`

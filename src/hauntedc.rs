@@ -1711,6 +1711,7 @@ fn let_signature_parser<
                     mode,
                     cursor_from: None,
                     c_mutable: false,
+                    leads_to_void: false,
                 }
             },
         );

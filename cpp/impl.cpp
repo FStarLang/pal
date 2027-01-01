@@ -5247,6 +5247,24 @@ public:
     return nullptr;
   }
 
+  /// Whether code given a value of this type can follow pointers from it to
+  /// storage of no type that it may write. A `va_list` does not count: what it
+  /// points at is the implementation's.
+  bool leadsToVoid(QualType ty, std::set<const RecordDecl *> &seen) {
+    if (auto *ptr = ty->getAs<PointerType>()) {
+      auto to = ptr->getPointeeType();
+      return to->isVoidType() ? !to.isConstQualified() : leadsToVoid(to, seen);
+    }
+    if (auto *arr = astCtx->getAsArrayType(ty))
+      return leadsToVoid(arr->getElementType(), seen);
+    auto *rec = ty->getAsRecordDecl();
+    rec = rec ? rec->getDefinition() : nullptr;
+    return rec && !rec->isImplicit() && seen.insert(rec).second &&
+           llvm::any_of(rec->fields(), [&](const FieldDecl *f) {
+             return leadsToVoid(f->getType(), seen);
+           });
+  }
+
   // `new` aliases `old`: both symbols are `old`'s code. `new` is declared with
   // the contract `old` is verified against, so calls to it are as sound as
   // calls to `old`. When only `new` has a contract (musl prepends a spec
@@ -5359,6 +5377,9 @@ public:
       if (auto *ptr = param->getType()->getAs<PointerType>();
           ptr && !ptr->getPointeeType().isConstQualified())
         builder.c_mutable();
+      std::set<const RecordDecl *> seen;
+      if (leadsToVoid(param->getType(), seen))
+        builder.leads_to_void();
       // `_cursor_from(s)`: the parameter the cursor starts from when it is
       // not null.
       for (auto *attr : param->getAttrs()) {
