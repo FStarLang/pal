@@ -3211,6 +3211,13 @@ Limitations:
    believed to be held in the second, and the second arm tried to put down a
    fact about a function it had never mentioned.
 
+   Nor was it put down where the scope that seeded it ends: a loop body or an
+   arm left the fact behind, which neither the invariant nor the other arm
+   has (#711). `end_seeds` now drops it at the end of the body, at a `break`
+   or `continue`, and at the end of an arm. That loses nothing, since a call
+   seeds its own. It stays only if an ownership clause at that point, or the
+   function's contract, may ask for it (`fnptr_scope`, `fnptr_scope_bad`).
+
    `goto` came next, and it turned out to be the same construction again.
    PAL's frontend has already recovered the structure -- a `goto` out of a
    block reaches the statements after that block, and the block knows its own
