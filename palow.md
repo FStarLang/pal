@@ -8383,3 +8383,16 @@ Limitations:
     subscript, for an allocated block and an array parameter. It does so only
     if the access is at the element type: through a cast it is another access
     (`array_deref_add`, `array_deref_add_bad`).
+121. **The order C leaves open is not chosen.** Operands and arguments are
+    lowered left to right, so `rd(&a) + wr(&a)` was proved for that order
+    only, while a compiler may run `wr` first (#731). `emit_palow/order.rs`
+    collects what each unsequenced operand may read and write, calls
+    included, and refuses the function if one may write what another uses, or
+    if one place may be written twice. What a call may write is read off its
+    contract: the writable ownership it takes, minus the places `x` with a
+    clause `x == _old(x)`. Two places are apart if they are different
+    locals or globals, different fields, or separately owned parameters, or if
+    they are scalars of different types. The sequence points of `&&`, `||`,
+    `?:` and `,` are respected. The effects clang's frontend hoists out of a
+    statement expression are checked there, before they leave their operand
+    (`operand_order`, `operand_order_diag`).

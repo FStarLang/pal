@@ -1,0 +1,14 @@
+# Expected translation diagnostic substrings
+`Func_arguments`: its body is not translated: C does not say which of `rd(&a)` and `wr(&a)` is evaluated first
+`Func_operands`: its body is not translated: C does not say which of `rd(&a)` and `wr(&a)` is evaluated first
+`Func_assigned_operand`: its body is not translated: C does not say which of `a` and `(a = 2)` is evaluated first
+`Func_global`: its body is not translated: C does not say which of `counter` and `set_counter()` is evaluated first
+`Func_aliased`: its body is not translated: C does not say which of `(*p)` and `wr(&a)` is evaluated first
+`Func_linked`: its body is not translated: C does not say which of `(*m).v` and `((*n).v = 3)` is evaluated first
+`Func_through_pointer`: its body is not translated: C does not say which of `a` and `f(&a)` is evaluated first
+`Func_subscripts`: its body is not translated: C does not say which of `a[(size_t) i]` and `i++` is evaluated first
+`Func_stored_twice`: its body is not translated: `(i = i++)` may write `i` twice with no sequence point between
+`Func_dropped_arguments`: its body is not translated: C does not say which of `rd(&a)` and `wr(&a)` is evaluated first
+`Func_initializers`: its body is not translated: C does not say which of `i` and `i++` is evaluated first
+`Func_in_condition`: its body is not translated: C does not say which of `a` and `wr(&a)` is evaluated first
+a statement expression beside an operand that it may affect, or that may affect it, is not supported
