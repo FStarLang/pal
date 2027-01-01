@@ -9,6 +9,7 @@
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -1202,16 +1203,22 @@ public:
                       trQualType(f->getType(), f->getSourceRange(), liftStructs,
                                  findFnProtoTypeLoc(f->getTypeSourceInfo())),
                       f->getType(), f->getSourceRange()));
-      // Which pointees along the field's chain of pointers C makes `const`.
-      unsigned mask = 0;
-      QualType t = f->getType();
-      for (unsigned k = 0; k < 32 && t->getAs<PointerType>(); ++k) {
-        t = t->getAs<PointerType>()->getPointeeType();
-        mask |= unsigned(t.isConstQualified()) << k;
-      }
-      if (mask)
+      if (unsigned mask = constPointees(f->getType()))
         builder.field_const(mask);
     }
+  }
+
+  // Which pointees along a chain of pointers C makes `const`: bit `k` for the
+  // one at depth `k + 1`. An array's are its elements'.
+  unsigned constPointees(QualType t) {
+    while (auto *at = astCtx->getAsArrayType(t))
+      t = at->getElementType();
+    unsigned mask = 0;
+    for (unsigned k = 0; k < 32 && t->getAs<PointerType>(); ++k) {
+      t = t->getAs<PointerType>()->getPointeeType();
+      mask |= unsigned(t.isConstQualified()) << k;
+    }
+    return mask;
   }
 
   // The file-scope names given to block-scope records, so that two functions
@@ -5289,6 +5296,34 @@ public:
     }
   }
 
+  // The library functions clang knows, by name.
+  llvm::StringMap<unsigned> libBuiltins;
+
+  // Whether `FD` is a function of the C library, as clang knows them: in a
+  // hosted program, declared in a system header, under the name and with the
+  // type of a library function clang knows. `-fno-builtin` leaves
+  // `getBuiltinID` at 0, so the table is searched by name.
+  bool isCLibrary(const FunctionDecl *FD) {
+    if (astCtx->getLangOpts().Freestanding || !FD->getIdentifier() ||
+        !llvm::any_of(FD->redecls(), [&](const FunctionDecl *r) {
+          return sm.isInSystemHeader(sm.getExpansionLoc(r->getLocation()));
+        }))
+      return false;
+    auto &info = astCtx->BuiltinInfo;
+    if (libBuiltins.empty())
+      for (unsigned id = Builtin::NotBuiltin + 1; id < Builtin::FirstTSBuiltin;
+           ++id)
+        if (info.isPredefinedLibFunction(id))
+          libBuiltins.try_emplace(info.getName(id), id);
+    auto it = libBuiltins.find(FD->getName());
+    if (it == libBuiltins.end())
+      return false;
+    ASTContext::GetBuiltinTypeError error;
+    QualType ty = astCtx->GetBuiltinType(it->second, error);
+    return error == ASTContext::GE_None &&
+           astCtx->typesAreCompatible(ty, FD->getType());
+  }
+
   // The signature and contract of `FD`, under the name `ident`. A linker
   // alias borrows the signature of the declaration that carries the
   // contract, which may belong to a different function.
@@ -5296,6 +5331,9 @@ public:
                           bool skipInherited) {
     auto builder =
         DeclBuilder::new_(getRange(FD->getSourceRange()), ident.clone());
+    // The C library's effects are C's to specify (C11 7.1.4), not its types'.
+    if (isCLibrary(FD))
+      builder.c_library();
     for (auto param : FD->parameters()) {
       auto ty = trQualType(param->getType(), param->getSourceRange(), nullptr,
                            findFnProtoTypeLoc(param->getTypeSourceInfo()));
@@ -5355,6 +5393,8 @@ public:
       } else {
         builder.arg_anon(std::move(ty), std::move(mode));
       }
+      if (unsigned mask = constPointees(param->getType()))
+        builder.arg_const(mask);
       // C's `const` may be on the pointer only (`const SP` for `S *const`).
       if (auto *ptr = param->getType()->getAs<PointerType>();
           ptr && !ptr->getPointeeType().isConstQualified())
@@ -5717,10 +5757,12 @@ public:
           opaque_to_smt = true;
         }
       }
-      return ctx.add_global_var(std::move(loc), std::move(id), std::move(ty),
-                                std::move(init), is_pure, is_extern,
-                                opaque_to_smt,
-                                /*is_enum_constant=*/false);
+      ctx.add_global_var(std::move(loc), std::move(id), std::move(ty),
+                         std::move(init), is_pure, is_extern, opaque_to_smt,
+                         /*is_enum_constant=*/false);
+      if (unsigned mask = constPointees(VD->getType()))
+        ctx.global_const(mask);
+      return {};
     } else if (auto *ED = dyn_cast<EnumDecl>(D)) {
       // Enum declarations need no IR representation of their own; Clang inlines
       // enumerators as integer literals wherever they appear in a *body*.

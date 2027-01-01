@@ -1641,6 +1641,11 @@ struct Typedefs<'a> {
     plain_structs: HashSet<String>,
     /// `_owning _nullable` fields, as (struct, field).
     owning_fields: HashSet<(String, String)>,
+    /// Which pointees along a struct or union member's chain of pointers are
+    /// `const`, by (record, member); see `StructDefn::const_pointees`.
+    const_pointees: HashMap<(String, String), u32>,
+    /// See [`TranslationUnit::library_fns`].
+    library_fns: &'a std::collections::BTreeSet<Rc<str>>,
     /// The `_refine` chain written on each struct declaration that carries
     /// one, keyed by struct name.
     ///
@@ -1787,6 +1792,27 @@ impl<'a> Typedefs<'a> {
                     _ => Vec::new(),
                 })
                 .collect(),
+            const_pointees: tu
+                .decls
+                .iter()
+                .flat_map(|d| match &d.val {
+                    DeclT::StructDefn(StructDefn {
+                        name,
+                        const_pointees,
+                        ..
+                    })
+                    | DeclT::UnionDefn(UnionDefn {
+                        name,
+                        const_pointees,
+                        ..
+                    }) => const_pointees
+                        .iter()
+                        .map(|(f, m)| ((name.val.to_string(), f.to_string()), *m))
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+            library_fns: &tu.library_fns,
             plain_structs: tu
                 .decls
                 .iter()
@@ -2036,20 +2062,23 @@ fn with_loc_tag(why: String, e: &Expr) -> String {
     }
 }
 
+/// `text` as it can stand inside an F* comment, which `(*` would reopen and
+/// `*)` would close.
+fn in_comment(text: &str) -> String {
+    text.replace("(*", "( *").replace("*)", "* )")
+}
+
 /// The offending expression as the source has it, after an error message
 /// that would otherwise only say what kind of expression it is.
 fn shown_at(e: &Expr) -> String {
-    // The reason ends up in an F* comment, which `(*` would reopen and `*)`
-    // would close.
+    // The reason ends up in an F* comment.
     let text = e
         .val
         .to_string()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
-        .replace("(*", "( *")
-        .replace("*)", "* )");
-    format!(": `{}`{}", text, loc_tag(e))
+        .join(" ");
+    format!(": `{}`{}", in_comment(&text), loc_tag(e))
 }
 
 fn split_loc_tag(said: &str) -> (String, Option<Location>) {
@@ -7752,6 +7781,7 @@ fn emit_fn(
                     name: Some(id.with_loc(n.loc.clone())),
                     ty: pt.clone(),
                     mode: ParamMode::Regular,
+                    const_pointees: 0,
                     cursor_from: None,
                     c_mutable: false,
                 },
@@ -7769,6 +7799,19 @@ fn emit_fn(
             .ok_or_else(|| format!("parameter {} is {}", pname, describe(tds.resolve(&arg.ty))))?;
         if !cursor_arr {
             params.push(format!("({}: {})", pname, fty));
+        }
+        // Callers are refused by `unowned_write_call` unless they pass `NULL`:
+        // this is for a use the call site does not see. Such a use of `_out`
+        // storage hands over its uninitialised view, and so no pointer.
+        if assumed
+            && arg.mode != ParamMode::Out
+            && says_nothing(tds, decl)
+            && unowned_write(tds, arg, &pname).is_some()
+        {
+            req.push(match peel(tds, &arg.ty).val {
+                TypeT::Pointer(..) => format!("pure ({} == null)", pname),
+                _ => "pure False".to_string(),
+            });
         }
         // Callers are refused by `unknown_write_call` with a diagnostic. This
         // makes the declaration itself harmless wherever else it is used, such
@@ -13306,6 +13349,686 @@ impl OwnItem {
     }
 }
 
+/// Memory a function whose contract is `assumed` may write through this
+/// parameter although the contract does not own it, named as C would: `**pp`
+/// for `int **pp` or `int *const *pp`; what a `_nullable`, `_core_ref`,
+/// `_plain`, self-referential, union member or array element pointer of `*s`
+/// points at (`*s->q`); `*p` itself for a `_core_ref`, `_plain` or
+/// `_arrayptr` parameter `p`; and for an `_out` one, what the pointers
+/// already stored in its target point at. Assuming it unchanged would be
+/// unsound. `void *` and pointers to an incomplete type are left to the
+/// checks of untyped memory.
+fn unowned_write(tds: &Typedefs, arg: &FnArg, name: &str) -> Option<String> {
+    let mut reach = Reach {
+        tds,
+        seen: HashSet::new(),
+        opaque: false,
+    };
+    let consts = arg.const_pointees >> 1;
+    let owned = match pointee(tds, &arg.ty) {
+        Some(to) if !is_plain(tds, &arg.ty) && !is_arrayptr(tds, &arg.ty) => Some(to),
+        _ => None,
+    };
+    match owned {
+        Some(to) if extent(tds, &arg.ty) == Some(Extent::Array) => {
+            reach.value(to, consts, &format!("{}[i]", name), false)
+        }
+        Some(to) => reach.value(
+            to,
+            consts,
+            &format!("*{}", name),
+            arg.mode != ParamMode::Out,
+        ),
+        None => match &peel(tds, &arg.ty).val {
+            // A pointer the contract owns nothing behind, unless a refinement
+            // says by hand what is there.
+            TypeT::Pointer(to, _) => {
+                let stated = refinements(tds, &arg.ty)
+                    .is_ok_and(|r| tds.clauses_of(r).iter().any(|c| owns_target(tds, c, None)));
+                if stated {
+                    reach.value(to, consts, &format!("*{}", name), false)
+                } else {
+                    reach.value(&arg.ty, arg.const_pointees, name, false)
+                }
+            }
+            _ => reach.value(&arg.ty, 0, name, !is_plain(tds, &arg.ty)),
+        },
+    }
+}
+
+/// Whether a refinement clause states, by hand, ownership of what `this`
+/// points at, or with `field`, what that field of `this` points at.
+fn owns_target(tds: &Typedefs, clause: &Expr, field: Option<&str>) -> bool {
+    fn names(e: &Expr, field: Option<&str>) -> bool {
+        let this = |x: &Expr| matches!(&strip_vattr(x).val, ExprT::Var(v) if &*v.val == "this");
+        match (&e.val, field) {
+            (ExprT::Var(_), None) if this(e) => return true,
+            (ExprT::Member(b, f), Some(n)) if &*f.val == n => {
+                if this(b) || matches!(&strip_vattr(b).val, ExprT::Deref(d) if this(d)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        match &e.val {
+            ExprT::InlinePulse(code, _) => code.tokens.iter().any(|t| match t {
+                InlinePulseToken::RValueAntiquot { expr, .. }
+                | InlinePulseToken::LValueAntiquot { expr, .. } => names(expr, field),
+                _ => false,
+            }),
+            ExprT::UnOp(_, a)
+            | ExprT::Cast(a, _)
+            | ExprT::Deref(a)
+            | ExprT::Ref(a)
+            | ExprT::Member(a, _)
+            | ExprT::VAttr(_, a)
+            | ExprT::Forall(.., a)
+            | ExprT::Exists(.., a) => names(a, field),
+            ExprT::BinOp(_, a, b) | ExprT::Index(a, b) => names(a, field) || names(b, field),
+            ExprT::Cond(a, b, c) => names(a, field) || names(b, field) || names(c, field),
+            ExprT::FnCall(_, args) => args.iter().any(|a| names(a, field)),
+            _ => false,
+        }
+    }
+    let (mut own, mut props) = (Vec::new(), Vec::new());
+    split_refine(tds, clause, &mut own, &mut props);
+    own.iter().any(|o| names(o, field))
+}
+
+/// The walk behind `unowned_write`, over what a value reaches: `consts` says
+/// which pointees along a pointer at `at` are `const`, as
+/// `FnArg::const_pointees` does, and `own` whether the contract holds the
+/// `_own` of a struct at `at` as well as its bytes.
+struct Reach<'a, 'b> {
+    tds: &'a Typedefs<'b>,
+    seen: HashSet<(String, bool)>,
+    /// Whether a `void *` or a pointer to an incomplete type counts, as it
+    /// does in a global. Reached through a parameter, it is left to the
+    /// checks of untyped memory.
+    opaque: bool,
+}
+
+impl Reach<'_, '_> {
+    /// What memory of type `ty` at `at` reaches, directly or behind pointers to
+    /// `const`.
+    fn value(&mut self, ty: &Type, consts: u32, at: &str, own: bool) -> Option<String> {
+        match &peel(self.tds, ty).val {
+            TypeT::Pointer(to, _) => {
+                let opaque =
+                    matches!(self.tds.resolve(to).val, TypeT::Void) || is_incomplete(self.tds, to);
+                if opaque && !self.opaque {
+                    None
+                } else if consts & 1 == 0 {
+                    Some(format!("*{}", at))
+                } else if opaque {
+                    None
+                } else {
+                    self.value(to, consts >> 1, &format!("*{}", at), false)
+                }
+            }
+            TypeT::TypeRef(TypeRefKind::Struct(n)) => self.record(ty, &n.val, at, own),
+            TypeT::TypeRef(TypeRefKind::Union(n)) => {
+                let ui = self.tds.unions.get(&*n.val)?;
+                if !self.seen.insert((format!("union {}", n.val), own)) {
+                    return None;
+                }
+                ui.members.iter().find_map(|m| {
+                    let arm = own && ui.own.as_ref().is_some_and(|o| o.arm == m.name);
+                    let consts = self.consts(&n.val, &m.name);
+                    self.value(&m.ty, consts, &member(at, &m.name), arm)
+                })
+            }
+            TypeT::FixedArray(el, _) | TypeT::FlexArray(el) => {
+                self.value(el, consts, &format!("{}[i]", at), false)
+            }
+            _ => None,
+        }
+    }
+
+    fn record(&mut self, ty: &Type, sn: &str, at: &str, own: bool) -> Option<String> {
+        let si = self.tds.structs.get(sn)?;
+        if !self.seen.insert((sn.to_string(), own)) {
+            return None;
+        }
+        // What a `_plain` field, or a field of a `_plain` struct, owns is what
+        // a refinement of the struct or of the field says of its target.
+        let plain = self.tds.plain_structs.contains(sn);
+        let decl = decl_clauses(self.tds, ty);
+        si.fields.iter().find_map(|f| {
+            if (plain || is_plain(self.tds, &f.ty))
+                && (decl.iter().any(|c| owns_target(self.tds, c, Some(&f.name)))
+                    || field_refinements(self.tds, &f.ty).is_ok_and(|r| {
+                        let cs = self.tds.clauses_of(r);
+                        cs.iter().any(|c| owns_target(self.tds, c, None))
+                    }))
+            {
+                return None;
+            }
+            let consts = self.consts(sn, &f.name);
+            let at = member(at, &f.name);
+            let item = si
+                .own
+                .iter()
+                .find(|i| own && i.field.as_deref() == Some(&*f.name));
+            match item {
+                Some(i) if i.embedded => self.value(&f.ty, consts, &at, true),
+                Some(i) if i.esize.is_some() => {
+                    let el = pointee(self.tds, &f.ty)?;
+                    self.value(el, consts >> 1, &format!("{}[i]", at), false)
+                }
+                Some(i) if i.guard => {
+                    let to = owning_pointee(self.tds, &f.ty)?;
+                    self.value(to, consts >> 1, &format!("*{}", at), false)
+                }
+                Some(_) => self.chain(&f.ty, consts, &at),
+                None => self.value(&f.ty, consts, &at, false),
+            }
+        })
+    }
+
+    fn consts(&self, record: &str, member: &str) -> u32 {
+        let key = (record.to_string(), member.to_string());
+        self.tds.const_pointees.get(&key).copied().unwrap_or(0)
+    }
+
+    /// A pointer at `at` whose pointee `_own` holds, and so on down the chain
+    /// as far as `own_chain` follows it.
+    fn chain(&mut self, ty: &Type, consts: u32, at: &str) -> Option<String> {
+        let to = owned_pointer(self.tds, ty)?;
+        let deref = format!("*{}", at);
+        match owned_pointer(self.tds, to) {
+            Some(_) => self.chain(to, consts >> 1, &deref),
+            None => self.value(to, consts >> 1, &deref, false),
+        }
+    }
+}
+
+/// `at.f` in C, for an lvalue `at`.
+fn member(at: &str, f: &str) -> String {
+    match at.strip_prefix('*') {
+        Some(p) if p.starts_with('*') => format!("({})->{}", p, f),
+        Some(p) => format!("{}->{}", p, f),
+        None => format!("{}.{}", at, f),
+    }
+}
+
+/// Memory a function with no contract may write through a global: what a
+/// pointer to non-`const` stored in one points at, which no contract states
+/// (`*gp`, `*gs.p`, `*gv` for a `void *gv`). The function holds each global,
+/// but not that.
+fn global_reach(
+    tds: &Typedefs,
+    tu: &TranslationUnit,
+    globals: &HashMap<String, Slot>,
+) -> Option<String> {
+    let mut reach = Reach {
+        tds,
+        seen: HashSet::new(),
+        opaque: true,
+    };
+    let mut names: Vec<&String> = globals.keys().collect();
+    names.sort();
+    names.into_iter().find_map(|n| {
+        let gv = tu.decls.iter().find_map(|d| match &d.val {
+            DeclT::GlobalVar(gv) if *gv.name.val == **n => Some(gv),
+            _ => None,
+        })?;
+        let consts = tu.global_consts.get(&*gv.name.val).copied().unwrap_or(0);
+        reach.value(&gv.ty, consts, n, false)
+    })
+}
+
+/// The functions whose `Funcptr_` specifications a refinement on a function
+/// pointer's type names, through typedefs too.
+fn funcptr_specs(tds: &Typedefs, ty: &Type) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut ty = ty;
+    loop {
+        match &ty.val {
+            TypeT::Refine(t, p) | TypeT::RefineAlways(t, p) | TypeT::RefineValue(t, _, _, p) => {
+                for tok in slprop_refine(tds, p)
+                    .iter()
+                    .flat_map(|code| code.tokens.iter())
+                {
+                    let InlinePulseToken::Verbatim(t) = tok else {
+                        continue;
+                    };
+                    let words = t
+                        .text
+                        .val
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+                    for w in words {
+                        if let Some(g) = w.strip_prefix("Funcptr_")
+                            && !g.is_empty()
+                            && !out.iter().any(|o| o == g)
+                        {
+                            out.push(g.to_string());
+                        }
+                    }
+                }
+                ty = t;
+            }
+            TypeT::Nullable(t) | TypeT::Plain(t) => ty = t,
+            TypeT::TypeRef(TypeRefKind::Typedef(_)) if !std::ptr::eq(tds.resolve(ty), ty) => {
+                ty = tds.resolve(ty)
+            }
+            _ => return out,
+        }
+    }
+}
+
+/// How a pointer parameter may reach a function with no contract, which,
+/// given the address of an object inside a larger one, may write the rest of
+/// it (`Body::refuse_interior`).
+#[derive(Clone, PartialEq)]
+enum Handed {
+    /// Passed to that function, directly or through bodies that pass it on.
+    To(String),
+    /// Stored somewhere, where any function may get it.
+    Stored,
+    /// Passed through a function pointer.
+    Through,
+}
+
+/// Which pointer parameters of each function may reach a function with no
+/// contract, the library's too, by position (see `Handed`). A parameter of a
+/// body escapes when its value, or one derived from it by a copy, an address,
+/// pointer arithmetic or a call, is stored anywhere (a local, a field, an
+/// element, through a pointer), passed to a call unless the callee has a
+/// contract, takes it as a pointer to `const` or is a body that keeps it, or
+/// passed through a function pointer. Only reading through it and comparing it
+/// keep it. A function with neither a body nor a contract (a body
+/// `--only-function` leaves out included, as for the globals it holds) hands
+/// on what it is given.
+fn hands_on(
+    tds: &Typedefs,
+    tu: &TranslationUnit,
+    defined: &HashSet<String>,
+) -> HashMap<String, Vec<Option<Handed>>> {
+    // Whether the value of `e` may be derived from `p`'s.
+    fn derived(e: &Expr, p: &str) -> bool {
+        match &e.val {
+            ExprT::Var(v) => *v.val == *p,
+            // `&q[i]`, `&q->f`, `&*q`, `&q`: an address within what `q` is
+            // or points at.
+            ExprT::Ref(x) => {
+                let mut x = &**x;
+                loop {
+                    match &x.val {
+                        ExprT::Member(b, _)
+                        | ExprT::Index(b, _)
+                        | ExprT::Deref(b)
+                        | ExprT::VAttr(_, b)
+                        | ExprT::Cast(b, _) => x = b,
+                        _ => return derived(x, p),
+                    }
+                }
+            }
+            ExprT::BinOp(BinOp::Eq | BinOp::LEq | BinOp::Lt, ..)
+            | ExprT::BinOp(BinOp::LogAnd | BinOp::LogOr | BinOp::Implies, ..)
+            | ExprT::UnOp(UnOp::Not, _) => false,
+            ExprT::BinOp(_, a, b) => derived(a, p) || derived(b, p),
+            ExprT::UnOp(_, x)
+            | ExprT::Cast(x, _)
+            | ExprT::VAttr(_, x)
+            | ExprT::ContainerOf(x, _, _)
+            | ExprT::UnionInit(_, _, x)
+            | ExprT::GhostSeq(_, x)
+            | ExprT::PreIncr(x)
+            | ExprT::PostIncr(x)
+            | ExprT::PreDecr(x)
+            | ExprT::PostDecr(x)
+            | ExprT::AssignExpr(_, x) => derived(x, p),
+            ExprT::Cond(_, a, b) => derived(a, p) || derived(b, p),
+            ExprT::StructInit(_, fs) => fs.iter().any(|(_, x)| derived(x, p)),
+            ExprT::ArrayInit { elems, .. } => elems.iter().any(|x| derived(x, p)),
+            // What a call returns may be what it was given.
+            ExprT::FnCall(_, args) | ExprT::FnPtrCall(_, args) => {
+                args.iter().any(|x| derived(x, p))
+            }
+            _ => false,
+        }
+    }
+    // What a body does with values: each store's value, and each call's
+    // callee (`None` through a function pointer) and arguments. Contracts,
+    // assertions and ghost code are not run.
+    #[derive(Default)]
+    struct Uses {
+        stored: Vec<Rc<Expr>>,
+        calls: Vec<(Option<String>, Rc<Expr>, usize)>,
+    }
+    fn expr(e: &Rc<Expr>, u: &mut Uses) {
+        let mut go = |x: &Rc<Expr>| expr(x, u);
+        match &e.val {
+            ExprT::FnCall(g, args) => {
+                for (i, a) in args.iter().enumerate() {
+                    u.calls.push((Some(g.val.to_string()), a.clone(), i));
+                    expr(a, u);
+                }
+            }
+            ExprT::FnPtrCall(f, args) => {
+                expr(f, u);
+                for (i, a) in args.iter().enumerate() {
+                    u.calls.push((None, a.clone(), i));
+                    expr(a, u);
+                }
+            }
+            ExprT::AssignExpr(a, b) => {
+                u.stored.push(b.clone());
+                expr(a, u);
+                expr(b, u);
+            }
+            ExprT::PreIncr(x) | ExprT::PostIncr(x) | ExprT::PreDecr(x) | ExprT::PostDecr(x) => {
+                u.stored.push(x.clone());
+                expr(x, u)
+            }
+            ExprT::Deref(x)
+            | ExprT::Member(x, _)
+            | ExprT::VAttr(_, x)
+            | ExprT::Ref(x)
+            | ExprT::UnOp(_, x)
+            | ExprT::Cast(x, _)
+            | ExprT::ContainerOf(x, _, _)
+            | ExprT::UnionInit(_, _, x)
+            | ExprT::MallocArray(_, x)
+            | ExprT::CallocArray(_, x)
+            | ExprT::MallocFlex(_, x)
+            | ExprT::CallocFlex(_, x)
+            | ExprT::MemsetZero(_, x)
+            | ExprT::MemsetFill(_, x, _)
+            | ExprT::Free(x)
+            | ExprT::GhostSeq(_, x) => go(x),
+            ExprT::Index(a, b) | ExprT::BinOp(_, a, b) => {
+                go(a);
+                go(b)
+            }
+            ExprT::Cond(a, b, c) | ExprT::Memset(_, a, b, c) => {
+                go(a);
+                go(b);
+                go(c)
+            }
+            ExprT::StructInit(_, fs) => fs.iter().for_each(|(_, x)| go(x)),
+            ExprT::ArrayInit { elems, .. } => elems.iter().for_each(go),
+            _ => {}
+        }
+    }
+    fn stmts(ss: &Stmts, u: &mut Uses) {
+        for s in ss.iter() {
+            match &s.val {
+                StmtT::Call(e) | StmtT::Return(Some(e)) => expr(e, u),
+                StmtT::Let(_, _, e) => {
+                    u.stored.push(e.clone());
+                    expr(e, u)
+                }
+                StmtT::Assign(a, e) => {
+                    u.stored.push(e.clone());
+                    expr(a, u);
+                    expr(e, u)
+                }
+                StmtT::DeclStackArray { size, .. } => expr(size, u),
+                StmtT::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    expr(cond, u);
+                    stmts(then_branch, u);
+                    stmts(else_branch, u);
+                }
+                StmtT::Match {
+                    scrutinee,
+                    branches,
+                    default_branch,
+                    ..
+                } => {
+                    expr(scrutinee, u);
+                    for br in branches.iter() {
+                        stmts(&br.body, u);
+                    }
+                    stmts(default_branch, u);
+                }
+                StmtT::While { cond, body, .. } => {
+                    expr(cond, u);
+                    stmts(body, u);
+                }
+                StmtT::GotoBlock { body, .. } => stmts(body, u),
+                _ => {}
+            }
+        }
+    }
+    // A parameter `c` may write through: a pointer, not to `const`.
+    let writable =
+        |a: &FnArg| pointee(tds, &a.ty).is_some() && !(a.mode == ParamMode::Const && !a.c_mutable);
+    let mut hands: HashMap<String, Vec<Option<Handed>>> = HashMap::new();
+    // Declarations with no body that have a contract.
+    let mut contracted: HashSet<String> = HashSet::new();
+    // For each body, its writable pointer parameters, by position, and what it
+    // does with values.
+    let mut bodies: Vec<(String, Vec<Option<String>>, Uses)> = Vec::new();
+    for decl in &tu.decls {
+        match &decl.val {
+            DeclT::FnDecl(d) => {
+                let name = d.name.val.to_string();
+                if defined.contains(&name) {
+                    continue;
+                }
+                if !no_contract(d) {
+                    contracted.insert(name);
+                } else {
+                    let v = d
+                        .args
+                        .iter()
+                        .map(|a| writable(a).then(|| Handed::To(name.clone())))
+                        .collect();
+                    hands.insert(name, v);
+                }
+            }
+            DeclT::FnDefn(d) => {
+                let mut u = Uses::default();
+                stmts(&d.body, &mut u);
+                let params = d
+                    .decl
+                    .args
+                    .iter()
+                    .map(|a| {
+                        a.name
+                            .as_ref()
+                            .filter(|_| writable(a))
+                            .map(|n| n.val.to_string())
+                    })
+                    .collect::<Vec<_>>();
+                hands.insert(d.decl.name.val.to_string(), vec![None; params.len()]);
+                bodies.push((d.decl.name.val.to_string(), params, u));
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (f, params, u) in &bodies {
+            for (k, p) in params.iter().enumerate() {
+                let Some(p) = p else {
+                    continue;
+                };
+                if hands[f][k].is_some() {
+                    continue;
+                }
+                let mut how = u
+                    .stored
+                    .iter()
+                    .any(|e| derived(e, p))
+                    .then_some(Handed::Stored);
+                for (g, a, i) in &u.calls {
+                    if how.is_some() {
+                        break;
+                    }
+                    if !derived(a, p) {
+                        continue;
+                    }
+                    let Some(g) = g else {
+                        how = Some(Handed::Through);
+                        break;
+                    };
+                    how = match hands.get(g).and_then(|v| v.get(*i)) {
+                        Some(Some(h)) => Some(h.clone()),
+                        // A body that keeps it, or a pointer to `const` of a
+                        // function declared with no contract.
+                        Some(None) => None,
+                        _ if contracted.contains(g) => None,
+                        _ => Some(Handed::To(g.clone())),
+                    };
+                }
+                if how.is_some() {
+                    hands.get_mut(f).unwrap()[k] = how;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return hands;
+        }
+    }
+}
+
+/// Whether nothing about a declaration says what the function does, and it
+/// is not a library function, whose effects C states.
+fn says_nothing(tds: &Typedefs, d: &FnDecl) -> bool {
+    no_contract(d) && !library_fn(tds, d)
+}
+
+/// Whether a declaration has no `_requires`, `_ensures`, `_pure` or `_refine`
+/// written on a parameter or the result.
+fn no_contract(d: &FnDecl) -> bool {
+    fn refine(ty: &Type) -> bool {
+        match &ty.val {
+            TypeT::Refine(..)
+            | TypeT::RefineAlways(..)
+            | TypeT::RefineUninit(..)
+            | TypeT::RefineValue(..) => true,
+            TypeT::Nullable(t) | TypeT::Plain(t) | TypeT::Overread(t) | TypeT::Pointer(t, _) => {
+                refine(t)
+            }
+            _ => false,
+        }
+    }
+    d.requires.is_empty()
+        && d.ensures.is_empty()
+        && !d.is_pure
+        && !d.args.iter().any(|a| refine(&a.ty))
+        && !refine(&d.ret_type)
+}
+
+/// Whether a function is one of the C standard library's, and so writes no
+/// global of the program's and nothing its arguments reach beyond their
+/// pointees (C11 7.1.4): clang knows it as the library's, with its type, in
+/// a hosted program and from a system header (`TranslationUnit::library_fns`),
+/// and C11 Annex B lists it (not POSIX's `strnlen` or `strdup`). One that is
+/// handed code, which may, is not. The rest of an array or struct around a
+/// pointee it may write still (`strncpy`), as any function with no contract
+/// may.
+fn library_fn(tds: &Typedefs, d: &FnDecl) -> bool {
+    fn code(tds: &Typedefs, ty: &Type, seen: &mut HashSet<String>) -> bool {
+        match &peel(tds, ty).val {
+            TypeT::FnPtr { .. } => true,
+            TypeT::Pointer(to, _) | TypeT::FixedArray(to, _) | TypeT::FlexArray(to) => {
+                code(tds, to, seen)
+            }
+            TypeT::TypeRef(TypeRefKind::Struct(n)) => {
+                seen.insert(n.val.to_string())
+                    && tds
+                        .structs
+                        .get(&*n.val)
+                        .is_some_and(|si| si.fields.iter().any(|f| code(tds, &f.ty, seen)))
+            }
+            TypeT::TypeRef(TypeRefKind::Union(n)) => {
+                seen.insert(format!("union {}", n.val))
+                    && tds
+                        .unions
+                        .get(&*n.val)
+                        .is_some_and(|u| u.members.iter().any(|m| code(tds, &m.ty, seen)))
+            }
+            _ => false,
+        }
+    }
+    tds.library_fns.contains(&d.name.val)
+        && std_library_name(&d.name.val)
+        && !d.args.iter().any(|a| code(tds, &a.ty, &mut HashSet::new()))
+}
+
+/// Whether a name is that of a function of the C standard library (C11
+/// Annex B).
+fn std_library_name(name: &str) -> bool {
+    // C11 Annex B, but for <math.h> (below) and <complex.h> (PAL has no
+    // complex types).
+    const FNS: &str = "\
+        isalnum isalpha isblank iscntrl isdigit isgraph islower isprint ispunct isspace isupper \
+        isxdigit tolower toupper iswalnum iswalpha iswblank iswcntrl iswdigit iswgraph iswlower \
+        iswprint iswpunct iswspace iswupper iswxdigit iswctype wctype towlower towupper \
+        towctrans wctrans feclearexcept fegetexceptflag feraiseexcept fesetexceptflag \
+        fetestexcept fegetround fesetround fegetenv feholdexcept fesetenv feupdateenv imaxabs \
+        imaxdiv strtoimax strtoumax wcstoimax wcstoumax setlocale localeconv longjmp signal \
+        raise remove rename tmpfile tmpnam fclose fflush fopen freopen setbuf setvbuf fprintf \
+        fscanf printf scanf snprintf sprintf sscanf vfprintf vfscanf vprintf vscanf vsnprintf \
+        vsprintf vsscanf fgetc fgets fputc fputs getc getchar putc putchar puts ungetc fread \
+        fwrite fgetpos fseek fsetpos ftell rewind clearerr feof ferror perror atof atoi atol \
+        atoll strtod strtof strtold strtol strtoll strtoul strtoull rand srand aligned_alloc \
+        calloc free malloc realloc abort atexit at_quick_exit exit _Exit getenv quick_exit \
+        system bsearch qsort abs labs llabs div ldiv lldiv mblen mbtowc wctomb mbstowcs wcstombs \
+        memcpy memmove strcpy strncpy strcat strncat memcmp strcmp strcoll strncmp strxfrm \
+        memchr strchr strcspn strpbrk strrchr strspn strstr strtok memset strerror strlen \
+        call_once cnd_broadcast cnd_destroy cnd_init cnd_signal cnd_timedwait cnd_wait \
+        mtx_destroy mtx_init mtx_lock mtx_timedlock mtx_trylock mtx_unlock thrd_create \
+        thrd_current thrd_detach thrd_equal thrd_exit thrd_join thrd_sleep thrd_yield tss_create \
+        tss_delete tss_get tss_set clock difftime mktime time timespec_get asctime ctime gmtime \
+        localtime strftime mbrtoc16 c16rtomb mbrtoc32 c32rtomb fwprintf fwscanf swprintf swscanf \
+        vfwprintf vfwscanf vswprintf vswscanf vwprintf vwscanf wprintf wscanf fgetwc fgetws \
+        fputwc fputws fwide getwc getwchar putwc putwchar ungetwc wcstod wcstof wcstold wcstol \
+        wcstoll wcstoul wcstoull wcscpy wcsncpy wmemcpy wmemmove wcscat wcsncat wcscmp wcscoll \
+        wcsncmp wcsxfrm wmemcmp wcschr wcscspn wcspbrk wcsrchr wcsspn wcsstr wcstok wmemchr \
+        wcslen wmemset wcsftime btowc wctob mbsinit mbrlen mbrtowc wcrtomb mbsrtowcs wcsrtombs";
+    // <math.h>, each also with an `f` (`float`) and an `l` (`long double`)
+    // suffix.
+    const MATH: &str = "\
+        acos asin atan atan2 cos sin tan acosh asinh atanh cosh sinh tanh exp exp2 expm1 frexp \
+        ilogb ldexp log log10 log1p log2 logb modf scalbn scalbln cbrt fabs hypot pow sqrt erf \
+        erfc lgamma tgamma ceil floor nearbyint rint lrint llrint round lround llround trunc \
+        fmod remainder remquo copysign nan nextafter nexttoward fdim fmax fmin fma";
+    let math = |n: &str| MATH.split_whitespace().any(|m| m == n);
+    FNS.split_whitespace().any(|f| f == name)
+        || math(name)
+        || name.strip_suffix(['f', 'l']).is_some_and(math)
+}
+
+/// What a call to `c` may write through an argument that its contract does
+/// not own (see `unowned_write`), at its `_out` parameters (`out`) or at the
+/// others. `NULL` points at nothing.
+fn unowned_arg<'c>(c: &'c Callee, args: &Exprs, out: bool) -> Option<&'c str> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        let w = c.unowned_writes.get(i)?.as_deref()?;
+        ((c.outs.get(i) == Some(&true)) == out && !is_zero(a)).then_some(w)
+    })
+}
+
+/// Why a call is refused that may write what `unowned_write` found.
+fn unowned_write_call(name: &Ident, what: &str) -> String {
+    unowned_write_by(&format!("a call to `{}`", name.val), name, what)
+}
+
+/// The same for a call, `who`, to `name` or through a pointer whose
+/// specification is `name`'s.
+fn unowned_write_by(who: &str, name: &Ident, what: &str) -> String {
+    format!(
+        "{}, which has no contract and may write `{}`, which the contract assumed from its type \
+         does not own; give `{}` a contract saying what it writes (`_ensures(true)` if nothing \
+         the caller can see){}",
+        who,
+        what,
+        name.val,
+        loc_tag(name)
+    )
+}
+
 /// Whether C lets a callee given a `const` pointer to `ty` write something
 /// its `_own` holds.
 fn own_writable(tds: &Typedefs, ty: &Type) -> bool {
@@ -18162,6 +18885,7 @@ pub fn emit_palow(
                 .extend(named.into_iter().map(|(global, _)| global));
         }
     }
+    let hands = hands_on(&tds, tu, &defined);
     for (name, t) in touched {
         let own = explicit.get(&name);
         grants.insert(
@@ -18173,6 +18897,23 @@ pub fn emit_palow(
                 .collect(),
         );
         calls.insert(name, t.calls);
+    }
+    // A function with neither a body nor a contract may write any global: by
+    // name, or through a function of this file it calls, by name or through an
+    // address it was given. So it holds them all, and gives each back at a
+    // value nothing is known of. A body `--only-function` leaves out is
+    // checked against what it holds in its own run, which is no more.
+    for decl in &tu.decls {
+        let DeclT::FnDecl(d) = &decl.val else {
+            continue;
+        };
+        let name = d.name.val.to_string();
+        if !defined.contains(&name) && says_nothing(&tds, d) {
+            grants
+                .entry(name)
+                .or_default()
+                .extend(globals.keys().cloned());
+        }
     }
     loop {
         let mut changed = false;
@@ -18199,6 +18940,7 @@ pub fn emit_palow(
     let mut callees: HashMap<String, Callee> = HashMap::new();
     let mut items: Vec<FnItem> = Vec::new();
     let mut divergent_fns: HashSet<String> = HashSet::new();
+    let reach_global = global_reach(&tds, tu, &globals);
     for decl in &tu.decls {
         let (fndecl, defn) = match &decl.val {
             DeclT::FnDefn(d) => (&d.decl, Some(d)),
@@ -18239,6 +18981,7 @@ pub fn emit_palow(
             }
         }
         let fndecl = &c_decl;
+        let unchecked = assumed && says_nothing(&tds, fndecl);
         let owns = union_owns
             .get(&fndecl.name.val.to_string())
             .cloned()
@@ -18398,6 +19141,23 @@ pub fn emit_palow(
                     .iter()
                     .map(|a| is_arrayptr(&tds, &a.ty))
                     .collect(),
+                unowned_writes: fndecl
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let n = a
+                            .name
+                            .as_ref()
+                            .map_or(format!("arg_{}", i), |n| n.val.to_string());
+                        unchecked.then(|| unowned_write(&tds, a, &n)).flatten()
+                    })
+                    .collect(),
+                unowned_global: unchecked.then(|| reach_global.clone()).flatten(),
+                hands: hands
+                    .get(&*fndecl.name.val.to_string())
+                    .cloned()
+                    .unwrap_or_default(),
                 arr_args: fndecl
                     .args
                     .iter()
@@ -18564,8 +19324,9 @@ pub fn emit_palow(
                     out += "{\n  (* external: the contract is assumed *)\n  \
                             assume (pure False);\n  unreachable ()\n}\n\n";
                 }
+                // The reason may name a place such as `*(*ss)->p`.
                 Err(why) => {
-                    out += &format!("{{\n  admit() (* body: {} *)\n}}\n\n", why);
+                    out += &format!("{{\n  admit() (* body: {} *)\n}}\n\n", in_comment(&why));
                 }
             }
             it.code = out;
@@ -19658,6 +20419,15 @@ struct Callee {
     /// stands for an array element must not hand over the element's
     /// ownership, and a pointer one past the end has no element to hand.
     arrayptr_args: Vec<bool>,
+    /// What the callee may write through each parameter without its contract
+    /// owning it, by position; see `unowned_write`.
+    unowned_writes: Vec<Option<String>>,
+    /// What it may write through a global; see `global_reach`.
+    unowned_global: Option<String>,
+    /// How each parameter may reach a function with no contract, the
+    /// library's too (`strncpy`), if it may: itself, when it has neither a
+    /// body nor a contract; see `hands_on`.
+    hands: Vec<Option<Handed>>,
     /// Which parameters are `_consumes`, by position. The argument's ownership
     /// does not come back, so the caller stops accounting for it.
     consumes: Vec<bool>,
@@ -27992,6 +28762,33 @@ impl<'a> Body<'a> {
                     // wrong reason.
                     let wide = !matches!(&strip_vattr(f).val, ExprT::Var(_));
                     let fty = self.ty_of(f)?;
+                    // The specification of a function with no contract: one
+                    // that holds globals has a component for each in its
+                    // witness, which the type does not show, and its
+                    // declaration does not say what it may write around an
+                    // object whose address it is given.
+                    for g in self.specs_named(&fty) {
+                        let c = &self.callees[&g];
+                        if !c.globals.is_empty() {
+                            return Err(format!(
+                                "a call through `{}`, whose specification is `{}`'s, which holds \
+                                 the globals it may write; a call through a function pointer \
+                                 does not pass them{}",
+                                base,
+                                g,
+                                loc_tag(f)
+                            ));
+                        }
+                        let who = format!(
+                            "a call through `{}`, whose specification is that of `{}`",
+                            base, g
+                        );
+                        let name = Rc::<IdentT>::from(&*g).with_loc(f.loc.clone());
+                        self.refuse_interior(c, &who, &name, args)?;
+                        if let Some(w) = unowned_arg(c, args, true) {
+                            return Err(unowned_write_by(&who, &name, w));
+                        }
+                    }
                     // The deep half of a struct with owned pointer fields is
                     // a component of its own, at a pointer to one and at one
                     // passed by value alike, as in the wrapper's witness.
@@ -28068,6 +28865,8 @@ impl<'a> Body<'a> {
                 }
                 let (outs, nullables) = (c.outs.clone(), c.nullables.clone());
                 self.uses.insert(g.clone());
+                let callee = Rc::<IdentT>::from(&*g).with_loc(f.loc.clone());
+                self.refuse_unowned_write(c, &callee, args)?;
                 let mut vs = vec![String::new(); args.len()];
                 // An `_out` argument is storage, handed over as in a direct call,
                 // after the other arguments are read.
@@ -28090,6 +28889,7 @@ impl<'a> Body<'a> {
                         };
                     }
                 }
+                self.refuse_unowned_out(&callee, args)?;
                 // C does not say whether the pointer is read before or after
                 // the arguments are evaluated.
                 if self.target_of(f).as_ref() != Some(&g) {
@@ -28417,6 +29217,211 @@ impl<'a> Body<'a> {
         Ok(dst.addr)
     }
 
+    /// The functions of this file whose `Funcptr_` specifications a
+    /// refinement on a function pointer's type names, through typedefs too.
+    fn specs_named(&self, ty: &Type) -> Vec<String> {
+        funcptr_specs(self.tds, ty)
+            .into_iter()
+            .filter(|g| self.callees.contains_key(g))
+            .collect()
+    }
+
+    /// Refuse a call to a function with no contract that may write memory its
+    /// contract does not own: through a parameter or a global, or the rest of
+    /// the array or struct around an object whose address it is given.
+    /// `_out` arguments are checked after they are handed over, so that a
+    /// wrong one is refused as such first (`refuse_unowned_out`).
+    fn refuse_unowned_write(&self, c: &Callee, name: &Ident, args: &Exprs) -> Result<(), String> {
+        if let Some(w) = unowned_arg(c, args, false) {
+            return Err(unowned_write_call(name, w));
+        }
+        if let Some(w) = &c.unowned_global {
+            return Err(unowned_write_call(name, w));
+        }
+        let who = format!("a call to `{}`", name.val);
+        self.refuse_interior(c, &who, name, args)
+    }
+
+    /// Refuse a call to `name`, a function with no contract, whose `_out`
+    /// storage may already hold a pointer to what its contract does not own.
+    fn refuse_unowned_out(&self, name: &Ident, args: &Exprs) -> Result<(), String> {
+        match self
+            .callees
+            .get(&*name.val.to_string())
+            .and_then(|c| unowned_arg(c, args, true))
+        {
+            Some(w) => Err(unowned_write_call(name, w)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse a call, `who`, whose callee or specification is that of `name`,
+    /// a function with no contract, when an argument points into a larger
+    /// object, whose rest C lets the function write; see `around`.
+    fn refuse_interior(
+        &self,
+        c: &Callee,
+        who: &str,
+        name: &Ident,
+        args: &Exprs,
+    ) -> Result<(), String> {
+        for (i, a) in args.iter().enumerate() {
+            let array = c.arr_args.get(i) == Some(&true);
+            // A body that may hand the parameter on to a function with no
+            // contract is checked as a call to that function (`hands_on`).
+            let via = match c.hands.get(i) {
+                Some(Some(Handed::To(t))) if **t == *name.val => None,
+                Some(Some(h)) => Some(h),
+                _ => continue,
+            };
+            if c.consts.get(i) == Some(&true)
+                || !self
+                    .ty_of(a)
+                    .is_ok_and(|t| pointee(self.tds, peel(self.tds, &t)).is_some())
+            {
+                continue;
+            }
+            let Some(around) = self.around(a, array) else {
+                continue;
+            };
+            let param = c.params.get(i).map_or("", |p| p.as_str());
+            return Err(match via {
+                None => format!(
+                    "{}, which has no contract and may write the rest of `{}` through `{}`, \
+                     which points into it; give `{}` a contract saying what it writes \
+                     (`_ensures(true)` if nothing the caller can see){}",
+                    who,
+                    around,
+                    param,
+                    name.val,
+                    loc_tag(name)
+                ),
+                Some(Handed::To(t)) => format!(
+                    "{}, which hands `{}` on to `{}`, which has no contract and may write the \
+                     rest of `{}`, which `{}` points into; give `{}` a contract saying what it \
+                     writes (`_ensures(true)` if nothing the caller can see){}",
+                    who,
+                    param,
+                    t,
+                    around,
+                    param,
+                    t,
+                    loc_tag(name)
+                ),
+                Some(Handed::Stored) => format!(
+                    "{}, which stores `{}`, or a pointer derived from it, where a function with no \
+                     contract may get it and write the rest of `{}`, which `{}` points into; \
+                     store it nowhere, or pass the whole of `{}`{}",
+                    who,
+                    param,
+                    around,
+                    param,
+                    around,
+                    loc_tag(name)
+                ),
+                Some(Handed::Through) => format!(
+                    "{}, which passes `{}`, or a pointer derived from it, through a function \
+                     pointer, whose target may have no contract and write the rest of `{}`, which \
+                     `{}` points into; pass the whole of `{}`{}",
+                    who,
+                    param,
+                    around,
+                    param,
+                    around,
+                    loc_tag(name)
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// The outermost object an argument points into, when the object it is the
+    /// address of is the first member or an element of a larger one, at any
+    /// depth: C lets the callee convert a pointer to a first member back to
+    /// the struct or union (C11 6.7.2.1p15 and p16), step from an element to
+    /// the others (6.5.6), and so reach the rest. It is `&` of such a member
+    /// or element, directly or through a local, an array with several
+    /// elements, which decays to its first, or a cell of an allocated block.
+    /// For a parameter that owns an array (`array`), an array handed over from
+    /// its start is whole.
+    fn around(&self, a: &Expr, array: bool) -> Option<String> {
+        let shown = |e: &Expr| {
+            e.val
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let several = |x: &Expr| {
+            !matches!(self.ty_of(x).map(|t| peel(self.tds, &t).val.clone()),
+                Ok(TypeT::FixedArray(_, n)) if n <= 1)
+        };
+        // For a member `f` of `b` at its start, whether `b` is larger.
+        let first = |b: &Expr, f: &str| match self.ty_of(b).map(|t| peel(self.tds, &t).val.clone())
+        {
+            Ok(TypeT::TypeRef(TypeRefKind::Struct(n))) => {
+                let si = self.tds.structs.get(&*n.val)?;
+                let x = si.fields.iter().find(|x| x.name == f)?;
+                (x.offset == 0).then_some(si.size > x.size)
+            }
+            Ok(TypeT::TypeRef(TypeRefKind::Union(n))) => {
+                let u = self.tds.unions.get(&*n.val)?;
+                Some(u.members.iter().find(|m| m.name == f)?.size < u.size)
+            }
+            _ => None,
+        };
+        if !array
+            && let Some(cell) = self.block_cell(a)
+            && let ExprT::Index(x, _) = &cell.val
+        {
+            return Some(shown(x));
+        }
+        let x = strip_casts(a);
+        let mut outer = None;
+        // Whether the array the place is an element of is handed over whole.
+        let mut whole = array;
+        let mut place = match &x.val {
+            ExprT::Ref(p) => p.clone(),
+            ExprT::Var(v) if let Some(p) = self.aliases.get(&*v.val) => p.clone(),
+            _ if lvalue_name(x).is_some()
+                && self
+                    .ty_of(x)
+                    .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::FixedArray(..))) =>
+            {
+                if !array && several(x) {
+                    outer = Some(Rc::new(x.clone()));
+                }
+                whole = false;
+                Rc::new(x.clone())
+            }
+            _ => return None,
+        };
+        loop {
+            let p = strip_vattr(&place).clone();
+            match &p.val {
+                ExprT::Index(arr, k) => {
+                    let first = const_index(&strip_vattr(k).val) == Some(0);
+                    if if whole { !first } else { several(arr) } {
+                        outer = Some(arr.clone());
+                    }
+                    place = arr.clone();
+                }
+                ExprT::Member(b, f) => {
+                    let Some(larger) = first(b, &f.val) else {
+                        break;
+                    };
+                    if larger {
+                        outer = Some(b.clone());
+                    }
+                    place = b.clone();
+                }
+                _ => break,
+            }
+            whole = false;
+        }
+        outer.map(|o| shown(&o))
+    }
+
     fn call(&mut self, name: &Ident, args: &Exprs) -> Result<String, String> {
         let c = self
             .callees
@@ -28507,6 +29512,7 @@ impl<'a> Body<'a> {
                 name.val, v.val, hint
             ));
         }
+        self.refuse_unowned_write(c, name, args)?;
         let (implicits, ghost_args) = (c.implicits.clone(), c.ghost_args.clone());
         let pure_ticks = c.pure_ticks.clone();
         // The hint belongs to the statement's outermost call, which is entered
@@ -28976,6 +29982,7 @@ impl<'a> Body<'a> {
             arg_terms.push(v.clone());
             out += &format!(" {}", v);
         }
+        self.refuse_unowned_out(name, args)?;
         if args.is_empty() {
             out += " ()";
         }

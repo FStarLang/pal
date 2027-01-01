@@ -430,8 +430,16 @@ Key facts:
 - **`memcpy`/`memmove` with no contract** copy one whole object
   (`memcpy(&a, &b, sizeof(a))`) or the first `k` elements between two arrays of
   one type (`k * sizeof(T)`); other copies are errors (`test/memcpy_object`).
-  Any other undefined function without a contract cannot be passed a non-`const`
-  `void *`: give it a contract.
+  Any other undefined function without a contract (and not the C standard
+  library's: POSIX's `strnlen` is not) is taken to write every global, and
+  cannot be passed a non-`const` `void *` or anything from which it reaches a
+  pointer to non-`const` its contract does not own (`int **`, a `_nullable`
+  field, a `_plain` or `_out` parameter); nor can it be called while a written
+  global holds such a pointer. No such function, the C library's included, can
+  be passed the address of an array element or a first member, at any depth,
+  nor can a body that lets that pointer parameter escape (stores it or a copy,
+  or passes it to a call without a contract or through a function pointer):
+  give the function a contract, or pass the whole object.
 - **Casts in contracts wrap** like C: `(size_t)-1` is `SIZE_MAX`, not `-1`.
 - **`_ensures` on a loop is a pure prop** about the exit. A loop without a
   `break` exits only when `cond` is false; Pulse knows `¬cond` there, and PAL

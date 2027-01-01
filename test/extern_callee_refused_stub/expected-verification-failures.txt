@@ -1,0 +1,2 @@
+# The refused bodies of reach_refused and interior_refused.
+TranslationErrors

@@ -1,0 +1,4 @@
+# Expected translation diagnostic substrings
+extern_callee_global_diag.c:20: a call to `touch`, which has no contract and may write `*gp`, which the contract assumed from its type does not own; give `touch` a contract saying what it writes (`_ensures(true)` if nothing the caller can see)
+extern_callee_global_diag.c:34: a call to `touch`, which has no contract and may write `*gp`
+extern_callee_global_diag.c:47: a call through `f`, whose specification is `touch`'s, which holds the globals it may write; a call through a function pointer does not pass them

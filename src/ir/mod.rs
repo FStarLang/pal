@@ -561,6 +561,8 @@ pub struct UnionDefn {
     /// The `_owning` members of an `_overlay` union: the views whose pointer
     /// fields own what they point at. See palow.md.
     pub owning: Vec<Rc<Ident>>,
+    /// As `StructDefn::const_pointees`.
+    pub const_pointees: Vec<(Rc<str>, u32)>,
 }
 
 impl UnionDefn {
@@ -662,6 +664,8 @@ pub struct FnArg {
     pub name: Option<Rc<Ident>>,
     pub ty: Rc<Type>,
     pub mode: ParamMode,
+    /// Bit `k` is set when the pointee at depth `k + 1` is `const`.
+    pub const_pointees: u32,
     /// `_cursor_from(s)` on a `_cursor` parameter: the parameter `s` that,
     /// when not null, is where the cursor starts instead of the incoming
     /// `*p`.
@@ -952,6 +956,13 @@ pub struct TranslationUnit {
     /// Functions whose body `--only-function` left out: it is checked in a
     /// run of its own, against the contract its declaration gets there.
     pub excluded_bodies: std::collections::BTreeSet<Rc<str>>,
+    /// Functions clang knows as the C library's, with the library's type and
+    /// in a hosted program, declared in a system header. C specifies what
+    /// they do (C11 7.1.4), which is more than their types say.
+    pub library_fns: std::collections::BTreeSet<Rc<str>>,
+    /// Which pointees along each global's chain of pointers are `const`, by
+    /// name; see `StructDefn::const_pointees`.
+    pub global_consts: std::collections::BTreeMap<Rc<str>, u32>,
     /// Whether a type in the unit has a non-default address space. Contracts
     /// do not see address spaces, so they refuse what depends on them.
     pub uses_address_spaces: bool,

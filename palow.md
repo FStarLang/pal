@@ -8383,3 +8383,39 @@ Limitations:
     subscript, for an allocated block and an array parameter. It does so only
     if the access is at the element type: through a cast it is another access
     (`array_deref_add`, `array_deref_add_bad`).
+121. **A function with no body and no contract may write what its
+    specification does not own.** Its specification is made from its
+    parameter types, and owns what they point at, but C lets it write more
+    (#608). Unless it says something of itself (`_requires`, `_ensures`,
+    `_pure`, a `_refine` on a parameter or the result) or is a function of
+    the C standard library with no function pointer in reach (C specifies
+    it, C11 7.1.4: a name of Annex B that clang knows as the library's, with
+    its type, in a hosted program and from a system header; `library_fn`,
+    `isCLibrary`), it now holds every global the file writes, as a body that
+    names each would (the grants close over callers as before, and over a
+    contract-less body `--only-function` leaves out), and gives each back at
+    a new value. A call to it is refused when it may write memory no
+    specification owns: `Reach` walks a parameter's type as
+    `collect_own_items` builds `_own`, and each written global's, `void *`
+    included, for the first pointer to non-`const` whose target nothing
+    follows. For any function with no contract, the library's too,
+    `Body::around` walks an argument's place up through first members and
+    array elements for an object larger than the one it points at, directly,
+    through an alias or at a call through a function pointer whose
+    specification is such a function's (typedefs resolved); `hands_on` closes
+    this over bodies that let a pointer parameter escape: store it, or a
+    pointer derived from it, anywhere, pass it to a call but to a function
+    with a contract, a pointer to `const` or a body that keeps it, or pass it
+    through a function pointer. The `const`s
+    along each pointer chain come from the frontend
+    (`FnArg::const_pointees`, `TranslationUnit::global_consts`, and a union
+    member's as a struct field's). A `NULL` argument is not refused, and the
+    generated declaration requires such a parameter but an `_out` one to be
+    `NULL` (`False` if it is not a pointer), for a use the call site does
+    not see. `void *` and incomplete pointees reached from a parameter and
+    addresses passed as integers are left to the checks of untyped memory
+    (`extern_callee_globals`, `extern_callee_globals_selected`,
+    `extern_callee_reach`, `extern_callee_reach_diag`,
+    `extern_callee_global_diag`, `extern_callee_global_field_diag`,
+    `extern_callee_global_void_diag`, `extern_callee_system_diag`,
+    `extern_callee_freestanding_diag`).

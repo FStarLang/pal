@@ -1,0 +1,62 @@
+# Expected translation diagnostic substrings
+extern_callee_reach_diag.c:45: a call to `touch_pp`, which has no contract and may write `**pp`, which the contract assumed from its type does not own; give `touch_pp` a contract saying what it writes (`_ensures(true)` if nothing the caller can see)
+extern_callee_reach_diag.c:53: a call to `touch_cpp`, which has no contract and may write `**pp`
+extern_callee_reach_diag.c:60: a call to `touch_td`, which has no contract and may write `**p`
+extern_callee_reach_diag.c:65: a call to `touch_ppp`, which has no contract and may write `**p`
+extern_callee_reach_diag.c:75: a call to `touch_nf`, which has no contract and may write `*s->maybe`
+extern_callee_reach_diag.c:89: a call to `touch_l`, which has no contract and may write `*l->next`
+extern_callee_reach_diag.c:95: a call to `touch_cr`, which has no contract and may write `*c->back`
+extern_callee_reach_diag.c:100: a call to `touch_u`, which has no contract and may write `*u->u.p`
+extern_callee_reach_diag.c:105: a call to `touch_ar`, which has no contract and may write `*a->ps[i]`
+extern_callee_reach_diag.c:110: a call to `touch_pl`, which has no contract and may write `*o->q`
+extern_callee_reach_diag.c:118: a call to `touch_ps`, which has no contract and may write `*o->s->p`
+extern_callee_reach_diag.c:123: a call to `touch_ow`, which has no contract and may write `*o->s->p`
+extern_callee_reach_diag.c:128: a call to `touch_as`, which has no contract and may write `*o->a[i].p`
+extern_callee_reach_diag.c:133: a call to `touch_arr`, which has no contract and may write `*a[i].p`
+extern_callee_reach_diag.c:139: a call to `touch_em`, which has no contract and may write `*e->in.maybe`
+extern_callee_reach_diag.c:144: a call to `touch_val`, which has no contract and may write `*s.maybe`
+extern_callee_reach_diag.c:151: a call to `touch_node`, which has no contract and may write `**( *n->pp)->pp`
+extern_callee_reach_diag.c:160: a call to `touch_pp`, which has no contract and may write `**pp`
+extern_callee_reach_diag.c:168: a call to `get_pp`, which has no contract and may write `**pp`
+second.c:10: a call to `touch_nf`, which has no contract and may write `*s->maybe`
+extern_callee_reach_diag.c:186: a call to `touch_core`, which has no contract and may write `*p`
+extern_callee_reach_diag.c:193: a call to `touch_plain`, which has no contract and may write `*p`
+extern_callee_reach_diag.c:200: a call to `touch_arrayptr`, which has no contract and may write `*p`
+extern_callee_reach_diag.c:206: a call to `touch_plain_value`, which has no contract and may write `*s.p`
+extern_callee_reach_diag.c:213: a call to `touch_out`, which has no contract and may write `**pp`
+extern_callee_reach_diag.c:223: a call to `touch_out_struct`, which has no contract and may write `*o->p`
+extern_callee_reach_diag.c:242: a call to `touch_fa`, which has no contract and may write `*f->ps[i]`
+extern_callee_reach_diag.c:247: a call to `touch_fs`, which has no contract and may write `*f->es[i].p`
+extern_callee_reach_diag.c:252: a call to `touch_two`, which has no contract and may write `*t->q`
+extern_callee_reach_diag.c:266: a call to `touch_one`, which has no contract and may write the rest of `arr` through `p`, which points into it; give `touch_one` a contract saying what it writes (`_ensures(true)` if nothing the caller can see)
+extern_callee_reach_diag.c:273: a call to `touch_one`, which has no contract and may write the rest of `arr` through `p`
+extern_callee_reach_diag.c:284: a call to `touch_one`, which has no contract and may write the rest of `b` through `p`
+extern_callee_reach_diag.c:293: a call to `touch_from`, which has no contract and may write the rest of `arr` through `a`
+extern_callee_reach_diag.c:302: a call to `touch_one`, which has no contract and may write the rest of `s` through `p`
+extern_callee_reach_diag.c:312: a call to `touch_one`, which has no contract and may write the rest of `s` through `p`
+extern_callee_reach_diag.c:326: a call to `touch_owned_pp`, which has no contract and may write `**p`
+extern_callee_reach_diag.c:335: a call to `touch_out`, which has no contract and may write `**pp`
+extern_callee_reach_diag.c:345: a call to `touch_out`, which has no contract and may write `**pp`
+extern_callee_reach_diag.c:362: a call to `touch_one`, which has no contract and may write the rest of `o` through `p`
+extern_callee_reach_diag.c:369: a call to `touch_one`, which has no contract and may write the rest of `arr` through `p`
+extern_callee_reach_diag.c:376: a call to `touch_one`, which has no contract and may write the rest of `w` through `p`
+extern_callee_reach_diag.c:384: a call to `touch_one`, which has no contract and may write the rest of `u` through `p`
+extern_callee_reach_diag.c:394: a call through `f`, whose specification is that of `touch_one`, which has no contract and may write the rest of `arr` through `p`, which points into it; give `touch_one` a contract saying what it writes (`_ensures(true)` if nothing the caller can see)
+extern_callee_reach_diag.c:409: a call to `touch_out`, which has no contract and may write `**pp`
+extern_callee_reach_diag.c:423: a call through `f`, whose specification is that of `touch_one`, which has no contract and may write the rest of `arr` through `p`
+extern_callee_reach_diag.c:433: a call through `f`, whose specification is that of `touch_out`, which has no contract and may write `**pp`
+extern_callee_reach_diag.c:462: a call to `hand`, which hands `q` on to `touch_one`, which has no contract and may write the rest of `arr`, which `q` points into; give `touch_one` a contract saying what it writes (`_ensures(true)` if nothing the caller can see)
+extern_callee_reach_diag.c:469: a call to `hand_twice`, which hands `r` on to `touch_one`, which has no contract and may write the rest of `arr`, which `r` points into
+extern_callee_reach_diag.c:481: a call to `strlen`, which has no contract and may write `**pp`
+extern_callee_reach_diag.c:512: a call to `hand_through`, which passes `q`, or a pointer derived from it, through a function pointer, whose target may have no contract and write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:519: a call to `hand_assigned`, which passes `q`, or a pointer derived from it, through a function pointer, whose target may have no contract and write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:526: a call to `hand_stored`, which stores `q`, or a pointer derived from it, where a function with no contract may get it and write the rest of `arr`, which `q` points into; store it nowhere, or pass the whole of `arr`
+extern_callee_reach_diag.c:577: a call to `hand_local`, which stores `q`, or a pointer derived from it, where a function with no contract may get it and write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:584: a call to `hand_copied`, which passes `q`, or a pointer derived from it, through a function pointer, whose target may have no contract and write the rest of `arr`, which `q` points into; pass the whole of `arr`
+extern_callee_reach_diag.c:591: a call to `hand_field_fp`, which passes `q`, or a pointer derived from it, through a function pointer, whose target may have no contract and write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:598: a call to `hand_through_local`, which stores `q`, or a pointer derived from it, where a function with no contract may get it and write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:605: a call to `hand_cell`, which stores `q`, or a pointer derived from it, where a function with no contract may get it and write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:645: a call to `hand_returned`, which hands `q` on to `touch_one`, which has no contract and may write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:652: a call to `hand_member`, which stores `q`, or a pointer derived from it, where a function with no contract may get it and write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:659: a call to `hand_address`, which hands `q` on to `touch_one`, which has no contract and may write the rest of `arr`, which `q` points into
+extern_callee_reach_diag.c:666: a call to `hand_offset`, which hands `q` on to `touch_one`, which has no contract and may write the rest of `arr`, which `q` points into

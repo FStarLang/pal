@@ -1709,6 +1709,7 @@ fn let_signature_parser<
                     name: name_opt,
                     ty,
                     mode,
+                    const_pointees: 0,
                     cursor_from: None,
                     c_mutable: false,
                 }

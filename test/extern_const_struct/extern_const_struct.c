@@ -14,8 +14,7 @@ struct CV { const struct V *v; };
 struct TM { int year; const char *zone; };
 struct _refine(*this.p >= 0) R { int *p; int n; };
 struct PP { int *const *pp; };
-struct node { struct node *const *pp; int v; };
-struct NF { _nullable int *maybe; const int *p; };
+struct NF { _nullable const int *maybe; const int *p; };
 struct AF { _array int *a; int n; };
 struct EF { struct AF in; int k; };
 struct H { long opaque; };
@@ -30,10 +29,10 @@ struct ops {
     const char *name;
     int (*fn)(int);
     void *priv;
-    _core_ref int *back;
-    struct ops *next;
-    struct In ins[2];
-    union { int *p; long l; } u;
+    _core_ref const int *back;
+    const struct ops *next;
+    struct CS ins[2];
+    union { const int *p; long l; } u;
 };
 
 void touch(const struct S *s);
@@ -47,7 +46,6 @@ char *fmt_tm(const struct TM *t);
 void touch_r(const struct R *r);
 void maybe_touch_r(_nullable const struct R *r);
 void touch_pp(const struct PP *s);
-void touch_node(const struct node *n);
 void look_nf(const struct NF *s);
 void touch_af(const struct AF *s);
 void maybe_touch_af(_nullable const struct AF *s);
@@ -134,15 +132,6 @@ void f_redirect(struct MR *m)
     int a = **m->pc;
     look_mr(m);
     int b = **m->pc;
-    _assert(a == b);
-}
-
-/* Must fail: `**n->pp` is a `struct node`, in `_own`, and not `const`. */
-void f_self(struct node *n)
-{
-    int a = (*n->pp)->v;
-    touch_node(n);
-    int b = (*n->pp)->v;
     _assert(a == b);
 }
 
@@ -245,7 +234,9 @@ int show(const struct TM *t)
     return t->year;
 }
 
-/* What `_own` does not hold does not count: an ops table borrowed or owned. */
+/* What `_own` does not hold does not count when it is `const`: an ops table
+ * borrowed or owned. Were it writable, the call would be refused
+ * (`extern_callee_reach_diag`). */
 int ops_borrowed(const struct ops *o)
     _ensures(return == 0)
 {
@@ -261,7 +252,7 @@ int ops_owned(struct ops *o)
     return *o->name;
 }
 
-/* A `_nullable` field is not in `_own`. */
+/* A `_nullable` field is not in `_own`; to `const`, it is not refused. */
 int nullable_field(const struct NF *s)
     _ensures(return == 0)
 {

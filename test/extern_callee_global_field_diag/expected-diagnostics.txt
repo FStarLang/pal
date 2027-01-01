@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+extern_callee_global_field_diag.c:18: a call to `touch`, which has no contract and may write `*gs[i].p`

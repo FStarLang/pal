@@ -270,6 +270,8 @@ fn main() {
         little_endian: true,
         max_align: 16,
         excluded_bodies: Default::default(),
+        library_fns: Default::default(),
+        global_consts: Default::default(),
         uses_address_spaces: false,
         local_names: Vec::new(),
     };
@@ -392,6 +394,8 @@ fn main() {
         combined_tu.little_endian = tu.little_endian;
         combined_tu.max_align = tu.max_align;
         combined_tu.excluded_bodies.extend(tu.excluded_bodies);
+        combined_tu.library_fns.extend(tu.library_fns);
+        combined_tu.global_consts.extend(tu.global_consts);
         combined_tu.uses_address_spaces |= tu.uses_address_spaces;
         combined_tu.local_names.extend(tu.local_names);
     }
