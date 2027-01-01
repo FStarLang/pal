@@ -4319,7 +4319,7 @@ impl<'a> Spec<'a> {
         let mut parts = Vec::new();
         for o in own {
             parts.push(match (slprop_refine(self.tds, o), &strip_vattr(o).val) {
-                (Some(code), _) => self.inline_pulse(code, w)?,
+                (Some(code), _) => format!("( {} )", self.inline_pulse(code, w)?),
                 (None, ExprT::Exists(v, ty, _, body)) => {
                     let fty = fstar_type(self.tds, ty).ok_or_else(|| {
                         format!(
@@ -4496,7 +4496,10 @@ impl<'a> Spec<'a> {
             }
             ExprT::Old(inner) => self.prop(inner, When::Old),
             ExprT::Unchanged(lv) => self.unchanged(lv, w),
-            ExprT::InlinePulse(code, _) => flatten_fragment(&self.inline_pulse(code, w)?),
+            ExprT::InlinePulse(code, _) => Ok(format!(
+                "( {} )",
+                flatten_fragment(&self.inline_pulse(code, w)?)?
+            )),
             // `_live(x)` says the storage exists. A loop invariant restates the
             // whole ownership frame anyway, so by the time this is read the
             // claim has already been made and there is nothing left to say.
@@ -5982,7 +5985,7 @@ impl<'a> Spec<'a> {
                 }
             }
         }
-        flatten_fragment(&out)
+        whole(flatten_fragment(&out)?)
     }
 
     /// The sequence a subscript looks in, and the index it looks at.
@@ -6590,7 +6593,7 @@ impl<'a> Spec<'a> {
             // slprop is ownership, not a proposition, and it goes into the
             // `requires` and `ensures` clauses directly rather than under a
             // `pure`.
-            ExprT::InlinePulse(code, _) => self.inline_pulse(code, w),
+            ExprT::InlinePulse(code, _) => Ok(format!("( {} )", self.inline_pulse(code, w)?)),
             // A `_letimpure` accessor is not a function that can be called in
             // a specification -- it is impure, which is the whole reason it
             // exists. What it denotes, though, is a ghost value the contract
@@ -9679,11 +9682,13 @@ fn emit_fn(
             })
         };
         let mut unstated = |p: &Rc<Expr>, why: &str| {
-            if tds.is_value_clause(p) {
-                value_err.get_or_insert(format!(
-                    "a `_refine_value` on the type of what is returned {}",
-                    why
-                ));
+            if tds.is_value_clause(p) || why.starts_with("cannot be stated") {
+                let what = match tds.is_value_clause(p) {
+                    true => "a `_refine_value`",
+                    false => "a refinement",
+                };
+                value_err
+                    .get_or_insert(format!("{} on the type of what is returned {}", what, why));
             }
         };
         for p in &ps {
@@ -9963,7 +9968,13 @@ fn emit_fn(
             spec.guards.borrow_mut().clear();
             match spec.num(d, When::Pre) {
                 Ok(t) if spec.guards.borrow().is_empty() && contract_ok => Some(t),
-                _ => None,
+                r => {
+                    if contract_ok {
+                        let why = r.err().unwrap_or_else(|| "a side condition".to_string());
+                        out += &format!("(* contract dropped: its `_decreases`: {} *)\n", why);
+                    }
+                    None
+                }
             }
         }
         _ => None,
@@ -17626,6 +17637,9 @@ pub fn emit_palow(
         };
         let text = match include_pulse(&tds, &td.code) {
             Ok(t) => format!("unfold\nlet ty_{} : Type = {}\n\n", td.name.val, t.trim()),
+            Err(why) if why == UNBALANCED => {
+                format!("(* `{}` is not translated: {} *)\n\n", td.name.val, why)
+            }
             Err(why) => format!("(* `{}` is not an F* type: {} *)\n\n", td.name.val, why),
         };
         chunks.push(Chunk {
@@ -17671,10 +17685,12 @@ pub fn emit_palow(
             Err(why) => {
                 tds.pure_fns.remove(&*ld.name.val.to_string());
                 tds.slprop_lets.remove(&*ld.name.val.to_string());
-                format!(
-                    "(* `{}` is not an F* definition: {} *)\n\n",
-                    ld.name.val, why
-                )
+                let what = if why == UNBALANCED {
+                    "is not translated"
+                } else {
+                    "is not an F* definition"
+                };
+                format!("(* `{}` {}: {} *)\n\n", ld.name.val, what, why)
             }
         };
         chunks.push(Chunk {
@@ -25399,7 +25415,10 @@ impl<'a> Body<'a> {
             ExprT::Old(inner) if self.old_param(inner).is_none() => {
                 Err("`_old` of something other than a parameter no local shadows".to_string())
             }
-            ExprT::InlinePulse(code, _) => flatten_fragment(&self.inline_pulse(code)?),
+            ExprT::InlinePulse(code, _) => Ok(format!(
+                "( {} )",
+                flatten_fragment(&self.inline_pulse(code)?)?
+            )),
             ExprT::UnOp(UnOp::Not, inner) => Ok(format!("(~({}))", self.prop(inner)?)),
             // An assertion translates by *emitting* the loads its operands
             // need, which is exactly what a quantifier body cannot do: a load
@@ -25942,7 +25961,8 @@ impl<'a> Body<'a> {
                 }
             }
         }
-        Ok(out)
+        whole(flatten_fragment(&out)?)?;
+        whole(out)
     }
 
     /// Record which union member a whole-union store makes live.
@@ -41711,7 +41731,101 @@ fn include_pulse_scoped(
             }
         }
     }
-    Ok(out)
+    whole(flatten_fragment(&out)?)?;
+    whole(out)
+}
+
+/// Hand-written Pulse, refused unless F* reads it as one term that what the
+/// emitter puts around it cannot join: it does not start with `*` (which
+/// makes `(*` after a parenthesis), its comments close, and the parentheses
+/// F* sees -- outside comments, strings and character literals -- balance.
+/// Where that turns on a non-ASCII character's class, and for `//`, `` `` ``
+/// and `.(*`, it is refused.
+fn whole(text: String) -> Result<String, String> {
+    if fstar_balanced(&text) {
+        Ok(text)
+    } else {
+        Err(UNBALANCED.to_string())
+    }
+}
+
+const UNBALANCED: &str =
+    "inline Pulse whose parentheses or comments do not balance as F* reads them";
+
+fn fstar_balanced(text: &str) -> bool {
+    if text.trim_start().starts_with('*') {
+        return false;
+    }
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '\'';
+    // 'c' or '\e', and an optional B.
+    let char_lit = |rest: &str| -> Option<usize> {
+        let mut cs = rest.char_indices().skip(1);
+        if cs.next()?.1 == '\\' {
+            let e = cs.next()?.1;
+            let hex = match e {
+                'x' => 2,
+                'u' => 4,
+                _ if "\\\"'bfntrv0".contains(e) => 0,
+                _ => return None,
+            };
+            for _ in 0..hex {
+                cs.next().filter(|d| d.1.is_ascii_hexdigit())?;
+            }
+        }
+        let (j, q) = cs.next()?;
+        (q == '\'').then(|| j + 1 + rest[j + 1..].starts_with('B') as usize)
+    };
+    let (mut comments, mut parens, mut prev, mut i) = (0, 0, ' ', 0);
+    while i < text.len() && parens >= 0 {
+        let rest = &text[i..];
+        let c = rest.chars().next().unwrap();
+        let mut n = c.len_utf8();
+        if rest.starts_with("(*") {
+            comments += 1;
+            n = 2;
+        } else if comments > 0 {
+            if rest.starts_with("*)") {
+                comments -= 1;
+                n = 2;
+            }
+        } else if rest.starts_with(".(*") || rest.starts_with("//") || rest.starts_with("``") {
+            return false;
+        } else if c == '"' {
+            let mut esc = false;
+            match rest[1..].char_indices().find(|&(_, d)| {
+                let end = d == '"' && !esc;
+                esc = d == '\\' && !esc;
+                end
+            }) {
+                Some((j, _)) => n = j + 2,
+                None => return false,
+            }
+        } else if c == '\'' && !(ident(prev) || !prev.is_ascii() && char_lit(rest).is_none()) {
+            // At the start of a token: a character literal, unless the name
+            // `'...` is longer.
+            let run = rest[1..].chars().take_while(|&d| ident(d)).count();
+            if let Some(l) = char_lit(rest).filter(|&l| rest[..l].chars().count() >= 1 + run) {
+                if !prev.is_ascii()
+                    || rest[1 + run..]
+                        .chars()
+                        .next()
+                        .is_some_and(|d| !d.is_ascii())
+                {
+                    return false;
+                }
+                n = l;
+            }
+        } else {
+            parens += (c == '(') as i32 - (c == ')') as i32;
+        }
+        prev = if n == c.len_utf8() && comments == 0 {
+            c
+        } else {
+            ' '
+        };
+        i += n;
+    }
+    comments == 0 && parens == 0
 }
 
 /// The generated name a `$field` stands for: a record field of a struct, or

@@ -1299,6 +1299,7 @@ fn relex_inline_code<'a>(diagnostics: &mut Diagnostics, code: &'a InlineCode) ->
         CodeToken {
             before,
             text: Ast { loc, val: token },
+            ..
         },
     ) in code.tokens.iter().enumerate()
     {
@@ -2022,9 +2023,12 @@ pub fn process_inline_pulse(
                 let mut ct = code.tokens[span.start].clone();
                 // If the relexer merged tokens (e.g., EqEq+Gt → EqEqGt),
                 // the span covers multiple original tokens; reconstruct text.
-                if span.end > span.start + 1 {
+                if span.end > span.start + 1 || ct.pulse.is_some() {
                     let merged: String = (span.start..span.end)
-                        .map(|i| code.tokens[i].text.val.as_ref())
+                        .map(|i| {
+                            let t = &code.tokens[i];
+                            t.pulse.as_deref().unwrap_or(&t.text.val)
+                        })
                         .collect();
                     ct.text = Ast {
                         val: Rc::from(merged.as_str()),
@@ -2066,6 +2070,7 @@ pub fn process_inline_pulse(
                         val: Rc::from(format!("$arg({})", k.trim()).as_str()),
                         loc: ct.text.loc.clone(),
                     },
+                    pulse: None,
                 })
             }
             RawToken::TypeAntiquot {
@@ -2211,6 +2216,7 @@ pub fn process_inline_pulse(
                         val: Rc::from(result_text.as_str()),
                         loc: ct.text.loc.clone(),
                     },
+                    pulse: None,
                 })
             }
         })
