@@ -1,0 +1,10 @@
+# Expected translation diagnostic substrings
+contract_annotation_redeclarations_diags.c:13: declaration and definition of late_ret have differing specifications
+contract_annotation_redeclarations_diags.c:15: declaration and definition of early_ret have differing specifications
+contract_annotation_redeclarations_diags.c:26: declaration and definition of with_req have differing specifications
+contract_annotation_redeclarations_diags.c:32: declaration and definition of late_param have differing specifications
+contract_annotation_redeclarations_diags.c:34: declaration and definition of early_param have differing specifications
+contract_annotation_redeclarations_diags.c:47: declaration and definition of through_typedef have differing specifications
+contract_annotation_redeclarations_diags.c:49: declaration and definition of early_typedef have differing specifications
+contract_annotation_redeclarations_diags.c:59: declaration and definition of mode have differing specifications
+contract_annotation_redeclarations_diags.c:61: declaration and definition of other_param have differing specifications

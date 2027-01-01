@@ -551,7 +551,12 @@ Contracts on an earlier prototype are retained, including across later
 unannotated redeclarations (such as a system header included after a header
 of contracts). A redeclaration that states a contract must state all of it:
 one that restates only some clauses (`_requires` but not `_ensures`, say) is
-reported as having differing specifications. A contract may also be written on
+reported as having differing specifications. Annotations on
+a parameter or the result (`_refine`, `_array`, `_out`, ..., also through a
+typedef) must agree likewise: the definition states at least those of each
+declaration before it, and a declaration after it that annotates one the
+definition annotates states at least what the definition does, and may add to it
+(`test/contract_annotation_redeclarations`, `_diags`). A contract may also be written on
 the definition alone; a file translated separately that sees only a prototype
 does not check its callers against it, so PAL warns when that prototype is in
 another file. `_pal_admit` applies only to functions; `_pal_ignore` takes

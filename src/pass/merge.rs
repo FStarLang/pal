@@ -106,6 +106,50 @@ fn annotations_agree(a: &Type, b: &Type) -> bool {
     }
 }
 
+/// Whether `a` carries every annotation that `b` does, in the same place.
+fn annotations_extend(a: &Type, b: &Type) -> bool {
+    fn peel<'a>(mut ty: &'a Type) -> (Vec<&'a TypeT>, &'a Type) {
+        let mut annotations = Vec::new();
+        while is_type_annotation(ty) {
+            annotations.push(&ty.val);
+            ty = match &ty.val {
+                TypeT::Plain(t)
+                | TypeT::Nullable(t)
+                | TypeT::Overread(t)
+                | TypeT::Refine(t, _)
+                | TypeT::RefineAlways(t, _)
+                | TypeT::RefineUninit(t, _)
+                | TypeT::RefineValue(t, ..) => t,
+                _ => break,
+            };
+        }
+        (annotations, ty)
+    }
+    let same = |x: &TypeT, y: &TypeT| match (x, y) {
+        (TypeT::Plain(_), TypeT::Plain(_))
+        | (TypeT::Nullable(_), TypeT::Nullable(_))
+        | (TypeT::Overread(_), TypeT::Overread(_)) => true,
+        (TypeT::Refine(_, p), TypeT::Refine(_, q))
+        | (TypeT::RefineAlways(_, p), TypeT::RefineAlways(_, q))
+        | (TypeT::RefineUninit(_, p), TypeT::RefineUninit(_, q)) => p == q,
+        (TypeT::RefineValue(_, n, t, p), TypeT::RefineValue(_, m, u, q)) => {
+            n == m && t == u && p == q
+        }
+        _ => false,
+    };
+    let ((xs, a), (ys, b)) = (peel(a), peel(b));
+    ys.iter().all(|y| xs.iter().any(|x| same(x, y)))
+        && match (&a.val, &b.val) {
+            (TypeT::Pointer(x, k), TypeT::Pointer(y, l)) => {
+                (k == l || *l == PointerKind::Unknown) && annotations_extend(x, y)
+            }
+            (TypeT::FixedArray(x, _), TypeT::FixedArray(y, _))
+            | (TypeT::FlexArray(x), TypeT::FlexArray(y)) => annotations_extend(x, y),
+            (TypeT::FnPtr { .. }, TypeT::FnPtr { .. }) => annotations_agree(a, b),
+            _ => !has_type_annotation(b),
+        }
+}
+
 /// How much of a contract a declaration states. A bare declaration states
 /// none. One whose parameter or result types are annotated (`_plain`, a
 /// refinement) states what the function owns, but not its specifications.
@@ -696,40 +740,115 @@ pub fn merge(diags: &mut Diagnostics, tu: &mut TranslationUnit) {
                         );
                         continue;
                     }
+                    // The type a declaration states at a parameter (`None`: the
+                    // result), in the definition's names, if it is annotated
+                    // there. Also with its typedefs expanded, which is what
+                    // decides that.
+                    //
+                    // Clang copies an annotation as it is written, so a
+                    // declaration may also state one in the names of another.
+                    // The definition's are mapped as `arg_type_renames` will.
+                    let declared: Vec<HashMap<Rc<str>, Rc<Ident>>> = tu
+                        .decls
+                        .iter()
+                        .filter_map(|d| match &d.val {
+                            DeclT::FnDecl(d) if d.name.val == fn_decl.name.val => {
+                                Some(param_renames(d, &defn.decl))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let bound = |n: &Rc<str>| {
+                        defn.decl
+                            .args
+                            .iter()
+                            .any(|a| a.name.as_ref().is_some_and(|m| m.val == *n))
+                            || defn.decl.ghost_args.iter().any(|g| g.name.val == *n)
+                    };
+                    let stated = |d: &FnDecl, at: Option<usize>| -> Option<(Type, Type)> {
+                        let ty = match at {
+                            Some(i) => &d.args.get(i)?.ty,
+                            None => &d.ret_type,
+                        };
+                        let mut ty = (**ty).clone();
+                        let is_defn = std::ptr::eq(d, &defn.decl);
+                        if !is_defn {
+                            rename_type_in_place(&mut ty, &param_renames(d, &defn.decl));
+                        }
+                        for renames in &declared {
+                            let mut renames = renames.clone();
+                            renames.retain(|n, _| is_defn || !bound(n));
+                            rename_type_in_place(&mut ty, &renames);
+                        }
+                        let expanded =
+                            normalize_type(&Rc::new(ty.clone()), &typedefs, &mut HashSet::new());
+                        let mut kinds = Vec::new();
+                        pointer_kinds(&expanded, &mut kinds);
+                        (has_type_annotation(&expanded)
+                            || kinds.iter().any(|k| *k != PointerKind::Unknown))
+                        .then(|| (ty, (*expanded).clone()))
+                    };
+                    let same = |a: &Type, b: &Type| {
+                        let (mut x, mut y) = (Vec::new(), Vec::new());
+                        pointer_kinds(a, &mut x);
+                        pointer_kinds(b, &mut y);
+                        annotations_agree(a, b) && x == y
+                    };
+
+                    // Clang copies an annotation to a later declaration only if
+                    // that has none of the same kind, so what the definition
+                    // states may differ from what a declaration does. The
+                    // types of a declaration after the definition are adopted
+                    // below, so they must state all that the definition's do.
+                    // What an earlier one states, the definition must state,
+                    // or adopt.
+                    let special = |m: ParamMode| matches!(m, ParamMode::Out | ParamMode::Consumed);
+                    // Whether `a` states what `b` does at each place, unless
+                    // `or_none` and one of them states nothing there.
+                    let extends = |a: &FnDecl, b: &FnDecl, at: Option<usize>, or_none: bool| {
+                        let a_ty = stated(a, at);
+                        let b_ty = stated(b, at);
+                        let types = match (a_ty, b_ty) {
+                            (_, None) => true,
+                            (None, Some(_)) => or_none,
+                            (Some(a), Some(b)) => annotations_extend(&a.1, &b.1),
+                        };
+                        let mode = |d: &FnDecl| {
+                            at.and_then(|i| Some(d.args.get(i)?.mode))
+                                .filter(|m| special(*m))
+                        };
+                        types
+                            && match (mode(a), mode(b)) {
+                                (_, None) => true,
+                                (None, Some(_)) => or_none,
+                                (a, b) => a == b,
+                            }
+                    };
+                    let later: &[FnDecl] =
+                        adopted.get(&fn_decl.name.val).map_or(&[], |d| d.as_slice());
+                    let mut places =
+                        std::iter::once(None).chain((0..defn.decl.args.len()).map(Some));
+                    if places.any(|at| {
+                        later.iter().any(|d| !extends(d, &defn.decl, at, true))
+                            || !(fn_decl.adopts_signature
+                                || extends(&defn.decl, fn_decl, at, false)
+                                || later.iter().any(|d| extends(d, fn_decl, at, false)))
+                    }) {
+                        report(
+                            diags,
+                            format!(
+                                "declaration and definition of {} have differing specifications",
+                                fn_decl.name.val
+                            ),
+                            &fn_decl.name.loc,
+                        );
+                        continue;
+                    }
                     if let Some(adopted) = adopted.get(&fn_decl.name.val) {
                         // At each parameter (`None`: the result), the type
                         // that declarations lend, in the definition's names.
-                        // Each also with its typedefs expanded, which is what
-                        // decides whether it carries anything there.
                         let lent = |at: Option<usize>| -> Vec<(Type, Type)> {
-                            adopted
-                                .iter()
-                                .filter_map(|d| {
-                                    let ty = match at {
-                                        Some(i) => &d.args.get(i)?.ty,
-                                        None => &d.ret_type,
-                                    };
-                                    let renames = param_renames(d, &defn.decl);
-                                    let mut ty = (**ty).clone();
-                                    rename_type_in_place(&mut ty, &renames);
-                                    let expanded = normalize_type(
-                                        &Rc::new(ty.clone()),
-                                        &typedefs,
-                                        &mut HashSet::new(),
-                                    );
-                                    let mut kinds = Vec::new();
-                                    pointer_kinds(&expanded, &mut kinds);
-                                    (has_type_annotation(&expanded)
-                                        || kinds.iter().any(|k| *k != PointerKind::Unknown))
-                                    .then(|| (ty, (*expanded).clone()))
-                                })
-                                .collect()
-                        };
-                        let same = |a: &Type, b: &Type| {
-                            let (mut x, mut y) = (Vec::new(), Vec::new());
-                            pointer_kinds(a, &mut x);
-                            pointer_kinds(b, &mut y);
-                            annotations_agree(a, b) && x == y
+                            adopted.iter().filter_map(|d| stated(d, at)).collect()
                         };
                         let adopt = |at: Option<usize>, own: &Rc<Type>| {
                             let lent = lent(at);
