@@ -1,0 +1,5 @@
+# Expected translation diagnostic substrings
+`Func_variable_index`: its body is not translated: a write at a variable index of array field `a`, in an object that holds no value yet; write its elements at constant indices, or give the whole object a value first
+`Func_other_element`: its body is not translated: an access to array field `a` while only some fields of its element 0 have been written; write the others first
+`Func_unwritten`: its body is not translated: a read of element 1 of array field `a`, which has not been written
+`Func_union_member`: its body is not translated: a write to part of an element of array field `v`, which holds no value yet; store the whole element first
