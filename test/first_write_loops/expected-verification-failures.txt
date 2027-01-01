@@ -1,0 +1,7 @@
+FuncImpl_poll_for_zero_bad
+FuncImpl_poll_expr_zero_bad
+FuncImpl_retry_continue_zero_bad
+FuncImpl_retry_two_bad
+FuncImpl_poll_nested_zero_bad
+FuncImpl_retry_out_zero_bad
+FuncImpl_poll_loop_ens_bad

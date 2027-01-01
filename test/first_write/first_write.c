@@ -112,7 +112,7 @@ int float_scratch(void)
     return 0;
 }
 
-/* A loop contract or ownership clause keeps the loop as it was. */
+/* Only a loop `_requires` or an ownership clause keeps the loop as it was. */
 int with_ensures(int n)
     _requires(n >= 0)
     _ensures(return == n || return == -1)
