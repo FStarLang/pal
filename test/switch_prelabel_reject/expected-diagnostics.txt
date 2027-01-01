@@ -1,0 +1,27 @@
+# Expected translation diagnostic substrings
+switch_prelabel_reject.c:30: the initializer of `t` never runs: the `switch` jumps past it
+switch_prelabel_reject.c:23: `Func_prelabel_bad`: its body is not translated
+switch_prelabel_reject.c:44: the initializer of `k` never runs
+switch_prelabel_reject.c:57: the initializer of `b` never runs
+switch_prelabel_reject.c:71: the initializer of `p` never runs
+switch_prelabel_reject.c:72: the initializer of `arr` never runs
+switch_prelabel_reject.c:86: the initializer of `t` never runs
+switch_prelabel_reject.c:100: the initializer of `n` never runs
+prelabel.h:16: the initializer of `one` never runs
+switch_prelabel_reject.c:114: a statement before the first label of a `switch` never runs
+switch_prelabel_reject.c:108: `Func_assign`: its body is not translated
+switch_prelabel_reject.c:127: a statement before the first label of a `switch` never runs
+switch_prelabel_reject.c:140: a statement before the first label of a `switch` never runs
+switch_prelabel_reject.c:154: a label before the first top-level `case` or `default` of a `switch` is not supported
+switch_prelabel_reject.c:167: a statement before the first label of a `switch` never runs
+switch_prelabel_reject.c:181: a statement before the first label of a `switch` never runs
+switch_prelabel_reject.c:196: the initializer of `t` never runs
+switch_prelabel_reject.c:216: a statement before the first label of a `switch` never runs
+switch_prelabel_reject.c:230: a label before the first top-level `case` or `default` of a `switch` is not supported
+switch_prelabel_reject.c:224: `Func_case_in_block`: its body is not translated
+switch_prelabel_reject.c:237: `Func_read_first`: its body is not translated: `t` is read before it is written
+switch_prelabel_reject.c:264: the declaration of `a`, of variably modified type, never runs: the `switch` jumps past it
+switch_prelabel_reject.c:277: a label before the first top-level `case` or `default` of a `switch` is not supported
+switch_prelabel_reject.c:291: a label before the first top-level `case` or `default` of a `switch` is not supported
+prelabel.h:30: a label before the first top-level `case` or `default` of a `switch` is not supported
+switch_prelabel_reject.c:311: a statement before the first label of a `switch` never runs
