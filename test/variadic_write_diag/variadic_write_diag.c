@@ -32,3 +32,25 @@ void body(void) { int32_t a = 1; reads_them(1, &a); }
 void count(void) { int a = 1; printf("%d%n", 3, &a); }
 void long_count(void) { long a = 1; dprintf(1, "%%%-5ln", &a); }
 void unknown_format(const _array char *f) { int a = 1; logf_(f, &a); }
+
+// Pointers to `const` that lead to memory the callee may write (#725).
+struct list { const struct list *next; int32_t *p; };
+void on_const_behind(int32_t n, ...);
+void on_const_local(int32_t n, ...);
+void on_const_struct(int32_t n, ...);
+void on_list(int32_t n, ...);
+void on_const_array(int32_t n, ...);
+void on_cast(int32_t n, ...);
+void on_integer(int32_t n, ...);
+void on_integer_local(int32_t n, ...);
+void on_const_void_local(int32_t n, ...);
+
+void const_behind(void) { int32_t a = 1; int32_t *p = &a; int32_t *const *pp = &p; on_const_behind(1, pp); _assert(a == 1); }
+void const_local(void) { int32_t a = 1; int32_t *const p = &a; on_const_local(1, &p); _assert(a == 1); }
+void const_struct(void) { int32_t a = 1; struct pointer x; x.p = &a; const struct pointer *q = &x; on_const_struct(1, q); _assert(a == 1); }
+void list(const struct list *l) { on_list(1, l); }
+void const_array(int32_t *const (*q)[2]) { on_const_array(1, q); }
+void hidden_by_cast(void) { int32_t a = 1; int32_t *p = &a; on_cast(1, (const void *)&p); _assert(a == 1); }
+void integer(void) { int32_t a = 1; on_integer(1, (uintptr_t)&a); _assert(a == 1); }
+void integer_local(void) { int32_t a = 1; uintptr_t x; x = (uintptr_t)&a; on_integer_local(1, x + 0); _assert(a == 1); }
+void const_void_local(void) { int32_t a = 1; int32_t *p = &a; const void *q = &p; on_const_void_local(1, q); _assert(a == 1); }

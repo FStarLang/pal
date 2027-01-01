@@ -2064,19 +2064,97 @@ public:
     return astCtx->getTypeSizeInChars(arr->getElementType()).getQuantity();
   }
 
-  // Whether a value of this type gives its receiver memory it may write.
-  bool carriesWritablePointer(QualType ty) {
+  // Whether a value of this type gives its receiver memory it may write,
+  // directly or through other pointers. `seen` ends the recursion at a record
+  // that points to itself.
+  bool carriesWritablePointer(QualType ty, std::set<const RecordDecl *> &seen) {
     if (auto *ptr = ty->getAs<PointerType>()) {
       auto to = ptr->getPointeeType();
-      return !to.isConstQualified() && !to->isFunctionType();
+      if (to->isFunctionType())
+        return false;
+      return !to.isConstQualified() || carriesWritablePointer(to, seen);
     }
     if (auto *arr = astCtx->getAsArrayType(ty))
-      return carriesWritablePointer(arr->getElementType());
-    if (auto *rec = ty->getAsRecordDecl())
+      return carriesWritablePointer(arr->getElementType(), seen);
+    auto *rec = ty->getAsRecordDecl();
+    rec = rec ? rec->getDefinition() : nullptr;
+    if (rec && seen.insert(rec).second)
       for (auto *f : rec->fields())
-        if (carriesWritablePointer(f->getType()))
+        if (carriesWritablePointer(f->getType(), seen))
           return true;
     return false;
+  }
+
+  bool carriesWritablePointer(QualType ty) {
+    std::set<const RecordDecl *> seen;
+    return carriesWritablePointer(ty, seen);
+  }
+
+  // The values that initialise `var` or are assigned to it in `s`.
+  static void storedValues(Stmt *s, VarDecl *var, std::vector<Expr *> &out) {
+    if (!s)
+      return;
+    if (auto *bin = dyn_cast<BinaryOperator>(s); bin && bin->isAssignmentOp())
+      if (auto *ref = dyn_cast<DeclRefExpr>(bin->getLHS()->IgnoreParens());
+          ref && ref->getDecl() == var)
+        out.push_back(bin->getRHS());
+    for (auto *child : s->children())
+      storedValues(child, var, out);
+  }
+
+  // Whether the value of `e` gives its receiver memory it may write. A cast of
+  // a pointer to one to `const` promises that the object itself is not written
+  // (`promised`), but hides no pointer stored in it, and a cast to an integer
+  // hides nothing. Variables are followed to what the function stores in them.
+  bool givesWritablePointer(Expr *e, bool promised, std::set<VarDecl *> &seen) {
+    if (isa<clang::StringLiteral>(e->IgnoreParenImpCasts()) ||
+        e->IgnoreParenCasts()->isNullPointerConstant(
+            *astCtx, Expr::NPC_ValueDependentIsNotNull))
+      return false;
+    auto ty = e->getType();
+    auto *ptr = ty->getAs<PointerType>();
+    if (carriesWritablePointer(ptr && promised ? ptr->getPointeeType() : ty))
+      return true;
+    if (ty->isBooleanType())
+      return false;
+    promised |= ptr != nullptr;
+    e = e->IgnoreParens();
+    auto gives = [&](Expr *sub) {
+      return givesWritablePointer(sub, promised, seen);
+    };
+    if (auto *cast = dyn_cast<CastExpr>(e))
+      return cast->getCastKind() != CK_ArrayToPointerDecay &&
+             gives(cast->getSubExpr());
+    if (auto *cond = dyn_cast<AbstractConditionalOperator>(e))
+      return gives(cond->getTrueExpr()) || gives(cond->getFalseExpr());
+    if (auto *un = dyn_cast<UnaryOperator>(e))
+      return un->isArithmeticOp() && un->getOpcode() != UO_LNot &&
+             gives(un->getSubExpr());
+    if (auto *bin = dyn_cast<BinaryOperator>(e)) {
+      if (bin->getOpcode() == BO_Comma || bin->isAssignmentOp())
+        return gives(bin->getRHS());
+      // A distance between pointers is no address.
+      if (bin->isComparisonOp() || bin->isLogicalOp() ||
+          (bin->getOpcode() == BO_Sub &&
+           bin->getRHS()->getType()->isPointerType()))
+        return false;
+      return gives(bin->getLHS()) || gives(bin->getRHS());
+    }
+    auto *ref = dyn_cast<DeclRefExpr>(e);
+    auto *var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+    auto *fn = var ? dyn_cast<FunctionDecl>(var->getDeclContext()) : nullptr;
+    if (!fn || !ty->isScalarType() || !seen.insert(var).second)
+      return false;
+    std::vector<Expr *> values;
+    if (auto *init = var->getInit())
+      values.push_back(init);
+    storedValues(fn->getBody(), var, values);
+    return llvm::any_of(values, gives);
+  }
+
+  bool givesWritablePointer(Expr *e) {
+    std::set<VarDecl *> seen;
+    return givesWritablePointer(e, false, seen);
   }
 
   static bool readsVariadicArguments(Stmt const *s) {
@@ -3322,19 +3400,16 @@ public:
         for (unsigned i = 0; i < c->getNumArgs(); ++i) {
           auto *arg = c->getArg(i);
           if (fd->isVariadic() && i >= fd->getNumParams()) {
-            if (carriesWritablePointer(arg->getType()) &&
-                !arg->isNullPointerConstant(
-                    *astCtx, Expr::NPC_ValueDependentIsNotNull) &&
-                !isa<clang::StringLiteral>(arg->IgnoreParenImpCasts()) &&
-                mayWriteVariadic(fd, c)) {
+            if (givesWritablePointer(arg) && mayWriteVariadic(fd, c)) {
               auto name = fd->getNameAsString();
               reportUnsupported(
                   arg->getSourceRange(), getRange(arg->getSourceRange()),
                   "a variadic argument through which `",
                   name + "` may write, since `" + name +
                       "` has no contract; give it one (`_ensures(true)` if it "
-                      "writes nothing the caller can see), or cast the "
-                      "argument to a pointer to `const`");
+                      "writes nothing the caller can see), or pass a "
+                      "pointer to `const` that leads to no pointer to "
+                      "non-`const`");
               continue;
             }
             if (!canOmitVariadicArgument(arg) && !hoistedVarargs.count(arg)) {

@@ -6727,7 +6727,8 @@ Limitations:
     these. `_pure` on a variadic function is refused (#666): with the
     arguments dropped, calls that differ only in them would be equal.
     A dropped pointer to non-`const` storage is refused if the callee may
-    write through it (#708), since the caller would keep the old value. As
+    write through it (#708), since the caller would keep the old value. So is
+    one to `const` storage that leads to non-`const` storage (#725). As
     for a `void *` (item 117), a contract settles it; so does a body with no
     `va_start`, or a literal `printf` format with no `%n`. The `printf`
     family is known by name, since the frontend runs with `-fno-builtin` and
