@@ -1,0 +1,6 @@
+# Expected translation diagnostic substrings
+annotation_place_diag.c:6: annotations on a union declaration are not supported; write them on a typedef of it
+annotation_place_diag.c:7: annotations on a union declaration are not supported; write them on a typedef of it
+annotation_place_diag.c:8: annotations on an enum declaration are not supported; write them on a typedef of it
+annotation_place_diag.c:12: `direct` is declared through `spec`, whose annotations would be dropped; write them on the declaration of the function
+annotation_place_diag.c:13: `chained` is declared through `spec`, whose annotations would be dropped; write them on the declaration of the function
