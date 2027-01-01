@@ -49,6 +49,14 @@ native-check:
 	$(OBJ_DIR)/native-check
 endif
 
+# The `// file.c:line` comments of the generated F*: see check-location-comments.py.
+ifneq ($(wildcard expected-location-comments.txt),)
+.PHONY: location-comments
+all: location-comments
+location-comments: verify
+	python3 ../check-location-comments.py "$(abspath $(C2PULSE))" "$(abspath $(FSTAR_RUN)) --include $(abspath $(PULSE_CACHE))" "$(OUT_DIR)" "$(CACHE_DIR)"
+endif
+
 ifneq ($(wildcard reverse-order),)
 .PHONY: linkage-controls
 all: linkage-controls

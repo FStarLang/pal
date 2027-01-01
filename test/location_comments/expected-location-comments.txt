@@ -1,0 +1,56 @@
+# Checked by ../check-location-comments.py after `verify`. A line
+#   <Module> <file>:<line>...
+# gives, for each error F* fails <Module> with, the `// file:line` comment
+# nearest at or above the line F* reports it at; a line
+#   <Module> <file>:<line> at[#k] <text>
+# gives the one nearest at or above the (k-th) line of <Module> that is <text>.
+
+# An `if` without `else` fails on the path that skips it at `} else {`: the
+# `if`, also an `else if`, and one nested in an arm or a case.
+Func_no_else_bad location_comments.c:13
+Func_no_else_last_bad location_comments.c:26
+Func_else_if_bad location_comments.c:38
+Func_nested_in_else_bad location_comments.c:53
+Func_nested_in_then_bad location_comments.c:68
+Func_in_case_bad location_comments.c:86
+
+# An arm fails at its own last statement, an empty `then` at the `if`'s clause.
+Func_then_bad location_comments.c:104
+Func_else_arm_bad location_comments.c:118
+Func_then_arm_bad location_comments.c:130
+Func_empty_then_bad location_comments.c:142
+Func_else_if_arm_bad location_comments.c:158
+
+# A switch's case, and the default it leaves out.
+Func_case_bad location_comments.c:176
+Func_no_default_bad location_comments.c:189
+
+# Loops ending in an `if` without `else`, and a do-while.
+FuncImpl_loop_if_bad location_comments.c:208
+FuncImpl_loop_if_then_bad location_comments.c:228
+FuncImpl_do_while_bad location_comments.c:238 location_comments.c:238
+
+# A label's `_ensures`.
+Func_label_bad location_comments.c:260
+
+# A body with no code, whichever clause fails: the function. A body with a
+# statement ends at it.
+Func_empty_bad location_comments.c:268
+Func_empty_first_bad location_comments.c:276
+Func_empty_second_bad location_comments.c:283
+Func_empty_macro_bad location_comments.c:290
+Func_return_first_bad location_comments.c:296
+Func_one_line_bad location_comments.c:304
+Func_ghost_only_bad location_comments.c:311
+
+# A header found through the relative `-I include`.
+Func_header_bad include/location_comments.h:7
+
+# Code that verifies.
+Func_empty_plain location_comments.c:314 at {
+Func_empty_requires location_comments.c:318 at {
+FuncImpl_passing location_comments.c:324 at {
+FuncImpl_passing location_comments.c:328 at } else {
+FuncImpl_passing location_comments.c:333 at };
+FuncImpl_passing location_comments.c:339 at#2 };
+Func_uses_header location_comments.c:347 at }
