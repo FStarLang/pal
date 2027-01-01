@@ -1,0 +1,20 @@
+# Expected translation diagnostic substrings
+`Func_post_increment`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_pre_decrement`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_inside_expression`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_add_assign`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_sub_assign`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_null`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_other_pointer`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_in_loop`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_in_if_arm`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_in_switch_case`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_in_and_operand`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_before_goto_label`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_by_callee`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_alias_moved`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `c`
+`Func_field_moved`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `h.buf`
+`Func_parameter_moved`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_test_after_change`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_two_names`: its body is not translated: a `free` of `b`, which does not hold a checked block
+`Func_read_after_move`: its body is not translated: a dereference of local `b`, whose target the contract does not grant

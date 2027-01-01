@@ -1161,6 +1161,13 @@ let elem_bytes_zeroed (esize: nat) (n: nat) (i: nat)
   = elem_fits esize n i;
     Seq.lemma_eq_elim (elem_bytes esize (zeroed (esize * n)) i) (zeroed esize)
 
+(* So a zeroed array field holds `n` copies of its element's zero. *)
+let array_repr_zeroed (#t: Type0) (t_repr: t -> bytes -> prop) (esize: nat) (n: nat) (z: t)
+  : Lemma (requires t_repr z (zeroed esize))
+          (ensures  array_repr_o t_repr esize (Seq.create n z) (zeroed (esize * n)))
+  = Classical.forall_intro (Classical.move_requires (elem_bytes_zeroed esize n));
+    array_repr_o_eq t_repr esize (Seq.create n z) (zeroed (esize * n))
+
 (* Claim `esize * n` zeroed bytes as an array of *initialised* elements.
    `calloc` differs from `malloc` in exactly this: the storage arrives holding
    a value, so the caller is handed `Some z` rather than `None` and may read
