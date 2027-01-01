@@ -27049,6 +27049,9 @@ impl<'a> Body<'a> {
                 let was = std::mem::replace(&mut self.keep_reads, true);
                 let t = self.inline_pulse(code);
                 self.keep_reads = was;
+                // As after a statement's step: an object a later step names is
+                // named where that step runs, not by the name this one gave it.
+                self.ghost_named.clear();
                 let hint = flatten_fragment(t?.trim())?;
                 if hint.starts_with("pal_next_if ") {
                     return Err(
