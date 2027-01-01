@@ -1,0 +1,10 @@
+Int32.v var_v == 1 /\ Int32.v var_a == 0 ==> Int32.v _joined
+Int32.v var_v == 2 /\ Int32.v var_a == 0 ==> Int32.v _joined
+Int32.v var_v == 2 /\ Int32.v var_a == 1 ==> Int32.v _joined
+Int32.v var_v == 1 /\ Int32.v var_a == 0 ==> 1 == 21 \/ 1 == 23
+== 12 \/ Int32.v _joined
+== 2 \/ Int32.v _joined
+0 <= Int32.v -1l
+Int32.v var_v == 1 /\ ~(Int32.v var_a == 0) /\ Int32.v var_b == 0 ==>
+Int32.v var_v == 2 /\ ~(Int32.v var_a == 0) /\ ~(Int32.v var_b == 0) ==>
+Int32.v var_v == 1 /\ ~(Int32.v var_a == 1) /\ ~(Int32.v var_a == 2) ==>

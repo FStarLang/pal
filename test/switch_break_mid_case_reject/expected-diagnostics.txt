@@ -1,0 +1,13 @@
+# Expected translation diagnostic substrings
+unsupported `break` out of a `switch` in a statement expression whose value is used
+unsupported `break` out of a `switch` in the left operand of a comma
+unsupported `break` out of a `switch` in a `for` initializer
+`Func_in_initializer`: its body is not translated
+`Func_in_comma`: its body is not translated
+`Func_in_for_init`: its body is not translated
+`Func_in_for_decl`: its body is not translated
+`u` is read before it is written
+`Func_read_uninit`: its body is not translated
+`Func_other_case`: its body is not translated: `t` is not in scope
+`Func_self_init`: its body is not translated: `t` is read before it is written
+`Func_self_init_fold`: its body is not translated: `t` is read before it is written

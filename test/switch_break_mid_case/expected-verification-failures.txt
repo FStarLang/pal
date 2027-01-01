@@ -1,0 +1,15 @@
+Func_arms_neither_bad
+Func_arms_on_bad
+Func_block_case_bad
+Func_block_same_name_bad
+Func_dowhile_same_name_bad
+Func_goto_past_bad
+FuncImpl_loop_counter_bad
+FuncImpl_scoped_bad
+Func_in_block_bad
+Func_in_if_bad
+Func_in_if_two_bad
+Func_leaves_bad
+Func_stmt_expr_same_name_bad
+Func_with_ensures_bad
+Func_with_ensures_nested_bad
