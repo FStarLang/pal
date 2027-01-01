@@ -41,6 +41,8 @@ use std::rc::Rc;
 
 use crate::ir::*;
 
+mod exposed;
+
 /// C code names its scalars through typedefs (`uint32_t`, `my_len_t`, ...), so
 /// without unfolding them almost nothing in the test suite would be
 /// translatable. Struct and union typedefs are left folded; they are milestone
@@ -3579,26 +3581,53 @@ fn is_void_ptr(tds: &Typedefs, ty: &Type) -> bool {
     }
 }
 
-/// Whether a function whose contract is `assumed` may write memory through
-/// this parameter that its specification does not mention. A `void *` that is
-/// not to `const` lets the callee write what it points at, but there is no
-/// object type to state ownership at, so the generated contract says nothing
-/// about it. Assuming that memory unchanged would be unsound.
-fn writes_unknown(tds: &Typedefs, arg: &FnArg) -> bool {
-    arg.mode != ParamMode::Const
-        && matches!(&peel(tds, &arg.ty).val, TypeT::Pointer(to, _)
-            if matches!(tds.resolve(to).val, TypeT::Void))
+/// Why a call is refused when the callee's contract is only assumed and it
+/// may write memory through this parameter that no specification mentions. A
+/// `void *` that is not to `const` (see `FnArg::leads_to_void`) lets it write
+/// what that points at, but there is no object type to state ownership at.
+/// Assuming that memory unchanged would be unsound.
+fn unknown_write_call(tds: &Typedefs, name: &Ident, param: &str, ty: &Type) -> String {
+    let (through, or) = if is_void_ptr(tds, peel(tds, ty)) {
+        (
+            "its `void *` parameter",
+            ", or make the parameter `const void *`",
+        )
+    } else {
+        ("a `void *` reached from its parameter", "")
+    };
+    format!(
+        "a call to `{}`, which has no contract and may write through {} `{}`; \
+         give `{}` a contract saying what it writes (`_ensures(true)` if nothing the caller can \
+         see){}{}",
+        name.val,
+        through,
+        param,
+        name.val,
+        or,
+        loc_tag(name)
+    )
 }
 
-/// Why a call to such a function is refused, and what to do about it.
-fn unknown_write_call(name: &Ident, param: &str) -> String {
+/// Why a call is refused that passes on the address of an object in a form
+/// that says nothing of the object; see `exposed`.
+fn hidden_address_call(name: &Ident, param: &str, assumed: bool) -> String {
+    let (who, whom) = if assumed {
+        ("has no contract and", "it")
+    } else {
+        (
+            "passes it to a function that has no contract and",
+            "that function",
+        )
+    };
     format!(
-        "a call to `{}`, which has no contract and may write through its `void *` parameter `{}`; \
-         give `{}` a contract saying what it writes (`_ensures(true)` if nothing the caller can \
-         see), or make the parameter `const void *`{}",
+        "a call to `{}` with the address of an object in `{}`, as an integer or a pointer to \
+         `void` or an incomplete type; `{}` {} may write the object, so give {} a contract \
+         saying what it writes (`_ensures(true)` if nothing the caller can see){}",
         name.val,
         param,
         name.val,
+        who,
+        whom,
         loc_tag(name)
     )
 }
@@ -7690,6 +7719,7 @@ fn emit_fn(
                     mode: ParamMode::Regular,
                     cursor_from: None,
                     c_mutable: false,
+                    leads_to_void: false,
                 },
                 true,
             ));
@@ -7709,8 +7739,11 @@ fn emit_fn(
         // Callers are refused by `unknown_write_call` with a diagnostic. This
         // makes the declaration itself harmless wherever else it is used, such
         // as through a function pointer.
-        if assumed && writes_unknown(tds, arg) {
-            req.push(format!("pure ({} == null)", pname));
+        if assumed && arg.leads_to_void {
+            req.push(match &peel(tds, &arg.ty).val {
+                TypeT::Pointer(..) => format!("pure ({} == null)", pname),
+                _ => "pure False".to_string(),
+            });
         }
         // A `_cursor_from` seed is where the cursor starts, and what it
         // points at is the cursor's array: it owns nothing of its own.
@@ -16415,6 +16448,8 @@ struct Touched {
     /// The arguments of direct calls, with the callee and the position. An
     /// array passed by decay has no `&` to make it `written`.
     passed: Vec<(Rc<Ident>, usize, Rc<Expr>)>,
+    /// Every value stored, with the place it is stored in.
+    stores: Vec<(Rc<Expr>, Rc<Expr>)>,
     /// The arguments of calls through a function pointer.
     passed_indirect: Vec<Rc<Expr>>,
     /// Whether the body calls through a function pointer.
@@ -16798,6 +16833,7 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
             touch_expr(y, t);
         }
         ExprT::AssignExpr(x, y) => {
+            t.stores.push((x.clone(), y.clone()));
             touch_write(x, t);
             touch_expr(x, t);
             touch_expr(y, t);
@@ -17253,6 +17289,8 @@ fn touch_stmts(ss: &Stmts, t: &mut Touched) {
             StmtT::Call(e) | StmtT::Assert(e) | StmtT::Return(Some(e)) => touch_expr(e, t),
             StmtT::Let(x, _, e) => {
                 t.declared.insert(x.val.to_string());
+                let to = ExprT::Var(x.clone()).with_loc(x.loc.clone());
+                t.stores.push((to, e.clone()));
                 touch_expr(e, t)
             }
             StmtT::DeclStackArray { name, size, .. } => {
@@ -17268,6 +17306,7 @@ fn touch_stmts(ss: &Stmts, t: &mut Touched) {
                 if lvalue_name(a).is_some_and(|n| t.aliases.contains_key(&n))
                     && matches!(&strip_vattr(b).val, ExprT::Ref(..)) => {}
             StmtT::Assign(a, b) => {
+                t.stores.push((a.clone(), b.clone()));
                 touch_write(a, t);
                 touch_expr(a, t);
                 touch_expr(b, t);
@@ -18046,6 +18085,12 @@ pub fn emit_palow(
         }
     }
 
+    // A body `--only-function` leaves out is checked in its own run, against
+    // the contract it would have here with the body.
+    let assumed = |d: &FnDecl| {
+        !tu.excluded_bodies.contains(&d.name.val) && d.requires.is_empty() && d.ensures.is_empty()
+    };
+    let given_away = exposed::given_away(&tds, &base, &tu.decls, assumed);
     let union_owns = union_own_params(tu, &tds);
     let mut callees: HashMap<String, Callee> = HashMap::new();
     let mut items: Vec<FnItem> = Vec::new();
@@ -18076,12 +18121,7 @@ pub fn emit_palow(
             .map(|g| globals[g].clone())
             .collect();
         let decay = decayed.contains(&*fndecl.name.val.to_string());
-        // A body `--only-function` leaves out is checked in its own run, against
-        // the contract it would have here with the body.
-        let assumed = defn.is_none()
-            && !tu.excluded_bodies.contains(&fndecl.name.val)
-            && fndecl.requires.is_empty()
-            && fndecl.ensures.is_empty();
+        let assumed = defn.is_none() && assumed(fndecl);
         // C's `const` on a pointer typedef (`const SP s`) leaves `*s` writable.
         let mut c_decl = fndecl.clone();
         for a in &mut c_decl.args {
@@ -18212,8 +18252,9 @@ pub fn emit_palow(
                 unknown_writes: fndecl
                     .args
                     .iter()
-                    .map(|a| assumed && writes_unknown(&tds, a))
+                    .map(|a| assumed && a.leads_to_void)
                     .collect(),
+                given_away: given_away[&*fndecl.name.val].clone(),
                 consts: fndecl
                     .args
                     .iter()
@@ -19480,8 +19521,11 @@ struct Callee {
     /// that its specification is only what its parameter types say.
     assumed: bool,
     /// Which parameters the callee may write through without its contract
-    /// saying so, by position; see `writes_unknown`.
+    /// saying so, by position; see `unknown_write_call`.
     unknown_writes: Vec<bool>,
+    /// Which parameters reach code of unknown effect, by position; see
+    /// `exposed::given_away`.
+    given_away: Vec<bool>,
     /// Which parameters are read-only, by position. A literal may be shared
     /// directly with these instead of copied to writable stack storage.
     consts: Vec<bool>,
@@ -19534,12 +19578,27 @@ struct Callee {
 }
 
 impl Callee {
-    /// The name of a parameter through which this call may write memory the
-    /// callee's contract does not mention. `NULL` points at none.
-    fn unknown_write(&self, args: &Exprs) -> Option<&str> {
-        let i = (0..args.len())
-            .find(|i| self.unknown_writes.get(*i) == Some(&true) && !is_zero(&args[*i]))?;
-        Some(&self.params[i])
+    /// Refuse a call that may write memory its contract does not mention.
+    /// `NULL` points at none.
+    fn refuse_unknown_write(
+        &self,
+        flow: &exposed::Flow,
+        name: &Ident,
+        args: &Exprs,
+    ) -> Result<(), String> {
+        for (i, e) in args.iter().enumerate() {
+            if is_zero(e) || i >= self.params.len() {
+                continue;
+            }
+            let (param, ty) = (&self.params[i], &self.arg_tys[i]);
+            if self.unknown_writes[i] {
+                return Err(unknown_write_call(flow.tds, name, param, ty));
+            }
+            if self.given_away[i] && flow.passed(e, ty, self.consts[i]).known {
+                return Err(hidden_address_call(name, param, self.assumed));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -19611,6 +19670,7 @@ struct Body<'a> {
     addressed_locals: HashSet<String>,
     /// The objects a pointer may stand for; see `Touched::escaped`.
     escaped: HashSet<String>,
+    flow: Rc<exposed::Flow<'a>>,
     env: Env,
     /// Functions emitted earlier in this module, by C name. A call to anything
     /// else -- a function defined further down the file, or one whose
@@ -27868,12 +27928,8 @@ impl<'a> Body<'a> {
                     return Err(format!("`{}` has no function-pointer wrapper", g));
                 }
                 let c = &self.callees[&g];
-                if let Some(p) = c.unknown_write(args) {
-                    return Err(unknown_write_call(
-                        &Rc::<IdentT>::from(&*g).with_loc(f.loc.clone()),
-                        p,
-                    ));
-                }
+                let name = Rc::<IdentT>::from(&*g).with_loc(f.loc.clone());
+                c.refuse_unknown_write(&self.flow, &name, args)?;
                 let (outs, nullables) = (c.outs.clone(), c.nullables.clone());
                 self.uses.insert(g.clone());
                 let mut vs = vec![String::new(); args.len()];
@@ -28246,9 +28302,7 @@ impl<'a> Body<'a> {
         if let Some(v) = self.copy_into_block(name, args)? {
             return Ok(v);
         }
-        if let Some(p) = c.unknown_write(args) {
-            return Err(unknown_write_call(name, p));
-        }
+        c.refuse_unknown_write(&self.flow, name, args)?;
         self.uses.insert(name.val.to_string());
         // Divergence is contagious: calling a function that may not terminate
         // makes this one a function that may not terminate.
@@ -40769,6 +40823,7 @@ fn emit_body(
             touch_stmts(&defn.body, &mut t);
             t.addressed
         },
+        flow: Rc::new(exposed::Flow::new(tds, env.clone(), defn)),
         env,
         callees,
         diverged: false,

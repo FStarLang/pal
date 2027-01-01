@@ -770,6 +770,7 @@ impl DeclBuilder {
             mode,
             cursor_from: None,
             c_mutable: false,
+            leads_to_void: false,
         })
     }
     fn arg_anon(&mut self, ty: Rc<Type>, mode: ParamMode) {
@@ -784,6 +785,7 @@ impl DeclBuilder {
             mode,
             cursor_from: None,
             c_mutable: false,
+            leads_to_void: false,
         })
     }
 
@@ -796,6 +798,12 @@ impl DeclBuilder {
     fn c_mutable(&mut self) {
         if let Some(a) = self.args.last_mut() {
             a.c_mutable = true;
+        }
+    }
+
+    fn leads_to_void(&mut self) {
+        if let Some(a) = self.args.last_mut() {
+            a.leads_to_void = true;
         }
     }
 

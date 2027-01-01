@@ -667,6 +667,9 @@ pub struct FnArg {
     /// C lets the callee write the pointee: no `const` on it, whatever the
     /// mode says (`const SP` for `typedef S *SP` is `S *const`).
     pub c_mutable: bool,
+    /// C lets the callee follow pointers from the argument to a `void *` that
+    /// is not to `const`. The IR drops the `const`s this depends on.
+    pub leads_to_void: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
