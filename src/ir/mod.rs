@@ -47,6 +47,14 @@ pub struct Location {
     pub range: Range,
 }
 
+impl Location {
+    pub fn contains(&self, other: &Location) -> bool {
+        self.file_name == other.file_name
+            && self.range.start <= other.range.start
+            && other.range.end <= self.range.end
+    }
+}
+
 impl Display for Location {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}:{:#?}", self.file_name, self.range)
@@ -949,9 +957,11 @@ pub struct TranslationUnit {
     pub little_endian: bool,
     /// `_Alignof(max_align_t)` on the target, in bytes.
     pub max_align: u64,
-    /// Functions whose body `--only-function` left out: it is checked in a
-    /// run of its own, against the contract its declaration gets there.
-    pub excluded_bodies: std::collections::BTreeSet<Rc<str>>,
+    /// Functions whose body `--only-function` left out, and where that body
+    /// is: it is checked in a run of its own, against the contract its
+    /// declaration gets there. A `_pure` one still has its definition here,
+    /// since only the body tells whether the function is a term.
+    pub excluded_bodies: std::collections::BTreeMap<Rc<str>, Location>,
     /// Whether a type in the unit has a non-default address space. Contracts
     /// do not see address spaces, so they refuse what depends on them.
     pub uses_address_spaces: bool,

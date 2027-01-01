@@ -401,6 +401,10 @@ pub fn prepare(units: &mut [(TranslationUnit, UnitSymbols)], diags: &mut Diagnos
         for decl in &mut tu.decls {
             renamer.decl(decl);
         }
+        tu.excluded_bodies = std::mem::take(&mut tu.excluded_bodies)
+            .into_iter()
+            .map(|(name, body)| (names.get(&name).cloned().unwrap_or(name), body))
+            .collect();
     }
     // Named type/Pulse definitions cannot safely be chosen by input order.
     // Equal copies from common headers are harmless; differing representations

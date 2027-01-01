@@ -51,10 +51,8 @@ pub struct Ctx<'a> {
     /// source.
     compilation_database: String,
     only_functions: HashSet<String>,
-    /// The bodies `--only-function` leaves out of the translation.
-    excluded_bodies: Vec<Location>,
-    /// The declaration translated next is that of a body just excluded.
-    body_excluded: bool,
+    /// The body `--only-function` leaves out of the declaration added next.
+    excluded_body: Option<Location>,
     interned_strs: HashSet<Rc<str>>,
     translation_unit: TranslationUnit,
     diagnostics: Diagnostics,
@@ -84,8 +82,7 @@ impl<'a> Ctx<'a> {
             defines,
             compilation_database,
             only_functions,
-            excluded_bodies: Vec::new(),
-            body_excluded: false,
+            excluded_body: None,
             interned_strs: HashSet::new(),
             translation_unit: TranslationUnit {
                 main_file_names: vec![main_file_name],
@@ -136,8 +133,7 @@ impl<'a> Ctx<'a> {
     /// `--only-function` translates only the declaration of `name`, defined at
     /// `decl` with its body at `body`.
     fn exclude_function_body(&mut self, decl: Rc<SourceInfo>, body: Rc<SourceInfo>, name: &str) {
-        self.excluded_bodies.push(body.location().clone());
-        self.body_excluded = true;
+        self.excluded_body = Some(body.location().clone());
         self.report_diag(
             decl,
             false,
@@ -316,12 +312,16 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn add_fn_decl(&mut self, builder: DeclBuilder) {
-        if std::mem::take(&mut self.body_excluded) {
+    fn note_excluded_body(&mut self, name: &Ident) {
+        if let Some(body) = self.excluded_body.take() {
             self.translation_unit
                 .excluded_bodies
-                .insert(builder.name.val.clone());
+                .insert(name.val.clone(), body);
         }
+    }
+
+    fn add_fn_decl(&mut self, builder: DeclBuilder) {
+        self.note_excluded_body(&builder.name);
         self.translation_unit.decls.push(Ast {
             loc: builder.loc,
             val: DeclT::FnDecl(FnDecl {
@@ -341,6 +341,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn add_fn_defn(&mut self, builder: DeclBuilder, body: Vec<Rc<Stmt>>) {
+        self.note_excluded_body(&builder.name);
         self.translation_unit.decls.push(Ast {
             loc: builder.loc,
             val: DeclT::FnDefn(FnDefn {
@@ -1391,20 +1392,5 @@ pub fn parse_file(
     );
     ctx.symbols.identity = identity.clone();
     generated::parse_file(&mut ctx);
-    // An error clang reports inside a body that is not translated cannot make
-    // the translation wrong, so it is reported as a warning. An error in the
-    // function's signature still fails: the declaration is translated.
-    for diag in &mut ctx.diagnostics.diags {
-        if diag.level == DiagnosticLevel::Error
-            && ctx.excluded_bodies.iter().any(|body| {
-                body.file_name == diag.loc.file_name
-                    && body.range.start <= diag.loc.range.start
-                    && diag.loc.range.end <= body.range.end
-            })
-        {
-            diag.level = DiagnosticLevel::Warning;
-            diag.msg = format!("in a body --only-function excludes: {}", diag.msg);
-        }
-    }
     (ctx.translation_unit, ctx.diagnostics, ctx.symbols)
 }

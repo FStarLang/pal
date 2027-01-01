@@ -5616,8 +5616,16 @@ public:
       // Regular function decl. `hasBody` would also hold for a redeclaration
       // after the definition.
       auto builder = fnSignature(FD, getDeclName(FD), !admit);
-      if (FD->doesThisDeclarationHaveABody() && !admit &&
-          ctx.selects_function_body(toStr(FD->getName()))) {
+      bool hasBody = FD->doesThisDeclarationHaveABody() && !admit;
+      bool excluded =
+          hasBody && !ctx.selects_function_body(toStr(FD->getName()));
+      auto exclude = [&] {
+        ctx.exclude_function_body(getRange(FD->getSourceRange()),
+                                  getRange(FD->getBody()->getSourceRange()),
+                                  toStr(FD->getName()));
+      };
+      // An excluded body still decides whether a `_pure` function is a term.
+      if (hasBody && (!excluded || hasAnnotation(FD, "pal-pure"))) {
         auto &sm = astCtx->getSourceManager();
         bool outer = inSystemBody;
         inSystemBody =
@@ -5636,13 +5644,12 @@ public:
         trStmt(body, FD->getBody());
         currentFn = nullptr;
         inSystemBody = outer;
+        if (excluded)
+          exclude();
         return ctx.add_fn_defn(std::move(builder), std::move(body));
       } else {
-        if (FD->doesThisDeclarationHaveABody() && !admit) {
-          ctx.exclude_function_body(getRange(FD->getSourceRange()),
-                                    getRange(FD->getBody()->getSourceRange()),
-                                    toStr(FD->getName()));
-        }
+        if (excluded)
+          exclude();
         // A redeclaration after the definition: its annotated types, which
         // clang made include the definition's, are the function's.
         if (!FD->doesThisDeclarationHaveABody() && FD->hasBody())

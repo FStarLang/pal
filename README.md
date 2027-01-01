@@ -256,7 +256,9 @@ pal [OPTIONS] <FILES>...
 
 Without `--only-function`, all input function bodies are translated. With it,
 every selected name must have a definition; excluded bodies are reported as
-warnings and become external declarations, not verified implementations.
+warnings and become external declarations, not verified implementations. An
+excluded `_pure` function can be called in a specification only if it could be
+with its body translated.
 Selected bodies still undergo the normal strict translation checks. This lets
 a verification build check an actual dependency implementation with an
 annotation header supplied by `--include`, without copying its C body.
