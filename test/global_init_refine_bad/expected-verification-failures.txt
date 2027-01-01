@@ -1,0 +1,16 @@
+GlobalInit_bits
+GlobalInit_boxes
+GlobalInit_elems
+GlobalInit_field
+GlobalInit_fields
+GlobalInit_fieldses
+GlobalInit_internal
+GlobalInit_member
+GlobalInit_named
+GlobalInit_nested
+GlobalInit_redeclared
+GlobalInit_scalar
+GlobalInit_table
+GlobalInit_valued
+GlobalInit_whole
+GlobalInit_zeroed

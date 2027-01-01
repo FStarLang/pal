@@ -396,7 +396,7 @@ uint32_t get(struct small *p) _ensures(return < 5) { return p->n; }
 
 `T` is a single type name; `v == e` in `pred` spares the solver from having to find `v`. PAL reports an error where a contract holds a refined value but cannot state its `_refine_value`: on the elements of a flexible array member or of an owned buffer, on a member of an `_overlay` union, on a bit-field, on a typedef'd scalar that is the element of an `_array` parameter or the target of an owned pointer field, on an immutable global (except through a field, whose record type has it), and, when it states ownership, on a struct returned by value or in an `_array` (`test/refine_value_struct`, `test/refine_value_struct_bad`, `test/refine_value_struct_diag`).
 
-A refinement on part of a value holds wherever the whole does: on every element of an array field, on a union member while it is the active one, and on a mutable global in the contract of each function that owns it. PAL reports an error if it cannot state one there (`test/refine_parts`, `test/refine_parts_bad`, `test/refine_parts_diag`).
+A refinement on part of a value holds wherever the whole does: on every element of an array field, on a union member while it is the active one, and on a mutable global in the contract of each function that owns it. The global's initial value has to satisfy it, too (`test/global_init_refine`). PAL reports an error if it cannot state one there (`test/refine_parts`, `test/refine_parts_bad`, `test/refine_parts_diag`).
 
 **On a typedef** — the refinement fires for every use of the typedef.
 
@@ -724,9 +724,17 @@ Consequences worth knowing:
 
 - A function that omits `_live(g)` does not fail *silently*: the read or write
   fails to verify for want of the points-to, exactly as for a pointer parameter.
-- An initializer on a mutable global is ignored; what the storage holds is
+- No contract knows a mutable global's initial value; what the storage holds is
   whatever the supplied permission says it holds. State it in a `_requires` if
   a function depends on it.
+- The one thing checked of the initial value (the initializer, or zero without
+  one) is the `_refine`s of the global's type, which every contract that holds
+  the global states. The module `GlobalInit_g` proves them, and fails to verify
+  if they do not hold (`test/global_init_refine`,
+  `test/global_init_refine_bad`, `test/global_init_refine_diag`). A part of the
+  initializer PAL does not evaluate (a string's address, a `sizeof`) is taken
+  to be any value. A refinement that is ownership is not checked; like
+  `_live(g)`, it is assumed at the entrypoint.
 - `&g` *is* `addr_var_g`, so writing through a pointer to `g` while holding
   `_live(g)` works.
 

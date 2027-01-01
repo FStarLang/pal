@@ -8383,3 +8383,19 @@ Limitations:
     subscript, for an allocated block and an array parameter. It does so only
     if the access is at the element type: through a cast it is another access
     (`array_deref_add`, `array_deref_add_bad`).
+121. **A mutable global's initial value is checked against its type.** Every
+    contract that holds the global states the refinements of its type, and the
+    entrypoint assumes them, but nothing compared them with the initializer, so
+    `small g = 9;` gave `main` a false fact (#729). `emit_global_inits` emits a
+    module `GlobalInit_g` with the initial value as a term and a lemma that it
+    satisfies the clauses `emit_fn` states (`global_clauses` serves both). It is
+    a module of its own because a clause can call a `_let` or a `_pure`
+    function, which are emitted after the globals.
+
+    A scalar or pointer leaf with no constant term is a binder of the lemma. A
+    record is not, as its F\* type can assume the very refinement in question:
+    that is an error. An element at an unknown index of a long table is beyond
+    the indexing lemmas of `ConstSeq`, which walk the list one cons at a time
+    and stop after a dozen; `const_seq_cases` has the normalizer spell out the
+    cases instead (`global_init_refine`, `global_init_refine_bad`,
+    `global_init_refine_diag`).

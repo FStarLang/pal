@@ -6959,26 +6959,36 @@ fn struct_value_clauses(
         })
         .collect();
     for field in field_refines(tds, ty) {
-        let mut at = this.to_string();
-        for parent in &field.parents {
-            at = format!("({}).fld_{}", at, parent);
-        }
-        let siblings: Vec<(String, String, Rc<Type>)> = tds
-            .structs
-            .get(&field.container)
-            .into_iter()
-            .flat_map(|si| si.fields.iter())
-            .filter(|g| g.name != field.field)
-            .map(|g| {
-                let term = format!("(({}).fld_{})", at, g.name);
-                (g.name.clone(), term, g.ty.clone())
-            })
-            .collect();
-        let fthis = format!("({}).fld_{}", at, field.field);
-        let c = value_clause(tds, env, &field.ty, &fthis, &siblings, &field.clause);
+        let c = field_clause(tds, env, this, &field);
         out.push((field.clause, c));
     }
     out
+}
+
+/// The clause `field` of the struct value `this`.
+fn field_clause(
+    tds: &Typedefs,
+    env: &Env,
+    this: &str,
+    field: &FieldRefinement,
+) -> Result<String, String> {
+    let mut at = this.to_string();
+    for parent in &field.parents {
+        at = format!("({}).fld_{}", at, parent);
+    }
+    let siblings: Vec<(String, String, Rc<Type>)> = tds
+        .structs
+        .get(&field.container)
+        .into_iter()
+        .flat_map(|si| si.fields.iter())
+        .filter(|g| g.name != field.field)
+        .map(|g| {
+            let term = format!("(({}).fld_{})", at, g.name);
+            (g.name.clone(), term, g.ty.clone())
+        })
+        .collect();
+    let fthis = format!("({}).fld_{}", at, field.field);
+    value_clause(tds, env, &field.ty, &fthis, &siblings, &field.clause)
 }
 
 /// Whether a struct value of this type has a refinement `struct_value_clauses`
@@ -8595,40 +8605,15 @@ fn emit_fn(
         let gname = Rc::<str>::from(g.name.as_str()).with_loc(decl.name.loc.clone());
         if let Some(gv) = env.lookup_global_var(&gname) {
             let ty = &gv.ty;
-            let plain = is_plain(tds, ty) || is_plain_chain(ty);
-            let own = if plain {
-                refinements_above_plain(tds, ty)
-            } else {
-                field_refinements(tds, ty)
-            };
-            let mut ps = own.map(|r| tds.clauses_of(r)).unwrap_or_default();
-            if !plain {
-                if matches!(peel(tds, ty).val, TypeT::FixedArray(..)) {
-                    ps.extend(part_clauses(tds, ty, &this_at(&ty.loc), 0).unwrap_or_default());
-                }
-                ps.extend(struct_refines(ty));
-                for f in field_refines(tds, ty) {
-                    let si = tds.structs.get(&f.container);
-                    let fields = si.map_or(&[][..], |s| &s.fields);
-                    let clause = std::slice::from_ref(&f.clause);
-                    for clause in bare_clauses(tds, &f.ty, fields, clause) {
-                        let f = FieldRefinement {
-                            clause,
-                            ..f.clone()
-                        };
-                        refines_field.push((g.name.clone(), f, true));
-                    }
-                }
+            let (ps, fields) = global_clauses(tds, ty);
+            refines_field.extend(fields.into_iter().map(|f| (g.name.clone(), f, true)));
+            if !is_plain(tds, ty) && !is_plain_chain(ty) {
                 let whose = format!("global `{}`", g.name);
                 if let Some(why) = unstated_err(tds, ty, false, &whose) {
                     refine_err.get_or_insert(why);
                 }
             }
-            refines_struct.extend(
-                bare_clauses(tds, ty, &[], &ps)
-                    .into_iter()
-                    .map(|p| (g.name.clone(), ty.clone(), p)),
-            );
+            refines_struct.extend(ps.into_iter().map(|p| (g.name.clone(), ty.clone(), p)));
         }
     }
 
@@ -15852,11 +15837,30 @@ fn const_fn_ptr(g: &str) -> String {
 /// and aggregate literals built from those. Anything that would require
 /// evaluating C falls back to an abstract global value.
 fn const_expr(tds: &Typedefs, ty: &Type, e: &Expr) -> Option<String> {
+    const_expr_or(tds, ty, e, &|_| None)
+}
+
+/// `const_expr`, with `other` giving the term for a part that is not one.
+fn const_expr_or(
+    tds: &Typedefs,
+    ty: &Type,
+    e: &Expr,
+    other: &dyn Fn(&Type) -> Option<String>,
+) -> Option<String> {
+    const_part(tds, ty, e, other).or_else(|| other(ty))
+}
+
+fn const_part(
+    tds: &Typedefs,
+    ty: &Type,
+    e: &Expr,
+    other: &dyn Fn(&Type) -> Option<String>,
+) -> Option<String> {
     let target = peel(tds, ty);
     if matches!(target.val, TypeT::Pointer(..) | TypeT::FnPtr { .. }) {
         return match &strip_vattr(e).val {
             ExprT::IntLit(n, _) if **n == BigInt::ZERO => Some("null".to_string()),
-            ExprT::Cast(inner, _) => const_expr(tds, ty, inner),
+            ExprT::Cast(inner, _) => const_part(tds, ty, inner, other),
             ExprT::FnRef(g) => Some(const_fn_ptr(&g.val)),
             // `&g` is a closed term: a global's address is fixed for the whole run.
             ExprT::Ref(inner) => match &strip_vattr(inner).val {
@@ -15877,7 +15881,7 @@ fn const_expr(tds: &Typedefs, ty: &Type, e: &Expr) -> Option<String> {
             ExprT::IntLit(n, _) => {
                 Some(if **n == BigInt::ZERO { "false" } else { "true" }.to_string())
             }
-            ExprT::Cast(inner, _) => const_expr(tds, ty, inner),
+            ExprT::Cast(inner, _) => const_part(tds, ty, inner, other),
             _ => None,
         };
     }
@@ -15889,7 +15893,7 @@ fn const_expr(tds: &Typedefs, ty: &Type, e: &Expr) -> Option<String> {
             ExprT::IntLit(n, _) => int_literal(tds, &-(**n).clone(), ty).ok(),
             _ => None,
         },
-        ExprT::Cast(inner, _) => const_expr(tds, ty, inner),
+        ExprT::Cast(inner, _) => const_part(tds, ty, inner, other),
         ExprT::StructInit(n, inits) => {
             let TypeT::TypeRef(TypeRefKind::Struct(tn)) = &target.val else {
                 return None;
@@ -15905,17 +15909,20 @@ fn const_expr(tds: &Typedefs, ty: &Type, e: &Expr) -> Option<String> {
             // another name, so looking the designator up by name would miss
             // it, the unit would silently take its zero value, and `acquire`
             // would then assume that memory holds a value the program never
-            // wrote. Publishing nothing is always sound, so give up instead.
-            if inits
-                .iter()
-                .any(|(i, _)| !si.fields.iter().any(|f| *i.val == *f.name))
-            {
-                return None;
+            // wrote. Such a unit has no constant value here.
+            let mut units: HashSet<&str> = HashSet::new();
+            for (i, _) in inits {
+                if let Some((_, b)) = si.bitfields.iter().find(|(n, _)| *i.val == **n) {
+                    units.insert(&b.unit);
+                } else if !si.fields.iter().any(|f| *i.val == *f.name) {
+                    return None;
+                }
             }
             let mut vals = Vec::new();
             for f in &si.fields {
                 let v = match inits.iter().find(|(i, _)| *i.val == *f.name) {
-                    Some((_, x)) => const_expr(tds, &f.ty, x)?,
+                    Some((_, x)) => const_expr_or(tds, &f.ty, x, other)?,
+                    None if units.contains(&*f.name) => other(&f.ty)?,
                     None => zero_initializer(tds, &f.ty).ok()?,
                 };
                 vals.push(format!("fld_{} = {}", f.name, v));
@@ -15935,13 +15942,13 @@ fn const_expr(tds: &Typedefs, ty: &Type, e: &Expr) -> Option<String> {
                 .members
                 .iter()
                 .find(|f| *f.name == *member.val)?;
-            let value = const_expr(tds, &field.ty, init)?;
+            let value = const_expr_or(tds, &field.ty, init, other)?;
             Some(format!(
                 "(Union_{}.Union_{}_{} {})",
                 n.val, n.val, member.val, value
             ))
         }
-        ExprT::ArrayInit { .. } => const_array(tds, ty, e).map(|(_, _, v)| v),
+        ExprT::ArrayInit { .. } => const_array_or(tds, ty, e, other).map(|(_, _, v)| v),
         _ => None,
     }
 }
@@ -15972,6 +15979,15 @@ fn const_expr(tds: &Typedefs, ty: &Type, e: &Expr) -> Option<String> {
 /// instead of one subtyping step per element, which is what makes a large
 /// table affordable at all.
 fn const_array(tds: &Typedefs, ty: &Type, e: &Expr) -> Option<(String, u64, String)> {
+    const_array_or(tds, ty, e, &|_| None)
+}
+
+fn const_array_or(
+    tds: &Typedefs,
+    ty: &Type,
+    e: &Expr,
+    other: &dyn Fn(&Type) -> Option<String>,
+) -> Option<(String, u64, String)> {
     let TypeT::FixedArray(elem, n) = &peel(tds, ty).val else {
         return None;
     };
@@ -15984,13 +16000,19 @@ fn const_array(tds: &Typedefs, ty: &Type, e: &Expr) -> Option<(String, u64, Stri
     let fty = fstar_type(tds, elem)?;
     let mut vals = Vec::with_capacity(elems.len());
     for x in elems {
-        vals.push(const_expr(tds, elem, x)?);
+        vals.push(const_expr_or(tds, elem, x, other)?);
     }
     Some((
         fty,
         *n,
         format!("(const_seq_with_len [{}] {})", vals.join("; "), n),
     ))
+}
+
+/// The list a value rendered by [`const_array_or`] is made of.
+fn const_array_list(v: &str) -> Option<&str> {
+    let (list, _) = v.strip_prefix("(const_seq_with_len ")?.rsplit_once(' ')?;
+    Some(list)
 }
 
 fn array_fill_shape(tds: &Typedefs, elem: &Type, len: u64) -> Option<(String, String, u64, u64)> {
@@ -16317,6 +16339,162 @@ fn global_const(tds: &Typedefs, gv: &GlobalVar) -> Option<(String, String)> {
         None => zero_initializer(tds, &gv.ty).ok()?,
     };
     Some((fty, v))
+}
+
+/// What a contract that holds a mutable global of type `ty` states of its
+/// value: the clauses of the type, and those of the fields of a struct.
+fn global_clauses(tds: &Typedefs, ty: &Type) -> (Vec<Rc<Expr>>, Vec<FieldRefinement>) {
+    let plain = is_plain(tds, ty) || is_plain_chain(ty);
+    let own = if plain {
+        refinements_above_plain(tds, ty)
+    } else {
+        field_refinements(tds, ty)
+    };
+    let mut ps = own.map(|r| tds.clauses_of(r)).unwrap_or_default();
+    let mut fields = Vec::new();
+    if !plain {
+        if matches!(peel(tds, ty).val, TypeT::FixedArray(..)) {
+            ps.extend(part_clauses(tds, ty, &this_at(&ty.loc), 0).unwrap_or_default());
+        }
+        ps.extend(struct_refines(tds, ty));
+        for f in field_refines(tds, ty) {
+            let si = tds.structs.get(&f.container);
+            let siblings = si.map_or(&[][..], |s| &s.fields);
+            let clause = std::slice::from_ref(&f.clause);
+            for clause in bare_clauses(tds, &f.ty, siblings, clause) {
+                fields.push(FieldRefinement {
+                    clause,
+                    ..f.clone()
+                });
+            }
+        }
+    }
+    (bare_clauses(tds, ty, &[], &ps), fields)
+}
+
+/// Whether the F* type of a value of type `ty` states a refinement: that of a
+/// record states those of its fields. No clause repeats them for the elements
+/// of an array.
+fn has_refined_record(tds: &Typedefs, ty: &Type) -> bool {
+    match &peel(tds, ty).val {
+        TypeT::FixedArray(t, _) => has_refined_record(tds, t),
+        TypeT::TypeRef(TypeRefKind::Struct(n)) => tds.structs.get(&*n.val).is_some_and(|si| {
+            si.fields
+                .iter()
+                .any(|f| f.inv.is_some() || has_refined_record(tds, &f.ty))
+        }),
+        TypeT::TypeRef(TypeRefKind::Union(n)) => tds
+            .unions
+            .get(&*n.val)
+            .is_some_and(|ui| ui.members.iter().any(|f| has_refined_record(tds, &f.ty))),
+        _ => false,
+    }
+}
+
+/// Every contract that holds a mutable global states the refinements of its
+/// type, and the first one to hold it has nobody to prove them. So they are
+/// proved here, of the value the global starts with. An initializer the model
+/// has no constant for (a string, say) stands for any value.
+///
+/// Ownership a clause states is not checked: like the `_live` of the global
+/// itself, it is assumed where the program starts.
+fn emit_global_inits(
+    tds: &Typedefs,
+    env: &Env,
+    tu: &TranslationUnit,
+    owned: &HashMap<String, Slot>,
+) -> Vec<Chunk> {
+    let mut chunks = Vec::new();
+    for decl in &tu.decls {
+        let DeclT::GlobalVar(gv) = &decl.val else {
+            continue;
+        };
+        let name = &gv.name.val;
+        let Some(slot) = owned.get(&**name).filter(|_| !gv.is_extern) else {
+            continue;
+        };
+        let pure = |p: &Rc<Expr>| -> Vec<Rc<Expr>> {
+            let (mut own, mut props) = (Vec::new(), Vec::new());
+            split_refine(tds, p, &mut own, &mut props);
+            if own.is_empty() {
+                vec![p.clone()]
+            } else {
+                props.into_iter().map(|q| Rc::new(q.clone())).collect()
+            }
+        };
+        let (ps, fields) = global_clauses(tds, &gv.ty);
+        let ps: Vec<Rc<Expr>> = ps.iter().flat_map(pure).collect();
+        let fields: Vec<FieldRefinement> = fields
+            .iter()
+            .flat_map(|f| {
+                let at = |clause| FieldRefinement {
+                    clause,
+                    ..f.clone()
+                };
+                pure(&f.clause).into_iter().map(at)
+            })
+            .collect();
+        if ps.is_empty() && fields.is_empty() && !has_refined_record(tds, &gv.ty) {
+            continue;
+        }
+        let any: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let other = |t: &Type| -> Option<String> {
+            // A record's F* type may itself state a refinement, which is not
+            // to be assumed.
+            if matches!(peel(tds, t).val, TypeT::TypeRef(_) | TypeT::FixedArray(..)) {
+                return None;
+            }
+            let mut any = any.borrow_mut();
+            let x = format!("any_{}", any.len());
+            any.push(format!("({}: {})", x, fstar_type(tds, t)?));
+            Some(x)
+        };
+        let value = match &gv.init {
+            Some(e) => const_expr_or(tds, &gv.ty, e, &other)
+                .ok_or_else(|| "its initializer is not a constant here".to_string()),
+            None => zero_initializer(tds, &gv.ty),
+        };
+        let binders = match &any.borrow()[..] {
+            [] => "()".to_string(),
+            xs => xs.join(" "),
+        };
+        let args = match any.borrow().len() {
+            0 => "()".to_string(),
+            n => (0..n)
+                .map(|i| format!("any_{}", i))
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        let this = format!("(init_var_{} {})", name, args);
+        let stated = value.and_then(|v| {
+            let ps = ps.iter().map(|p| value_clause(tds, env, &gv.ty, &this, &[], p));
+            let fields = fields.iter().map(|f| field_clause(tds, env, &this, f));
+            let mut clauses = ps.chain(fields).collect::<Result<Vec<_>, _>>()?;
+            if clauses.is_empty() {
+                clauses.push("True".to_string());
+            }
+            let proof = match const_array_list(&v) {
+                Some(list) => format!("const_seq_cases {}", list),
+                None => "()".to_string(),
+            };
+            Ok(format!(
+                "let init_var_{name} {binders} : {} = {v}\n\nlet init_var_{name}_refined {binders}\n  : Lemma ({}) =\n  {proof}\n\n",
+                slot.fstar_ty,
+                clauses.join(r" /\ ")
+            ))
+        });
+        chunks.push(Chunk {
+            module: format!("GlobalInit_{}", name),
+            code: stated.unwrap_or_else(|why| {
+                format!(
+                    "(* contract dropped: the refinement of global `{}` cannot be checked of its initial value: {} *)\n\n",
+                    name, why
+                )
+            }),
+            origin: origin_of(decl),
+        });
+    }
+    chunks
 }
 
 fn emit_globals(tds: &Typedefs, tu: &TranslationUnit) -> Vec<Chunk> {
@@ -17987,6 +18165,7 @@ pub fn emit_palow(
     // so it terminates; recursion is no obstacle because the answer is the
     // least fixed point.
     let mut globals = mutable_globals(&tds, tu);
+    chunks.extend(emit_global_inits(&tds, &base, tu, &globals));
     let mut grants: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut calls: HashMap<String, HashSet<String>> = HashMap::new();
     let mut touched: Vec<(String, Touched)> = Vec::new();

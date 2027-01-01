@@ -59,3 +59,18 @@ let const_seq_with_len (#a: Type) (xs: list a) (n: nat)
   : (s: Seq.seq a { Seq.length s == n }) =
   const_seq_len xs;
   const_seq xs
+
+(* Reading at an unknown index. The patterns above walk the list one cons at a
+   time, which the solver gives up on after a dozen or so, and a claim about
+   every element needs just that. Here the index is instead one of finitely
+   many, spelled out by the normalizer, so that each case is immediate. *)
+let rec list_cases (#a: Type) (xs: list a) (k: int) (i: int) (v: a) : Tot prop (decreases xs) =
+  match xs with
+  | [] -> False
+  | x :: tl -> (i == k /\ v == x) \/ list_cases tl (k + 1) i v
+
+val const_seq_cases (#a: Type) (xs: list a)
+  : Lemma (forall (i: nat). {:pattern (Seq.index (const_seq xs) i)}
+             i < Seq.length (const_seq xs) ==>
+             norm [delta_only [`%list_cases]; zeta; iota; primops]
+                  (list_cases xs 0 i (Seq.index (const_seq xs) i)))

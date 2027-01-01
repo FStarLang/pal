@@ -1,0 +1,3 @@
+# Expected translation diagnostic substrings
+global_init_refine_diag.c:9: the refinement of global `given` cannot be checked of its initial value: its initializer is not a constant here
+global_init_refine_diag.c:10: the refinement of global `zeroed` cannot be checked of its initial value: a zeroed flexible array member `d`
