@@ -382,7 +382,20 @@ fn main() {
     }
     pass::linkage::prepare(&mut units, &mut diags);
     let header_statics = pass::linkage::header_statics(&units);
-    for (tu, _) in units {
+    // A body one file's selection leaves out may be translated for another.
+    let translated: HashSet<std::rc::Rc<str>> = units
+        .iter()
+        .flat_map(|(tu, _)| {
+            tu.decls.iter().filter_map(|d| match &d.val {
+                ir::DeclT::FnDefn(f) if !tu.excluded_bodies.contains_key(&f.decl.name.val) => {
+                    Some(f.decl.name.val.clone())
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    for (mut tu, _) in units {
+        pass::exclude::forget_bodies(&mut tu, &translated);
         combined_tu
             .main_file_names
             .push(tu.main_file_names[0].clone());
@@ -526,6 +539,8 @@ fn main() {
     if cli.time_passes {
         eprintln!("  check (post-elim_cis): {:.3}s", t.elapsed().as_secs_f64());
     }
+
+    pass::exclude::excuse(&mut diags, &mut combined_tu);
 
     if cli.print_ir {
         println!("{}", combined_tu);

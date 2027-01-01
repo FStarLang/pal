@@ -7246,8 +7246,9 @@ fn emit_pure_fn(
     // all a caller may rely on either way.
     let Some(value) = value else {
         // `_pure` allows reads, so refuse a parameter the function may read
-        // memory through. Trusted, not checked: that a body `--only-function`
-        // left out is a term, and that nothing is read via globals or integers.
+        // memory through. Trusted, not checked: that nothing is read via
+        // globals or integers. The body of an `excluded` one is known to be a
+        // term.
         if !excluded && !decl.args.iter().all(|a| pointer_free(tds, &a.ty)) {
             return Err(
                 "it has no body here, and a parameter is not a scalar or a pointer-free struct"
@@ -17744,6 +17745,10 @@ pub fn emit_palow(
     split_invariants: bool,
 ) -> Vec<PalowModule> {
     SPLIT_INVARIANTS.store(split_invariants, std::sync::atomic::Ordering::Relaxed);
+    let mut declared = tu.clone();
+    let left_out =
+        super::exclude::take_bodies(&mut declared, |f| tu.excluded_bodies.contains_key(f));
+    let tu = &declared;
     let mut tds = Typedefs::new(tu);
     let mut base = Env::new();
     for decl in &tu.decls {
@@ -17920,8 +17925,15 @@ pub fn emit_palow(
         // Inserted first so that a recursive body can name itself; taken back
         // out again if the definition does not come out.
         tds.pure_fns.insert(fndecl.name.val.to_string());
-        let excluded = tu.excluded_bodies.contains(&fndecl.name.val);
-        let text = match emit_pure_fn(&tds, &env, fndecl, body, excluded) {
+        // With a body left out, the function is a term if the body makes one.
+        let left_out = left_out.get(&fndecl.name.val);
+        let is_term = match left_out {
+            Some(b) => emit_pure_fn(&tds, &env, fndecl, Some(b), false).map(|_| ()),
+            None => Ok(()),
+        };
+        let text = match is_term
+            .and_then(|_| emit_pure_fn(&tds, &env, fndecl, body, left_out.is_some()))
+        {
             Ok(t) => t,
             // Falling back to the Pulse `fn` keeps the function callable from
             // code even when it cannot be a term. Only a specification that
@@ -18228,7 +18240,7 @@ pub fn emit_palow(
         // A body `--only-function` leaves out is checked in its own run, against
         // the contract it would have here with the body.
         let assumed = defn.is_none()
-            && !tu.excluded_bodies.contains(&fndecl.name.val)
+            && !tu.excluded_bodies.contains_key(&fndecl.name.val)
             && fndecl.requires.is_empty()
             && fndecl.ensures.is_empty();
         // C's `const` on a pointer typedef (`const SP s`) leaves `*s` writable.
@@ -41443,7 +41455,7 @@ fn lower_object_copies(tds: &Typedefs, base: &Env, tu: &TranslationUnit) -> Tran
             DeclT::FnDecl(d)
                 if !d.requires.is_empty()
                     || !d.ensures.is_empty()
-                    || tu.excluded_bodies.contains(&d.name.val) =>
+                    || tu.excluded_bodies.contains_key(&d.name.val) =>
             {
                 names.remove(&*d.name.val);
             }

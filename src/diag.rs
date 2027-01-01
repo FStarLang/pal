@@ -88,6 +88,20 @@ impl Diagnostics {
         self.diags.extend(other.diags);
     }
 
+    /// An error inside a body that is not translated cannot make the
+    /// translation wrong, so it is reported as a warning.
+    pub fn excuse(&mut self, body: &Location) -> bool {
+        let mut any = false;
+        for diag in &mut self.diags {
+            if diag.level == DiagnosticLevel::Error && body.contains(&diag.loc) {
+                diag.level = DiagnosticLevel::Warning;
+                diag.msg = format!("in a body --only-function excludes: {}", diag.msg);
+                any = true;
+            }
+        }
+        any
+    }
+
     pub fn has_errors(&self) -> bool {
         self.diags.iter().any(|d| d.level.is_error())
     }
