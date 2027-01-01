@@ -17904,6 +17904,7 @@ pub fn emit_palow(
                 let mut e = base.clone();
                 e.push_fn_decl_args_for_body(&d.decl);
                 alias_map(
+                    &tds,
                     &d.body,
                     &|x| ptr_base(&tds, &e, x),
                     &|x| returned_place_k(&e, x),
@@ -18223,9 +18224,9 @@ pub fn emit_palow(
                     .args
                     .iter()
                     .map(|a| {
-                        a.name
-                            .as_ref()
-                            .is_some_and(|n| fndecl.ensures.iter().any(|e| keeps_pointee(e, n)))
+                        a.name.as_ref().is_some_and(|n| {
+                            fndecl.ensures.iter().any(|e| keeps_pointee(&tds, e, n))
+                        })
                     })
                     .collect(),
                 arg_tys: fndecl.args.iter().map(|a| a.ty.clone()).collect(),
@@ -26413,7 +26414,7 @@ impl<'a> Body<'a> {
     /// The allocated block a pointer is known to hold the start of; see
     /// `Slot::holds_block`.
     fn block_at(&self, e: &Expr) -> Option<String> {
-        let (name, path) = self.place_path(strip_casts(e))?;
+        let (name, path) = self.place_path(strip_address_casts(self.tds, e))?;
         match self.slots.iter().rev().find(|s| s.name == name) {
             Some(s) => s.holds_block.get(&path).cloned(),
             // A parameter without storage is never written.
@@ -38442,7 +38443,7 @@ fn pos_op(p: &str, op: BinOp, n: &str) -> String {
     }
 }
 
-fn base_copies(body: &Stmts, arrays: &HashSet<String>) -> HashSet<String> {
+fn base_copies(tds: &Typedefs, body: &Stmts, arrays: &HashSet<String>) -> HashSet<String> {
     fn decls(ss: &Stmts, n: &mut HashMap<String, usize>) -> bool {
         for s in ss.iter() {
             match &s.val {
@@ -38509,7 +38510,7 @@ fn base_copies(body: &Stmts, arrays: &HashSet<String>) -> HashSet<String> {
             _ => None,
         };
         if let Some((x, e, assigns)) = init
-            && let ExprT::Var(d) = &strip_casts(e).val
+            && let ExprT::Var(d) = &strip_address_casts(tds, e).val
             && arrays.contains(&*d.val)
             && !before.rebound.contains_key(&*d.val)
             && !before.addressed.contains(&*d.val)
@@ -38819,6 +38820,7 @@ fn is_record_ptr_param(tds: &Typedefs, env: &Env, v: &str) -> bool {
 }
 
 fn alias_map(
+    tds: &Typedefs,
     body: &Stmts,
     ptr_base: &dyn Fn(&Expr) -> bool,
     call_place: &dyn Fn(&Expr) -> Option<(Rc<Expr>, bool)>,
@@ -39003,7 +39005,7 @@ fn alias_map(
         // `q = p` where `p` is itself an alias: a second name for the same
         // place. Copying the place rather than pointing at `p` is what keeps
         // the two names interchangeable.
-        if let ExprT::Var(v) = &strip_casts(rhs).val
+        if let ExprT::Var(v) = &strip_address_casts(tds, rhs).val
             && let Some(place) = out.get(&*v.val.to_string()).cloned()
         {
             out.insert(q, place);
@@ -39033,24 +39035,42 @@ fn alias_map(
 }
 
 /// Whether a postcondition is `*p == _old(*p)`.
-fn keeps_pointee(e: &Expr, p: &Ident) -> bool {
-    fn is_star(e: &Expr, p: &Ident) -> bool {
-        match &strip_casts(e).val {
-            ExprT::Deref(x) => lvalue_name(x).as_deref() == Some(&*p.val),
-            _ => false,
-        }
-    }
+fn keeps_pointee(tds: &Typedefs, e: &Expr, p: &Ident) -> bool {
+    let is_star = |e: &Expr| match &strip_address_casts(tds, e).val {
+        ExprT::Deref(x) => lvalue_name(x).as_deref() == Some(&*p.val),
+        _ => false,
+    };
     let ExprT::BinOp(BinOp::Eq, a, b) = &strip_casts(e).val else {
         return false;
     };
     [(a, b), (b, a)].iter().any(|(now, old)| {
-        is_star(now, p) && matches!(&strip_casts(old).val, ExprT::Old(x) if is_star(x, p))
+        is_star(now) && matches!(&strip_address_casts(tds, old).val, ExprT::Old(x) if is_star(x))
     })
+}
+
+/// A pointer expression without the conversions that keep its address: to
+/// another pointer type, or to an integer at least as wide. A narrower one may
+/// make two pointers equal, or one point elsewhere.
+fn strip_address_casts<'e>(tds: &Typedefs, e: &'e Expr) -> &'e Expr {
+    match &e.val {
+        ExprT::VAttr(_, x) => strip_address_casts(tds, x),
+        ExprT::Cast(x, to) => match &peel(tds, to).val {
+            TypeT::Pointer(..) | TypeT::FnPtr { .. } | TypeT::SizeT | TypeT::PtrdiffT => {
+                strip_address_casts(tds, x)
+            }
+            TypeT::Int { width, .. } if u64::from(*width) >= 8 * tds.ptr_bytes as u64 => {
+                strip_address_casts(tds, x)
+            }
+            _ => e,
+        },
+        _ => e,
+    }
 }
 
 /// An expression with its virtual attributes and conversions removed. A
 /// pointer that changes type -- `_arrayptr int *` to `int *`, or a cast that
-/// only adds `const` -- still names the same place.
+/// only adds `const` -- still names the same place. One cut down to a narrow
+/// integer does not: see `strip_address_casts`.
 fn strip_casts(e: &Expr) -> &Expr {
     match &strip_vattr(e).val {
         ExprT::Cast(inner, _) => strip_casts(inner),
@@ -40504,6 +40524,7 @@ fn emit_body(
         None => defn,
     };
     let (aliases, nullable_aliases) = alias_map(
+        tds,
         &defn.body,
         &|x| ptr_base(tds, &env, x),
         &|x| returned_place_k(&env, x),
@@ -40663,7 +40684,7 @@ fn emit_body(
         &seeds,
         &|g| returned_arg(&env, g),
     );
-    let bases = base_copies(&defn.body, &arrays.keys().cloned().collect());
+    let bases = base_copies(tds, &defn.body, &arrays.keys().cloned().collect());
     // A stable local loaded from a split node's self-link denotes another
     // node accessed in pieces. Keep the actual pointer load: it is not an
     // address alias and the source link can subsequently change.

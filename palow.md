@@ -3711,7 +3711,9 @@ Limitations:
    both sides of a loop, for everything its condition or body may write; and
    after an arm of `?:`, `&&` or `||`. Which block a place holds is recorded
    the same way and dropped with it. A callee that ensures `*p == _old(*p)`
-   is taken at its word: the record of what `p` points at stays. The call is
+   is taken at its word: the record of what `p` points at stays. Either side
+   may be cast to another pointer type or to an integer at least as wide, but
+   not to a narrower one or `bool`, which different pointers share (#727). The call is
    then made through the pointer's current value if a validity is held for
    it, and refused as "a call through `fp`, whose target is not known here"
    if not.
