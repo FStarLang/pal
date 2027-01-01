@@ -12641,6 +12641,7 @@ fn emit_overlay_union(tds: &Typedefs, name: &str) -> String {
          \x20 ensures  emp\n\
          {{\n  unfold {un}_pts_to_uninit a;\n  mem_stack_free a;\n}}\n\n"
     );
+    c += &elem_adapters(&un, "");
     c
 }
 
@@ -13062,6 +13063,7 @@ fn emit_union(tds: &Typedefs, name: &str) -> String {
          {{\n  unfold {un}_pts_to a p u;\n}}\n\n",
         un = un
     );
+    c += &elem_adapters(&un, "");
     c += &format!(
         "ghost fn {un}_forget (a: ptr) (#u: {un})\n\
          \x20 requires {un}_pts_to a 1.0R u\n\
@@ -14497,25 +14499,27 @@ fn emit_struct_bytes(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> String 
     );
     c += &pop;
 
-    // The adapters that make the struct an array element. `elem_pts_to` is
-    // the generic array layer's view of one slot, stated over the element's
-    // representation, so these are the byte-level view read in the other
-    // direction and nothing more.
-    c += &format!(
-        "ghost fn {sn}_of_elem (a: ptr) (#p: perm) (#x: {sn})\n\
-         \x20 requires elem_pts_to {sn}_repr a p x\n\
-         \x20 requires pure (aligned a {sn}_alignof)\n\
-         {iv}\
-         \x20 ensures  {sn}_pts_to a p x\n\
-         {{\n  elem_reveal {sn}_repr a;\n  {sn}_conceal a #p #_ #x;\n}}\n\n\
-         ghost fn {sn}_to_elem (a: ptr) (#p: perm) (#x: {sn})\n\
-         \x20 requires {sn}_pts_to a p x\n\
-         \x20 ensures  elem_pts_to {sn}_repr a p x\n\
-         {{\n  {sn}_reveal a;\n  elem_conceal {sn}_repr a #p #_ #x;\n}}\n\n",
-        iv = struct_inv_req(si, &sn, "x"),
-        sn = sn
-    );
+    c += &elem_adapters(&sn, &struct_inv_req(si, &sn, "x"));
     c
+}
+
+/// The adapters that make a struct or a union an array element. `elem_pts_to`
+/// is the generic array layer's view of one slot, stated over the element's
+/// representation, so these are the byte-level view read in the other
+/// direction and nothing more.
+fn elem_adapters(n: &str, iv: &str) -> String {
+    format!(
+        "ghost fn {n}_of_elem (a: ptr) (#p: perm) (#x: {n})\n\
+         \x20 requires elem_pts_to {n}_repr a p x\n\
+         \x20 requires pure (aligned a {n}_alignof)\n\
+         {iv}\
+         \x20 ensures  {n}_pts_to a p x\n\
+         {{\n  elem_reveal {n}_repr a;\n  {n}_conceal a #p #_ #x;\n}}\n\n\
+         ghost fn {n}_to_elem (a: ptr) (#p: perm) (#x: {n})\n\
+         \x20 requires {n}_pts_to a p x\n\
+         \x20 ensures  elem_pts_to {n}_repr a p x\n\
+         {{\n  {n}_reveal a;\n  elem_conceal {n}_repr a #p #_ #x;\n}}\n\n"
+    )
 }
 
 /// The automatic-storage operations for one struct: allocate, initialise,
@@ -22528,12 +22532,13 @@ impl<'a> Body<'a> {
         if !writing
             && (keep
                 || self.active.get(&a).map(String::as_str) != Some(&*f.val.to_string())
-                || !base_close_read.is_empty())
+                || !base_close_read.is_empty()
+                || matches!(strip_vattr(base).val, ExprT::Index(..)))
         {
             // A contract or a prior aggregate write can establish the tag
             // without a syntactic note here. The projector and rewrite both
             // require F* to prove that the owned value has this constructor.
-            // Reopening an enclosing record restores a field projection,
+            // Reopening an enclosing record or array restores a projection,
             // so its constructor must be exposed again even for a known tag.
             let uname = un.strip_prefix("union_").unwrap_or(&un).to_string();
             let ctor = format!("Union_{}_{}", uname, f.val);

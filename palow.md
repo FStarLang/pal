@@ -2812,6 +2812,11 @@ Limitations:
    This does not broaden the representations
    admitted for byte-zeroing with `memset` or `calloc`.
 
+   A union is an array element as a struct is, through the same
+   `union_U_of_elem` and `union_U_to_elem` adapters. Opening an element again
+   reads its live member back out of the sequence, so each access to an
+   element restates it, and F\* proves it (`union_elem`, `union_elem_bad`).
+
    A union initialiser also carries the one piece of information a union write
    has to record. The member it names is the member it makes live, and the
    emitter can read that off the source expression instead of trying to recover
