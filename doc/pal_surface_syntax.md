@@ -113,6 +113,17 @@ For example, `read_first(int *first, ...)` may return `*first`, and a caller
 may use `read_first(&a, &b, &c)`. Only `&a` is passed in the generated Pulse
 call. See `test/variadic_call/variadic_call.c`.
 
+## Order of evaluation
+
+C does not say in which order the operands of an operator, or the arguments of a call, are evaluated. PAL refuses an expression in which that matters: one operand may write (by an assignment, `++`/`--`, or a call) what another one reads or writes. The error names both operands; giving one of them a statement of its own fixes the order (`test/operand_order_diag`):
+
+```c
+return rd(&a) + wr(&a);              // refused
+int32_t x = rd(&a); return x + wr(&a);
+```
+
+`&&`, `||`, `?:` and the comma operator do fix an order, and are accepted. So are operands that cannot affect each other: calls that own nothing writable, and writes to disjoint objects (`test/operand_order`). What a call may write is taken from its contract, not its body. A call that owns a global `g`, or `*p`, is assumed to write it unless the contract has a clause `g == _old(g)` (`*p == _old(*p)`), so that clause makes `f() + g` acceptable.
+
 ## Syntax for specifications
 
 ### Names in specifications

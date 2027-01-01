@@ -28,11 +28,11 @@ void same_read(struct T *t) { set2(&t->q->x, &t->q->y); }
 // A single loan through a pointer read is still opened before `a` is focused.
 void read_first(struct U *u) { set2(&u->a, &u->q->x); }
 
-// Without a field loan, the arguments keep their order: `bump` runs first.
+// C leaves the order of arguments open, so `bump` has a statement of its own.
 struct SC { int *_plain p; int a; };
 int bump(struct SC *s, int *_plain n) _ensures(s->p == n && s->a == _old(s->a)) { s->p = n; return 0; }
 void stash(struct SC *d, int *_plain v, int k) _ensures(d->p == v && d->a == _old(d->a)) { d->p = v; }
-void no_lend_order(struct SC *s, struct SC *d, int *_plain n) _ensures(d->p == n) { stash(d, s->p, bump(s, n)); }
+void no_lend_order(struct SC *s, struct SC *d, int *_plain n) _ensures(d->p == n) { int k = bump(s, n); stash(d, s->p, k); }
 
 // A struct still being filled keeps lending the nested field on its own.
 int fill_local(void)

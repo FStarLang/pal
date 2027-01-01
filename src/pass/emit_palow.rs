@@ -41,6 +41,8 @@ use std::rc::Rc;
 
 use crate::ir::*;
 
+mod order;
+
 /// C code names its scalars through typedefs (`uint32_t`, `my_len_t`, ...), so
 /// without unfolding them almost nothing in the test suite would be
 /// translatable. Struct and union typedefs are left folded; they are milestone
@@ -18377,6 +18379,9 @@ pub fn emit_palow(
                             .is_some_and(|n| fndecl.ensures.iter().any(|e| keeps_pointee(e, n)))
                     })
                     .collect(),
+                kept: order::kept(&fndecl.ensures),
+                returns_spliced: grants.get(&*fndecl.name.val).is_none_or(|g| g.is_empty())
+                    && order::returns_spliced(&tds, fndecl),
                 arg_tys: fndecl.args.iter().map(|a| a.ty.clone()).collect(),
                 globals: grants
                     .get(&*fndecl.name.val)
@@ -19637,6 +19642,11 @@ struct Callee {
     /// Which parameters' pointees a clause `*p == _old(*p)` says are left as
     /// they were.
     keeps: Vec<bool>,
+    /// The objects `x` of which a clause `x == _old(x)` says the same.
+    kept: Vec<Rc<Expr>>,
+    /// Whether the ownership the contract words itself comes back as it was;
+    /// see `order::returns_spliced`.
+    returns_spliced: bool,
     /// The parameters' types, by position.
     arg_tys: Vec<Rc<Type>>,
     /// The mutable globals whose ownership a call hands over.
@@ -40675,6 +40685,7 @@ fn emit_body(
     forbidden: &HashSet<String>,
     divergent_fns: &HashSet<String>,
 ) -> Result<TranslatedBody, String> {
+    order::check(tds, &env, defn, &sig.granted, sig.spliced_own, callees)?;
     let spliced_uninit: HashSet<String> = if sig.contract {
         defn.decl
             .requires

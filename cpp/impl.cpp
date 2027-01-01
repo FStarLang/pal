@@ -3620,14 +3620,12 @@ public:
         // result. A typical ROUND_UP is exactly that, and so is
         // DIV_ROUND_UP.
         //
-        // Sound because hoistTarget is set only where the statements'
-        // new position and their old one are separated by nothing that C
-        // evaluates: a declaration's initializer and an assignment
-        // statement's right-hand side have no other operands to cross, and
-        // both are evaluated exactly once. Every conditionally-evaluated
-        // operand clears it again. What is NOT attempted is hoisting out of
-        // an operand with siblings -- `f(g(), ({...}))` -- where the
-        // statements would move across `g()`.
+        // Sound because hoistTarget is set only for a declaration's
+        // initializer, which is evaluated exactly once, and every
+        // conditionally-evaluated operand clears it again. Out of an operand
+        // with siblings -- `f(g(), ({...}))` -- the statements move across
+        // `g()`, which `crossingStmtExpr` refuses unless the order is
+        // immaterial.
         if (hoistTarget != nullptr && comp->size() > 0) {
           auto *last = *(comp->body_end() - 1);
           if (auto *lastValue = dyn_cast<Expr>(last)) {
@@ -3881,6 +3879,97 @@ public:
     }
   }
 
+  /// Whether `s` may write, or hand to a call, anything but variables that it
+  /// declares itself. `own` are those seen so far.
+  static bool writesOutside(Stmt *s, std::set<const Decl *> &own) {
+    if (!s)
+      return false;
+    if (auto *e = dyn_cast<Expr>(s); e && !skipUnevaluated(e))
+      return false;
+    if (isa<CallExpr, AsmStmt, GotoStmt, ReturnStmt, BreakStmt, ContinueStmt,
+            AttributedStmt, AtomicExpr>(s))
+      return true;
+    if (auto *ds = dyn_cast<DeclStmt>(s))
+      for (auto *d : ds->decls())
+        own.insert(d);
+    Expr *written = nullptr;
+    if (auto *bo = dyn_cast<BinaryOperator>(s); bo && bo->isAssignmentOp())
+      written = bo->getLHS();
+    if (auto *uo = dyn_cast<UnaryOperator>(s);
+        uo && uo->isIncrementDecrementOp())
+      written = uo->getSubExpr();
+    if (written) {
+      written = written->IgnoreParens();
+      while (auto *m = dyn_cast<MemberExpr>(written)) {
+        if (m->isArrow())
+          return true;
+        written = m->getBase()->IgnoreParens();
+      }
+      auto *var = dyn_cast<DeclRefExpr>(written);
+      if (!var || !own.count(var->getDecl()))
+        return true;
+    }
+    for (auto *child : s->children())
+      if (writesOutside(child, own))
+        return true;
+    return false;
+  }
+
+  /// A statement expression in `e` whose statements would be moved across an
+  /// operand in a way that matters: one of the two may write what is not its
+  /// own, and the operand is not a constant. Only unconditionally evaluated
+  /// positions count, since statements are moved out of no other.
+  StmtExpr *crossingStmtExpr(Expr *e) {
+    StmtExpr *moved = nullptr;
+    return crossingStmtExpr(e, moved);
+  }
+
+  /// `moved` is set to a statement expression in `e` that has statements to
+  /// move.
+  StmtExpr *crossingStmtExpr(Expr *e, StmtExpr *&moved) {
+    if (!e)
+      return nullptr;
+    e = e->IgnoreParens();
+    if (!(e = skipUnevaluated(e)))
+      return nullptr;
+    if (auto *se = dyn_cast<StmtExpr>(e)) {
+      auto *body = dyn_cast<CompoundStmt>(se->getSubStmt());
+      if (!body || body->body_empty())
+        return nullptr;
+      auto *crossing =
+          crossingStmtExpr(dyn_cast<Expr>(body->body_back()), moved);
+      if (body->size() > 1)
+        moved = se;
+      return crossing;
+    }
+    if (auto *co = dyn_cast<AbstractConditionalOperator>(e))
+      return crossingStmtExpr(co->getCond(), moved);
+    if (auto *bo = dyn_cast<BinaryOperator>(e);
+        bo && (bo->isLogicalOp() || bo->getOpcode() == BO_Comma))
+      return crossingStmtExpr(bo->getLHS(), moved);
+    llvm::SmallVector<Expr *, 4> operands;
+    for (auto *child : e->children())
+      if (auto *ce = dyn_cast_or_null<Expr>(child))
+        operands.push_back(ce);
+    for (auto *operand : operands) {
+      StmtExpr *here = nullptr;
+      if (auto *crossing = crossingStmtExpr(operand, here))
+        return crossing;
+      if (!here)
+        continue;
+      moved = here;
+      for (auto *other : operands) {
+        if (other == operand ||
+            (other->isEvaluatable(*astCtx) && !other->HasSideEffects(*astCtx)))
+          continue;
+        std::set<const Decl *> own;
+        if (writesOutside(operand, own) || writesOutside(other, own))
+          return here;
+      }
+    }
+    return nullptr;
+  }
+
   rust::Unit trStmt(Vec<Rc<ir::Stmt>> &stmts, Stmt *stmt) {
     if (!isa<CompoundStmt, ForStmt, IfStmt, SwitchStmt>(stmt) ||
         (currentFn && stmt == currentFn->getBody()))
@@ -3909,18 +3998,6 @@ public:
     } else if (auto *ifs = dyn_cast<IfStmt>(stmt)) {
       hoistAddressedCompoundLiterals(stmts, ifs->getCond());
       hoistRValueMembers(stmts, ifs->getCond());
-    } else if (auto *ds = dyn_cast<DeclStmt>(stmt)) {
-      for (auto *d : ds->decls()) {
-        if (hasAnnotation(d, "pal-ignore"))
-          continue;
-        if (auto *vd = dyn_cast<VarDecl>(d)) {
-          if (blockObjects.count(vd->getCanonicalDecl()) ||
-              vd->getStorageClass() == SC_Extern)
-            continue;
-          hoistAddressedCompoundLiterals(stmts, vd->getInit());
-          hoistRValueMembers(stmts, vd->getInit());
-        }
-      }
     }
 
     if (auto *bo = dyn_cast<BinaryOperator>(stmt)) {
@@ -4964,12 +5041,23 @@ public:
                 trQualType(vd->getType(), vd->getSourceRange(), nullptr,
                            findFnProtoTypeLoc(vd->getTypeSourceInfo())),
                 vd->getType(), vd->getSourceRange());
+            // Here, and not ahead of the whole statement: a declarator is
+            // done with before the next one's initializer is evaluated.
+            hoistAddressedCompoundLiterals(stmts, vd->getInit());
+            hoistRValueMembers(stmts, vd->getInit());
             stmts.push(mk_var_decl(dloc.clone(), id.clone(), std::move(ty)));
             if (vd->hasInit()) {
-              // The initializer is evaluated exactly once, with nothing else
-              // in the expression to cross, so a statement expression in it
-              // may put its statements here -- between the declaration and
-              // the assignment.
+              // The initializer is evaluated exactly once, so a statement
+              // expression in it may put its statements here -- between the
+              // declaration and the assignment -- as long as the operands
+              // they cross are not affected.
+              if (auto *se = crossingStmtExpr(vd->getInit()))
+                ctx.report_diag(
+                    getRange(se->getSourceRange()), true,
+                    "a statement expression beside an operand that it may "
+                    "affect, or that may affect it, is not supported: C does "
+                    "not say which is evaluated first; bind its value to a "
+                    "variable first"_rs);
               auto savedHoist = hoistTarget;
               hoistTarget = &stmts;
               // Such statements declare in the statement expression's own
