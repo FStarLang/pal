@@ -28,6 +28,7 @@ module SZ = FStar.SizeT
 module T = Pulse.Lib.C.Palow.Target
 module Seq = FStar.Seq
 module M = FStar.Math.Lemmas
+module ConstSeq = Pulse.Lib.C.Palow.ConstSeq
 
 (* ---------------------------------------------------------------------------
    The representation relation
@@ -1504,7 +1505,9 @@ let walk_not_null (esize: nat) (a q: ptr)
    `seq_forall p xs`: every element of `xs` satisfies `p`. This is how a pure
    `_refine` on a struct declaration reaches the elements of an `_array` of that
    struct: PAL names the refinement `struct_X__refine` in the struct's module
-   and states `seq_forall struct_X__refine xs` beside the array's points-to.
+   and states `seq_forall struct_X__refine xs` beside the array's points-to. A
+   refinement on a typedef of the elements, or on what they embed, is stated
+   with a lambda in place of the name.
 
    It is opaque to the SMT solver on purpose. A bare
    `forall i. i < length xs ==> p (index xs i)` sits in every query in its
@@ -1517,7 +1520,8 @@ let walk_not_null (esize: nat) (a q: ptr)
      concrete read `Seq.index xs i` are both present -- once per read;
    - building a new sequence: one introduction per constructor the array
      operations produce (`upd`, `slice`, `append`, `create`), each firing only
-     on the goal `seq_forall p (<constructor> ...)`.
+     on the goal `seq_forall p (<constructor> ...)`. A local array's cells
+     (`seq_forall_claimed`) and a constant list (`seq_forall_const`) likewise.
 
    `seq_forall_reveal` is the manual escape hatch; it has no pattern.
    --------------------------------------------------------------------------- *)
@@ -1565,6 +1569,54 @@ let seq_forall_create (#t: Type) (p: t -> prop) (n: nat) (x: t)
           (ensures seq_forall p (Seq.create n x))
           [SMTPat (seq_forall p (Seq.create n x))]
   = seq_forall_reveal p (Seq.create n x)
+
+(* A local array is stored as `somes vs`, and a call claims it again under a new
+   name for the same elements. The elements' own facts then give the callee its
+   `seq_forall`, one cell at a time. The pattern needs `somes vs`, so this is
+   tried only for a sequence that was claimed from an array of options. *)
+let seq_forall_claimed (#t: Type0) (p: t -> prop) (vs: Seq.seq t)
+  : Lemma (requires forall (i: nat). {:pattern Seq.index vs i} i < Seq.length vs ==> p (Seq.index vs i))
+          (ensures seq_forall p vs)
+          [SMTPat (seq_forall p vs); SMTPat (somes vs)]
+  = seq_forall_reveal p vs
+
+(* A literal's elements are a list, asked about one cons at a time. Opaque for
+   the reason `const_seq` is: the solver would unfold it only so far. *)
+[@@"opaque_to_smt"]
+let rec list_forall (#t: Type) (p: t -> prop) (xs: list t) : prop =
+  match xs with
+  | [] -> True
+  | x :: xs -> p x /\ list_forall p xs
+
+let list_forall_nil (#t: Type) (p: t -> prop)
+  : Lemma (list_forall p []) [SMTPat (list_forall p [])]
+  = reveal_opaque (`%list_forall) (list_forall p [])
+
+let list_forall_cons (#t: Type) (p: t -> prop) (x: t) (xs: list t)
+  : Lemma (requires p x /\ list_forall p xs)
+          (ensures list_forall p (x :: xs))
+          [SMTPat (list_forall p (x :: xs))]
+  = reveal_opaque (`%list_forall) (list_forall p (x :: xs))
+
+let rec list_forall_index (#t: Type) (p: t -> prop) (xs: list t) (i: nat)
+  : Lemma (requires list_forall p xs /\ i < List.Tot.length xs)
+          (ensures p (List.Tot.index xs i))
+          (decreases xs)
+  = match xs with
+    | x :: tl ->
+      reveal_opaque (`%list_forall) (list_forall p (x :: tl));
+      if i > 0 then list_forall_index p tl (i - 1)
+
+let seq_forall_const (#t: Type) (p: t -> prop) (xs: list t)
+  : Lemma (requires list_forall p xs)
+          (ensures seq_forall p (ConstSeq.const_seq xs))
+          [SMTPat (seq_forall p (ConstSeq.const_seq xs))]
+  = let aux (i: nat)
+      : Lemma (i < List.Tot.length xs ==> p (Seq.index (ConstSeq.const_seq xs) i)) =
+      if i < List.Tot.length xs then list_forall_index p xs i
+    in
+    Classical.forall_intro aux;
+    seq_forall_reveal p (ConstSeq.const_seq xs)
 
 (* An `_out` array of a refined struct leaves the function as a value with the
    element fact: `array_somes`, with the refinement asked of every written cell

@@ -408,6 +408,14 @@ void f(uds_array a) { ... }
 // requires pure (Seq.length (reveal val_a) == 32)
 ```
 
+On the element type of an `_array` it holds of each element, as does one on the elements' struct or on what that embeds (`test/refine_array_elem_types`). A callee that fills an `_out` array has to establish it, and a caller has to for every element of the array it passes:
+
+```c
+typedef _refine(this < 5) uint32_t small;
+
+uint32_t first(_array small *a) _requires(a._length == 2) _ensures(return < 5) { return a[0]; }
+```
+
 `_refine_always` on a typedef is the form to use when the type also appears in `_out` position, since the refinement then has to hold in the uninit precondition too.
 
 **On a struct declaration** — `this` is the whole record; reach into fields with `this.<field>`. The annotation must be written *after* the `struct` keyword, otherwise clang ignores it.
