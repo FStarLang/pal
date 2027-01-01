@@ -709,6 +709,14 @@ ownership, or is otherwise not a proposition about the value (one calling a
 `_pure` C function, today), cannot be spread over a sequence, and an array of
 such a struct is refused rather than given a weaker contract.
 
+What else the element type says is spread the same way: a `_refine` on a typedef
+of it (`typedef _refine(this < 5) uint32_t small`, `_array small *a`) and one on
+a struct or field the element embeds. Those have no name of their own, so the
+predicate is written out, `seq_forall (fun (x: UInt32.t) -> UInt32.v x < 5) xs`,
+with `struct_X__refine x` as a conjunct if the struct has one. A local array
+handed to such a parameter has to satisfy it at the call, cell by cell
+(`seq_forall_claimed`) or for a literal by its list (`seq_forall_const`).
+
 ### Effective types
 
 C's effective-type rules (C11 6.5p6-7) are what license a compiler's

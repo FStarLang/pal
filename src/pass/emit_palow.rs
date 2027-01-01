@@ -3946,6 +3946,9 @@ struct FnSurface {
     /// cells handed in. Their length is the one thing about them a contract
     /// -- including a loop invariant -- can talk about.
     olens: HashMap<String, String>,
+    /// What the contract says of each element of an array parameter; see
+    /// `element_refine`.
+    elem_refines: BTreeMap<String, String>,
     decl: String,
     /// The signature without its `decreases`, for the `.fsti`.
     iface: String,
@@ -6981,6 +6984,82 @@ fn struct_value_clauses(
     out
 }
 
+/// What a contract says of each element of an array of `ty`, as a predicate on
+/// an element: the refinements of the element type, of its declaration, and of
+/// what it embeds, except those the element's own F* type states already. They
+/// are about an element, and an array's value is the sequence of them.
+fn element_refine(tds: &Typedefs, env: &Env, ty: &Type) -> Result<Option<String>, String> {
+    if !pointee_values(tds, ty).is_empty() {
+        return Err(
+            "the `_refine_value` on the type of its elements cannot be stated of each".to_string(),
+        );
+    }
+    let clause = |p: &Expr| value_clause(tds, env, ty, "x", &[], p);
+    let mut named = None;
+    let mut props = Vec::new();
+    let decl = struct_refines(tds, ty);
+    match &peel(tds, ty).val {
+        TypeT::TypeRef(TypeRefKind::Struct(sn)) if !decl.is_empty() => {
+            if tds
+                .structs
+                .get(&*sn.val)
+                .is_none_or(|si| si.elem_refine.is_none())
+            {
+                return Err(format!(
+                    "the refinement of struct {} is not a proposition about the value of each \
+                     element",
+                    sn.val
+                ));
+            }
+            named = Some(format!("struct_{}__refine", sn.val));
+        }
+        _ => {
+            for p in &decl {
+                props.push(clause(p)?);
+            }
+        }
+    }
+    for p in refinements(tds, ty)?.0 {
+        props.push(clause(&p)?);
+    }
+    let fields = struct_value_clauses(tds, env, peel(tds, ty), "x")
+        .into_iter()
+        .skip(decl.len());
+    for (field, (_, stated)) in field_refines(tds, ty).into_iter().zip(fields) {
+        let p = &field.clause;
+        let in_type = !refine_states_own(tds, p)
+            && extent(tds, &field.ty) != Some(Extent::Array)
+            && tds.structs.get(&field.container).is_some_and(|si| {
+                si.fields
+                    .iter()
+                    .any(|f| f.name == field.field && f.inv.is_some())
+            })
+            && field_refinements(tds, &field.ty)
+                .is_ok_and(|r| tds.clauses_of(r).iter().any(|q| Rc::ptr_eq(p, q)));
+        if in_type {
+            continue;
+        }
+        if tds.is_value_clause(p) {
+            return Err(format!(
+                "the `_refine_value` on field `{}` of struct {} cannot be stated of each element",
+                field.field, field.container
+            ));
+        }
+        props.push(stated?);
+    }
+    if props.is_empty() {
+        return Ok(named);
+    }
+    let named = named.map(|n| format!("({} x)", n));
+    let props: Vec<String> = named.into_iter().chain(props).collect();
+    let fty = fstar_type(tds, ty).ok_or_else(|| describe(ty))?;
+    Ok(Some(format!(
+        "(fun (x: {}) -> {})",
+        fty,
+        props.join(" /\\ ")
+    )))
+}
+
 /// Whether a struct value of this type has a refinement `struct_value_clauses`
 /// does not see: a `_refine_uninit`, a `_refine_value` on a bit-field or a
 /// union member, or a refinement on the elements of an array field or, with
@@ -7656,6 +7735,7 @@ fn emit_fn(
     let mut outs: Vec<OwnedParam> = Vec::new();
     let mut arrays: HashSet<String> = HashSet::new();
     let mut olens: HashMap<String, String> = HashMap::new();
+    let mut elem_refines: BTreeMap<String, String> = BTreeMap::new();
     let mut owns: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     // The `_refine`s on each parameter's pointee, to be translated once the
     // pointee terms for the whole signature are known.
@@ -7907,14 +7987,37 @@ fn emit_fn(
                     .map(|(ps, _, _)| ps)
                     .unwrap_or_default();
                 let bs = above_pointer(tds, pt, bs);
-                refines_struct.extend(
-                    pointee_values(tds, pt)
-                        .into_iter()
-                        .map(|p| (base.clone(), pt.clone(), p)),
-                );
+                // For an array all of it is about each element.
+                let array = extent(tds, &arg.ty) == Some(Extent::Array);
+                if array {
+                    match element_refine(tds, env, pt) {
+                        Ok(Some(r)) => {
+                            elem_refines.insert(base.clone(), r);
+                        }
+                        Ok(None) => {}
+                        Err(why) => {
+                            refine_err
+                                .get_or_insert(format!("parameter {} is an array: {}", pname, why));
+                        }
+                    }
+                } else {
+                    refines_struct.extend(
+                        pointee_values(tds, pt)
+                            .into_iter()
+                            .chain(struct_refines(pt))
+                            .map(|p| (base.clone(), pt.clone(), p)),
+                    );
+                    refines_field.extend(
+                        field_refines(tds, pt)
+                            .into_iter()
+                            .map(|f| (base.clone(), f, true)),
+                    );
+                }
                 for cl in ps {
                     if below.iter().any(|q| Rc::ptr_eq(q, &cl)) {
-                        refines_struct.push((base.clone(), pt.clone(), cl));
+                        if !array {
+                            refines_struct.push((base.clone(), pt.clone(), cl));
+                        }
                     } else {
                         refines.push((base.clone(), arg.ty.clone(), cl));
                     }
@@ -7924,16 +8027,6 @@ fn emit_fn(
                 // the declaration writes `this.x`, not `(*this).x`, and it
                 // means the same thing whether the parameter holding it is a
                 // value or an address.
-                refines_struct.extend(
-                    struct_refines(pt)
-                        .into_iter()
-                        .map(|p| (base.clone(), pt.clone(), p)),
-                );
-                refines_field.extend(
-                    field_refines(tds, pt)
-                        .into_iter()
-                        .map(|f| (base.clone(), f, true)),
-                );
                 if !is_plain(tds, pt)
                     && !is_plain_chain(pt)
                     && let Some(why) = unstated_err(
@@ -8032,19 +8125,10 @@ fn emit_fn(
                     }
                 }
             };
-        let elem_refine = match &peel(tds, pt).val {
-            TypeT::TypeRef(TypeRefKind::Struct(sn))
-                if extent(tds, &arg.ty) == Some(Extent::Array)
-                    && arg.mode != ParamMode::Out
-                    && tds
-                        .structs
-                        .get(&*sn.val)
-                        .is_some_and(|si| si.elem_refine.is_some()) =>
-            {
-                Some(format!("struct_{}__refine", sn.val))
-            }
-            _ => None,
-        };
+        let elem_refine = elem_refines
+            .get(&base)
+            .filter(|_| arg.mode != ParamMode::Out)
+            .cloned();
         // The deep half of the parameter's ownership. A struct pointer in C
         // almost always means the struct *and* what its pointers reach; the
         // two are separate predicates here, so the contract states both. A
@@ -8150,10 +8234,15 @@ fn emit_fn(
                 Ok((ps, us, bs))
                     if us.is_empty() && above_pointer(tds, pt, bs.clone()).is_empty() =>
                 {
+                    let elem = match elem_refines.contains_key(&base) {
+                        true => refinements(tds, pt)?.0,
+                        false => Vec::new(),
+                    };
                     for cl in ps {
-                        if refines_struct
-                            .iter()
-                            .any(|(b, _, q)| *b == base && Rc::ptr_eq(q, &cl))
+                        if elem.iter().any(|q| Rc::ptr_eq(q, &cl))
+                            || refines_struct
+                                .iter()
+                                .any(|(b, _, q)| *b == base && Rc::ptr_eq(q, &cl))
                         {
                             continue;
                         }
@@ -9357,7 +9446,27 @@ fn emit_fn(
                 None => stated_own,
             });
         }
-        let mut elem_refined: HashSet<String> = HashSet::new();
+        // An array's value is the sequence of its elements, and what their type
+        // says is about each of them.
+        for (base, r) in &elem_refines {
+            let Some((pre, post)) = spec
+                .pointees
+                .get(base)
+                .or_else(|| guarded_pointees.get(base))
+            else {
+                continue;
+            };
+            let this = match w {
+                When::Post => post.as_deref(),
+                _ => pre.as_deref(),
+            };
+            let Some(this) = this else { continue };
+            let t = format!("seq_forall {} ({})", r, this);
+            out.push(match null_wrap.get(base) {
+                Some(ptr) => format!("pure (not (is_null {}) ==> ({}))", ptr, t),
+                None => format!("pure ({})", t),
+            });
+        }
         for (base, ty, p) in &refines_struct {
             let Some((pre, post)) = spec
                 .pointees
@@ -9371,42 +9480,6 @@ fn emit_fn(
                 _ => pre.as_deref(),
             };
             let Some(this) = this else { continue };
-            // An `_array`'s value is a sequence, and the struct's refinement
-            // is about each element of it, not about the sequence: it is
-            // stated once per array through the struct's named predicate.
-            if spec.arrays.contains(base)
-                && let TypeT::TypeRef(TypeRefKind::Struct(sn)) = &peel(tds, ty).val
-                && struct_refines(ty).iter().any(|q| Rc::ptr_eq(q, p))
-            {
-                if !elem_refined.insert(base.clone()) {
-                    continue;
-                }
-                if tds
-                    .structs
-                    .get(&*sn.val)
-                    .and_then(|si| si.elem_refine.as_ref())
-                    .is_none()
-                {
-                    return Err(format!(
-                        "parameter var_{} is an array of struct {}, whose refinement is not a \
-                         proposition about the value of each element",
-                        base, sn.val
-                    ));
-                }
-                let t = format!("seq_forall struct_{}__refine ({})", sn.val, this);
-                out.push(match null_wrap.get(base) {
-                    Some(ptr) => format!("pure (not (is_null {}) ==> ({}))", ptr, t),
-                    None => format!("pure ({})", t),
-                });
-                continue;
-            }
-            if spec.arrays.contains(base) && tds.is_value_clause(p) {
-                return Err(format!(
-                    "{} is an array, and the `_refine_value` on the type of its elements cannot \
-                     be stated of each",
-                    base
-                ));
-            }
             let pure_guarded = null_wrap.get(base).filter(|_| !refine_states_own(tds, p));
             let t = with_this(
                 base,
@@ -9434,26 +9507,6 @@ fn emit_fn(
         for (base, field, via) in &refines_field {
             let p = &field.clause;
             let owns = refine_states_own(tds, p);
-            // The elements of an array have no `this` to bind here. What the
-            // record type says of the field they already satisfy.
-            if spec.arrays.contains(base) && tds.is_value_clause(p) {
-                if !owns
-                    && tds.structs.get(&field.container).is_some_and(|si| {
-                        si.fields
-                            .iter()
-                            .any(|f| f.name == field.field && f.inv.is_some())
-                    })
-                    && field_refinements(tds, &field.ty)
-                        .is_ok_and(|r| tds.clauses_of(r).iter().any(|q| Rc::ptr_eq(p, q)))
-                {
-                    continue;
-                }
-                return Err(format!(
-                    "{} is an array, and the `_refine_value` on field `{}` of struct {} cannot \
-                     be stated of each element",
-                    base, field.field, field.container
-                ));
-            }
             // As for a refinement on the parameter itself: ownership in a
             // field of a struct passed by value is handed back, unless the
             // struct is consumed.
@@ -10433,6 +10486,7 @@ fn emit_fn(
 
     Ok(FnSurface {
         olens,
+        elem_refines,
         ret_spliced: contract_ok && !(ret_slprops.is_empty() && ret_valued.is_empty()),
         req_props,
         post_valid,
@@ -19856,6 +19910,7 @@ struct Body<'a> {
     /// `_out` array parameters and the term for the cells handed in; see
     /// `FnSurface::olens`.
     olens: HashMap<String, String>,
+    elem_refines: &'a BTreeMap<String, String>,
     /// The function's parameters, by C name. Ownership of what a pointer points
     /// to is granted by the contract, and the contract only names parameters.
     params: HashSet<String>,
@@ -36526,26 +36581,23 @@ impl<'a> Body<'a> {
                 let Some(a) = self.arrays.get(&base) else {
                     continue;
                 };
-                // The postcondition states a refined struct's element fact
-                // of the sequence claimed here, so the claim asks it of
-                // every written cell.
-                let refined =
-                    a.pn.strip_prefix("struct_")
-                        .and_then(|sn| self.tds.structs.get(sn))
-                        .is_some_and(|si| si.elem_refine.is_some());
-                self.lines.push(if refined {
-                    format!(
-                        "array_somes_forall {pn}__refine {pn}_repr {} {} {pn}_alignof;",
-                        a.addr,
-                        a.esize,
-                        pn = a.pn
-                    )
-                } else {
-                    format!(
-                        "array_somes {}_repr {} {} {}_alignof;",
-                        a.pn, a.addr, a.esize, a.pn
-                    )
-                });
+                // The postcondition states the elements' refinement of the
+                // sequence claimed here, so the claim asks it of every
+                // written cell.
+                self.lines
+                    .push(if let Some(r) = self.elem_refines.get(&base) {
+                        format!(
+                            "array_somes_forall {r} {pn}_repr {} {} {pn}_alignof;",
+                            a.addr,
+                            a.esize,
+                            pn = a.pn
+                        )
+                    } else {
+                        format!(
+                            "array_somes {}_repr {} {} {}_alignof;",
+                            a.pn, a.addr, a.esize, a.pn
+                        )
+                    });
             }
         }
         // A heap array handed back to the caller leaves as a value, like an
@@ -41017,6 +41069,7 @@ fn emit_body(
         fp_witness: None,
         arrays: arrays.clone(),
         olens: sig.olens.clone(),
+        elem_refines: &sig.elem_refines,
         requires_ok: sig.req_props,
         owned: &sig.owned,
         outs: &sig.outs,
