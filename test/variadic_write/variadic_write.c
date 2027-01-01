@@ -7,6 +7,7 @@
 // contract, leave the caller's memory unchanged (#708).
 
 struct value { int32_t n; };
+struct node { const struct node *next; const int32_t *n; };
 
 void silent(int32_t n, ...);
 void contract(int32_t n, ...) _ensures(true);
@@ -35,6 +36,21 @@ void nothing_writable(void)
     silent(1, (const int32_t *)&a, NULL, "text", a, 1.5, s);
     _assert(a == 1);
     _assert(s.n == 2);
+}
+
+// Every pointer that can be reached is to `const` (#725).
+void const_all_the_way(const struct node *l)
+{
+    int32_t a = 1;
+    const int32_t *const p = &a;
+    const void *q = &p;
+    silent(1, &p, l, (const void *)&p, (uintptr_t)(const int32_t *)&a, q);
+    _assert(a == 1);
+}
+
+void null_of_any_type(void)
+{
+    silent(1, (int32_t *)0, (struct value *)NULL, (int32_t **)(void *)0);
 }
 
 void printf_reads(void)

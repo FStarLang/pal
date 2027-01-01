@@ -9,3 +9,12 @@ a variadic argument through which `reads_them` may write, since `reads_them` has
 a variadic argument through which `printf` may write, since `printf` has no contract
 a variadic argument through which `dprintf` may write, since `dprintf` has no contract
 a variadic argument through which `logf_` may write, since `logf_` has no contract
+a variadic argument through which `on_const_behind` may write, since `on_const_behind` has no contract
+a variadic argument through which `on_const_local` may write, since `on_const_local` has no contract
+a variadic argument through which `on_const_struct` may write, since `on_const_struct` has no contract
+a variadic argument through which `on_list` may write, since `on_list` has no contract
+a variadic argument through which `on_const_array` may write, since `on_const_array` has no contract
+a variadic argument through which `on_cast` may write, since `on_cast` has no contract
+a variadic argument through which `on_integer` may write, since `on_integer` has no contract
+a variadic argument through which `on_integer_local` may write, since `on_integer_local` has no contract
+a variadic argument through which `on_const_void_local` may write, since `on_const_void_local` has no contract
