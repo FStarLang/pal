@@ -2,3 +2,6 @@ Func_wrong_value
 Func_unwritten
 Func_heap_bound
 Func_param_bound
+FuncImpl_cast_lent
+Func_cast_field_bound
+Func_cast_store
