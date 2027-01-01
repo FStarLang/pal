@@ -17884,6 +17884,21 @@ pub fn emit_palow(
         touch_exprs(&d.decl.requires, &mut t);
         touch_exprs(&d.decl.ensures, &mut t);
         written.extend(t.written.iter().cloned());
+        // An array passed by its name is lent as `&g[0]` is.
+        for (callee, i, a) in &t.passed {
+            let mut p = strip_casts(a);
+            while let ExprT::BinOp(BinOp::Add, x, _) = &p.val {
+                p = strip_casts(x);
+            }
+            if let Some(g) = lvalue_name(p)
+                && globals.get(&g).is_some_and(|s| s.array.is_some())
+                && !address_args
+                    .get(&*callee.val.to_string())
+                    .is_some_and(|m| m.contains(i))
+            {
+                written.insert(g);
+            }
+        }
         lived.extend(t.lived.iter().cloned());
         decayed.extend(t.refs.iter().cloned());
         touched.push((d.decl.name.val.to_string(), t));
@@ -23682,6 +23697,74 @@ impl<'a> Body<'a> {
         })
     }
 
+    /// The same for an array named directly: a parameter, a local or a
+    /// global, `b`, `b + i` or `&*b`.
+    fn array_cell(&self, p: &Expr) -> Option<Rc<Expr>> {
+        let mut p = strip_casts(p);
+        while let ExprT::Ref(x) = &p.val
+            && let ExprT::Deref(q) = &strip_vattr(x).val
+        {
+            p = strip_casts(q);
+        }
+        let fixed = |e: &Expr| {
+            self.ty_of(e)
+                .is_ok_and(|t| matches!(peel(self.tds, &t).val, TypeT::FixedArray(..)))
+        };
+        let named = |e: &Expr| match &e.val {
+            ExprT::Var(v) => {
+                fixed(e)
+                    || self.is_array_place(e) && !matches!(self.walk_owner(&v.val), Some(Err(_)))
+            }
+            _ => false,
+        };
+        let (arr, idx) = match &p.val {
+            ExprT::BinOp(BinOp::Add, a, b) => {
+                let (x, y) = (strip_casts(a), strip_casts(b));
+                if named(x) {
+                    (x, b.clone())
+                } else if named(y) {
+                    (y, a.clone())
+                } else {
+                    return None;
+                }
+            }
+            _ if named(p) => {
+                let zero = Rc::new(BigInt::from(0));
+                let ty = TypeT::SizeT.with_loc(p.loc.clone());
+                (p, ExprT::IntLit(zero, ty).with_loc(p.loc.clone()))
+            }
+            _ => return None,
+        };
+        Some(ExprT::Index(Rc::new(arr.clone()), idx).with_loc(p.loc.clone()))
+    }
+
+    /// The arguments of a call to `callee`, where an array's address, `p` or
+    /// `p + i`, lent to a parameter that owns one object is spelled as the
+    /// address of that element, `&p[i]`.
+    fn elem_args(&self, callee: &str, args: &Exprs) -> Exprs {
+        let c = &self.callees[callee];
+        args.iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let one = [&c.arr_args, &c.arrayptr_args, &c.plain_ptrs, &c.consumes]
+                    .iter()
+                    .all(|v| v.get(i) != Some(&true));
+                let same = |cell: &Expr| match (self.ty_of(a), self.ty_of(cell)) {
+                    (Ok(p), Ok(c)) => pointee(self.tds, peel(self.tds, &p)).is_some_and(|t| {
+                        palow_name(self.tds, t).is_some()
+                            && palow_name(self.tds, t) == palow_name(self.tds, &c)
+                    }),
+                    _ => false,
+                };
+                let cell = self.block_cell(a).or_else(|| self.array_cell(a));
+                match cell.filter(|c| one && same(c)) {
+                    Some(cell) => ExprT::Ref(cell).with_loc(a.loc.clone()),
+                    None => a.clone(),
+                }
+            })
+            .collect()
+    }
+
     /// `*b` or `*(b + i)` on an allocated array block, or `*(a + i)` on an
     /// array parameter, as the subscript it is in C: the array is owned as a
     /// sequence, so the element has to be focused out of it. Not where a cast
@@ -26858,6 +26941,10 @@ impl<'a> Body<'a> {
                     if !s.init {
                         return Err(format!("`{}` is read before it is written", v.val));
                     }
+                    // The value of an array is its address.
+                    if s.global && s.array.is_some() {
+                        return Ok(s.addr.clone());
+                    }
                     let ty = self.ty_of(e)?;
                     let a = s.addr.clone();
                     if self.union_of(e).is_some() {
@@ -27859,6 +27946,7 @@ impl<'a> Body<'a> {
                     ));
                 }
                 let (outs, nullables) = (c.outs.clone(), c.nullables.clone());
+                let args = self.elem_args(&g, args);
                 self.uses.insert(g.clone());
                 let mut vs = vec![String::new(); args.len()];
                 // An `_out` argument is storage, handed over as in a direct call,
@@ -27916,7 +28004,7 @@ impl<'a> Body<'a> {
                 self.union_values.clear();
                 self.lines
                     .push(format!("drop_is_valid {} {} {};", addr, pre, post));
-                self.forget_call(&g, args);
+                self.forget_call(&g, &args);
                 Ok(t)
             }
             // `_container_of` recovers the enclosing structure from a pointer
@@ -28355,28 +28443,7 @@ impl<'a> Body<'a> {
                 loc_tag(name)
             ));
         }
-        // A block's address, `p` or `p + i`, lent to a parameter that owns one
-        // object is the address of that element, `&p[i]`.
-        let args: Exprs = args
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                let one = [&outs, &arr_args, &arrayptr_args, &plain_ptrs, &consumes]
-                    .iter()
-                    .all(|v| v.get(i) != Some(&true));
-                let same = |cell: &Expr| match (self.ty_of(a), self.ty_of(cell)) {
-                    (Ok(p), Ok(c)) => pointee(self.tds, peel(self.tds, &p)).is_some_and(|t| {
-                        palow_name(self.tds, t).is_some()
-                            && palow_name(self.tds, t) == palow_name(self.tds, &c)
-                    }),
-                    _ => false,
-                };
-                match self.block_cell(a).filter(|c| one && same(c)) {
-                    Some(cell) => ExprT::Ref(cell).with_loc(a.loc.clone()),
-                    None => a.clone(),
-                }
-            })
-            .collect();
+        let args = self.elem_args(&name.val, args);
         let args = &args;
         let mut out = format!("func_{}", name.val);
         // Read scalar arguments before lending fields: `f(&s->a, s->n)`
