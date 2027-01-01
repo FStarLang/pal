@@ -23661,8 +23661,14 @@ impl<'a> Body<'a> {
     /// The index, in elements of `arr`, that `p + i` is at, where `p` is `arr`
     /// converted to some pointer type: C counts `i` in elements of that type.
     fn elem_index(&self, arr: &Expr, p: &Expr, i: &Rc<Expr>) -> Option<Rc<Expr>> {
-        let esize = self.elem_size(&*self.ty_of(arr).ok()?)?;
-        let stride = self.elem_size(&*self.ty_of(p).ok()?)?;
+        let size = |e: &Expr| {
+            let ty = self.ty_of(e).ok()?;
+            match &peel(self.tds, &ty).val {
+                TypeT::FixedArray(t, _) => palow_sizeof(self.tds, t).filter(|n| *n > 0),
+                _ => self.elem_size(&ty),
+            }
+        };
+        let (esize, stride) = (size(arr)?, size(p)?);
         if stride == esize {
             return Some(i.clone());
         }
@@ -23699,12 +23705,12 @@ impl<'a> Body<'a> {
 
     /// The same for an array named directly: a parameter, a local or a
     /// global, `b`, `b + i` or `&*b`.
-    fn array_cell(&self, p: &Expr) -> Option<Rc<Expr>> {
-        let mut p = strip_casts(p);
+    fn array_cell(&self, p: &Rc<Expr>) -> Option<Rc<Expr>> {
+        let mut p = strip_pointer_casts(self.tds, p);
         while let ExprT::Ref(x) = &p.val
             && let ExprT::Deref(q) = &strip_vattr(x).val
         {
-            p = strip_casts(q);
+            p = strip_pointer_casts(self.tds, q);
         }
         let fixed = |e: &Expr| {
             self.ty_of(e)
@@ -23719,23 +23725,22 @@ impl<'a> Body<'a> {
         };
         let (arr, idx) = match &p.val {
             ExprT::BinOp(BinOp::Add, a, b) => {
-                let (x, y) = (strip_casts(a), strip_casts(b));
+                let (x, y) = (
+                    strip_pointer_casts(self.tds, a),
+                    strip_pointer_casts(self.tds, b),
+                );
                 if named(x) {
-                    (x, b.clone())
+                    (x, self.elem_index(x, a, b)?)
                 } else if named(y) {
-                    (y, a.clone())
+                    (y, self.elem_index(y, b, a)?)
                 } else {
                     return None;
                 }
             }
-            _ if named(p) => {
-                let zero = Rc::new(BigInt::from(0));
-                let ty = TypeT::SizeT.with_loc(p.loc.clone());
-                (p, ExprT::IntLit(zero, ty).with_loc(p.loc.clone()))
-            }
+            _ if named(p) => (p, size_lit(0, &p.loc)),
             _ => return None,
         };
-        Some(ExprT::Index(Rc::new(arr.clone()), idx).with_loc(p.loc.clone()))
+        Some(ExprT::Index(arr.clone(), idx).with_loc(p.loc.clone()))
     }
 
     /// The arguments of a call to `callee`, where an array's address, `p` or

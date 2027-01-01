@@ -143,3 +143,10 @@ void each(_array int32_t *b, size_t n)
         set(b + i);
     }
 }
+
+void set_by_bytes(_array int32_t *b)
+    _requires(b._length == 8 && b[4] == 7)
+    _ensures(b[1] == 1 && b[4] == 7)
+{
+    set((int32_t *)((char *)b + sizeof(int32_t)));
+}

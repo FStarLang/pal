@@ -60,3 +60,26 @@ void other_global(void)
 {
     set(g);
 }
+
+// Four bytes on is the next element, not the fourth.
+void cast_offset_param(_array int32_t *b)
+    _requires(b._length == 8 && b[1] == 0)
+    _ensures(b[1] == 0)
+{
+    set((int32_t *)((char *)b + 4));
+}
+
+void cast_offset_local(void)
+{
+    int32_t b[8] = {0};
+    set((int32_t *)((char *)b + 4));
+    int32_t x = b[1];
+    _assert(x == 0);
+}
+
+void cast_offset_global(void)
+    _requires(g[1] == 0)
+    _ensures(g[1] == 0)
+{
+    set((int32_t *)((char *)g + 4));
+}

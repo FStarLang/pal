@@ -6,3 +6,6 @@ Func_no_value
 Func_still_unwritten
 FuncImpl_same_twice
 Func_other_global
+Func_cast_offset_param
+Func_cast_offset_local
+Func_cast_offset_global
