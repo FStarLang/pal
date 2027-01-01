@@ -1615,7 +1615,11 @@ generates, beside the union's `_pts_to`:
   the member's ownership reads, and `_own_follow`, which moves the ownership
   from `u` to any `y` the union now holds with `_own_same u y`;
 - per owned pointer at offset `o`, `_own_at_o_read`, a load of it that comes
-  back as the term the ownership is at, so that what it points to is found.
+  back as the term the ownership is at, so that what it points to is found;
+- `_own_gather_view`, which gathers the member's `_own` at the union's value
+  when that value's view is the struct value the `_own` is at;
+- when every part of the member's `_own` is a scalar's points-to,
+  `_own_share`/`_own_unshare`, which halve it and join the halves.
 
 A contract on a `union req *` states `union_req_own` next to
 `union_req_pts_to`, as for a struct with an `_own`. In a body:
@@ -1648,6 +1652,14 @@ A contract on a `union req *` states `union_req_own` next to
   A `const` parameter needs no promise: a nested overlay union lent to one
   is focused with `_focus_read_m`/`_unfocus_read_m`, which give the union
   back as the very term it was, so the ownership is not touched.
+- Passing `&r->params`, the `_owning` member itself, lends its ownership with
+  it: `_own_scatter` before the call, and after it `_own_gather_view` at the
+  bytes the callee left. A `const` parameter gets half of both: the member
+  through `_focus_read_params`, its `_own` through `_own_share`, so the union
+  comes back as the very bytes it was, which a `const union req *` has to
+  give back. Without `_own_share`, a `const union req *` cannot make such a
+  loan, and it is refused (`overlay_union_own_arm_lend`,
+  `union_arm_lend_diag`).
 
 At most one member may be `_owning`, and it has to be a struct whose `_own`
 is not empty; otherwise the union is skipped with the reason. `_owning`

@@ -1,0 +1,7 @@
+Int32.v own_q__u.own_a.own_p + 1
+Failed to prove pure property: ‘Int32.v own_q__u.own_a.own_p == 0’
+Failed to prove: Union_U_a? val_q.fld_u
+own_a.own_p == 4
+own_q__u.own_a.own_p) == 4
+tmp2_fq) == 5
+own_q__u.own_c.own_p == 8
