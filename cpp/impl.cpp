@@ -200,11 +200,14 @@ struct RangeMap {
 
 class MacroTracker : public PPCallbacks {
 public:
-  MacroTracker(RangeMap &m, SnipMap &s, CompilerInstance &ci)
-      : rangeMap(m), snippets(s), compilerInst(ci) {}
+  MacroTracker(RangeMap &m, SnipMap &s, CompilerInstance &ci, bool &vaList)
+      : rangeMap(m), snippets(s), compilerInst(ci), namesBuiltinVaList(vaList) {
+  }
   RangeMap &rangeMap;
   SnipMap &snippets;
   CompilerInstance &compilerInst;
+  // Whether a macro argument, such as a contract, spells `__builtin_va_list`.
+  bool &namesBuiltinVaList;
 
   void MacroExpands(Token const &MacroNameTok, MacroDefinition const &MD,
                     SourceRange Range, MacroArgs const *Args) override {
@@ -220,6 +223,7 @@ public:
         for (unsigned j = 0; j < numTokens; ++j) {
           auto &tok = argTokens[j];
           std::string spelling = Lexer::getSpelling(tok, sm, langOpts);
+          namesBuiltinVaList |= spelling == "__builtin_va_list";
 
           Rc<ir::SourceInfo> loc;
           SourceLocation tokLoc = sm.getSpellingLoc(tok.getLocation());
@@ -292,13 +296,16 @@ struct AnonNameGen {
 
 class PALConsumer : public ASTConsumer {
 public:
-  PALConsumer(RefMut<Ctx> c, RangeMap &m, SnipMap &s, CompilerInstance &ci)
-      : ctx(c), rangeMap(m), snippets(s), sm(ci.getSourceManager()) {}
+  PALConsumer(RefMut<Ctx> c, RangeMap &m, SnipMap &s, CompilerInstance &ci,
+              bool &vaList)
+      : ctx(c), rangeMap(m), snippets(s), sm(ci.getSourceManager()),
+        namesBuiltinVaList(vaList) {}
 
   RefMut<Ctx> ctx;
   RangeMap &rangeMap;
   SnipMap &snippets;
   SourceManager &sm;
+  bool &namesBuiltinVaList;
   ASTContext *astCtx = nullptr;
   // Whether the body being translated is a system header's.
   bool inSystemBody = false;
@@ -973,6 +980,20 @@ public:
   }
 
   void HandleTranslationUnit(ASTContext &Context) override {
+    // A contract is parsed by PAL, not clang: declare the implicit
+    // `__builtin_va_list` it names, unless the program declares its own record
+    // named like clang's (a reserved name). The pruner drops it unless used.
+    auto *tag = dyn_cast_or_null<RecordDecl>(Context.getVaListTagDecl());
+    bool ownTag =
+        tag &&
+        !Context.getTranslationUnitDecl()->lookup(tag->getDeclName()).empty();
+    if (namesBuiltinVaList && !ownTag) {
+      auto *td = Context.getBuiltinVaListDecl();
+      auto loc = getRange(td->getSourceRange());
+      auto id = ctx.mk_ident(toStr(td->getName()), loc.clone());
+      auto type = trQualType(Context.getBuiltinVaListType(), SourceRange());
+      ctx.add_typedef(std::move(loc), std::move(id), std::move(type), false);
+    }
     collectLinkage(Context.getTranslationUnitDecl());
     // Anonymous and block-scope records are translated under generated
     // names, which are unique only within this translation unit; another
@@ -5688,16 +5709,18 @@ public:
   RefMut<Ctx> ctx;
   RangeMap &rangeMap;
   SnipMap snippets = SnipMap::default_();
+  bool namesBuiltinVaList = false;
 
   bool BeginSourceFileAction(CompilerInstance &CI) override {
-    CI.getPreprocessor().addPPCallbacks(
-        std::make_unique<MacroTracker>(rangeMap, snippets, CI));
+    CI.getPreprocessor().addPPCallbacks(std::make_unique<MacroTracker>(
+        rangeMap, snippets, CI, namesBuiltinVaList));
     return SyntaxOnlyAction::BeginSourceFileAction(CI);
   }
 
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                  StringRef InFile) override {
-    return std::make_unique<PALConsumer>(ctx, rangeMap, snippets, CI);
+    return std::make_unique<PALConsumer>(ctx, rangeMap, snippets, CI,
+                                         namesBuiltinVaList);
   }
 
   void EndSourceFileAction() override {
