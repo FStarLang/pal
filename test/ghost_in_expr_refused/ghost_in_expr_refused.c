@@ -58,3 +58,9 @@ int32_t next_if(int32_t x)
 {
   return (_ghost_stmt(pal_next_if requires emp ensures emp), x > 0 ? 1 : 0);
 }
+
+/* Only a step right after the `return` names the returned value. */
+int32_t returned(void)
+{
+  return (_ghost_stmt(assert pure (Int32.v $(return) == 1)), 1);
+}

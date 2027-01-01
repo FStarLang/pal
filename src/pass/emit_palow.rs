@@ -26036,6 +26036,30 @@ impl<'a> Body<'a> {
         s.holds_fn.get(&path).cloned()
     }
 
+    /// A plain ghost step standing inside an expression, emitted where it
+    /// runs.
+    fn expr_step(&mut self, code: &InlinePulseCode) -> Result<(), String> {
+        let was = std::mem::replace(&mut self.keep_reads, true);
+        let t = self.inline_pulse(code);
+        self.keep_reads = was;
+        // As after a statement's step: an object a later step names is
+        // named where that step runs, not by the name this one gave it.
+        self.ghost_named.clear();
+        let hint = flatten_fragment(t?.trim())?;
+        if hint.starts_with("pal_next_if ") {
+            return Err(
+                "a `pal_next_if` step inside an expression (only a plain ghost step \
+                 can stand there)"
+                    .into(),
+            );
+        }
+        self.lines.push(format!("{};", hint));
+        // Both forms, the step before its operand and `pal_after`'s after
+        // it, are counted, so `inline` does not fold a step's `let` away.
+        self.expr_steps += 1;
+        Ok(())
+    }
+
     /// A fragment of hand-written Pulse, spliced in as written.
     ///
     /// The point of an escape hatch is that the text is the author's, so the
@@ -27044,12 +27068,26 @@ impl<'a> Body<'a> {
                 Ok(v)
             }
             // Emitted where C evaluates it: in an arm of `&&`, `||` or `?:`,
-            // inside that arm.
+            // inside that arm. `pal_after S` runs `S` once `x` has been
+            // evaluated instead, and the value is still `x`'s: that is where
+            // a step settles what a call in the operand left behind, before
+            // the arms join.
             // Only an author step: the forms the emitter reads rather than
             // emits act on the statement that follows, which an expression
             // does not have.
             ExprT::GhostSeq(code, x) => {
-                if !author_step(code) {
+                let after = after_step(code);
+                let step = after.as_ref().unwrap_or(code);
+                if after.is_some() && step.tokens.is_empty() {
+                    return Err("expected a ghost step after `pal_after`".into());
+                }
+                if after_step(step).is_some() {
+                    return Err(
+                        "`pal_after` twice in one step (only a plain ghost step can follow it)"
+                            .into(),
+                    );
+                }
+                if !author_step(step) {
                     return Err(
                         "a `$witness`, `pal_at_call`, `pal_next_if`, `$activate` or \
                          `$unfold`/`$fold`/`$scattered`/`$gathered`/`$released` step inside \
@@ -27057,23 +27095,18 @@ impl<'a> Body<'a> {
                             .into(),
                     );
                 }
-                let was = std::mem::replace(&mut self.keep_reads, true);
-                let t = self.inline_pulse(code);
-                self.keep_reads = was;
-                // As after a statement's step: an object a later step names is
-                // named where that step runs, not by the name this one gave it.
-                self.ghost_named.clear();
-                let hint = flatten_fragment(t?.trim())?;
-                if hint.starts_with("pal_next_if ") {
-                    return Err(
-                        "a `pal_next_if` step inside an expression (only a plain ghost step \
-                         can stand there)"
-                            .into(),
-                    );
+                if names_return(step) {
+                    return Err("`$(return)` in a step inside an expression (only a \
+                         `_ghost_stmt` right after the `return` names the returned value)"
+                        .into());
                 }
-                self.lines.push(format!("{};", hint));
-                self.expr_steps += 1;
-                self.rvalue(x)
+                if after.is_none() {
+                    self.expr_step(step)?;
+                    return self.rvalue(x);
+                }
+                let v = self.rvalue(x)?;
+                self.expr_step(step)?;
+                Ok(v)
             }
             ExprT::Var(v) => {
                 self.check_not_ended(&v.val)?;
@@ -34670,6 +34703,19 @@ impl<'a> Body<'a> {
                 Ok(())
             }
             StmtT::GhostStmt(code) => {
+                // A comma whose value is dropped was split into statements,
+                // so its `pal_after` step arrives here on its own.
+                if after_step(code).is_some() {
+                    return Err(
+                        "a `pal_after` step runs once the operand after it in a comma has \
+                         been evaluated, so it stands only in a comma whose value is used, \
+                         as in `x = (_ghost_stmt(pal_after S), e);`. A comma whose value is \
+                         dropped -- an expression statement, one cast to `void`, a `for` \
+                         initializer or increment -- is split into statements: write \
+                         `e, _ghost_stmt(S)` there, and `_ghost_stmt(S)` after a statement"
+                            .into(),
+                    );
+                }
                 let was = std::mem::replace(&mut self.keep_reads, true);
                 let hinted = at_call_hint(code);
                 self.at_call_hint = hinted;
@@ -42348,6 +42394,32 @@ fn at_call_hint(code: &InlinePulseCode) -> bool {
         code.tokens.first(),
         Some(InlinePulseToken::Verbatim(ct)) if &*ct.text.val == "pal_at_call"
     )
+}
+
+/// The step `S` of a `pal_after S` hint, which runs once the operand after it
+/// in a comma has been evaluated.
+fn after_step(code: &InlinePulseCode) -> Option<InlinePulseCode> {
+    match code.tokens.first() {
+        Some(InlinePulseToken::Verbatim(ct)) if &*ct.text.val == "pal_after" => {
+            Some(InlinePulseCode {
+                tokens: code.tokens[1..].to_vec(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a step names the returned value, `$(return)`.
+fn names_return(code: &InlinePulseCode) -> bool {
+    code.tokens.iter().any(|tok| match tok {
+        InlinePulseToken::RValueAntiquot { expr, .. }
+        | InlinePulseToken::LValueAntiquot { expr, .. } => {
+            let mut t = Touched::default();
+            touch_expr(expr, &mut t);
+            t.vars.contains("return")
+        }
+        _ => false,
+    })
 }
 
 fn has_arg_antiquot(code: &InlinePulseCode) -> bool {

@@ -3039,16 +3039,31 @@ public:
         // would change the program.
         //
         // So does a `_ghost_stmt` or `_assert`, which clang sees no effect in,
-        // except a lone `_ghost_stmt`, which runs where it stands.
-        if (auto *ghost = ghostStmtAttr(bo->getLHS())) {
+        // except lone `_ghost_stmt`s, which run where they stand, in order:
+        // `(_ghost_stmt(A), _ghost_stmt(B), e)` is `((A, B), e)`.
+        std::vector<Expr *> steps;
+        Expr *first = bo->getLHS();
+        while (!ghostStmtAttr(first)) {
+          auto *inner = dyn_cast<BinaryOperator>(first);
+          if (!inner || inner->getOpcode() != BO_Comma ||
+              !ghostStmtAttr(inner->getRHS()))
+            break;
+          steps.push_back(inner->getRHS());
+          first = inner->getLHS();
+        }
+        if (ghostStmtAttr(first)) {
+          steps.push_back(first);
           NoHoist noHoist(&hoistTarget);
           auto value = trRValue(bo->getRHS());
-          setSpecScope(bo->getLHS()->getBeginLoc(),
-                       {*isUnaryAttrCounter(ghost, "pal-ghost-stmt")});
-          enterSpec(ghost);
-          return ctx.mk_ghost_seq(loc.clone(),
-                                  *isUnaryAttrCounter(ghost, "pal-ghost-stmt"),
-                                  snippets, std::move(value));
+          for (auto *step : steps) {
+            auto *ghost = ghostStmtAttr(step);
+            auto ctr = *isUnaryAttrCounter(ghost, "pal-ghost-stmt");
+            setSpecScope(step->getBeginLoc(), {ctr});
+            enterSpec(ghost);
+            value =
+                ctx.mk_ghost_seq(loc.clone(), ctr, snippets, std::move(value));
+          }
+          return value;
         }
         if (!bo->getLHS()->HasSideEffects(*astCtx) &&
             !hasPalStatement(bo->getLHS())) {
