@@ -1,0 +1,7 @@
+# Expected translation diagnostic substrings
+`Func_replaced`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_low_byte`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_old_byte`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `b`
+`Func_replaced_fn`: its body is not translated: a call through `g`, whose target is not known here
+`Func_truncated_copy`: its body is not translated: a `free` of a pointer not known to hold the start of an allocated block: `c`
+`Func_truncated_alias`: its body is not translated: a dereference of local `q`, whose target the contract does not grant
