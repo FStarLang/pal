@@ -16264,6 +16264,21 @@ fn emit_array_fill_helpers(
     }
 }
 
+/// `a[k].f`, `a[k].f.g`, ...: a part of an array element at a constant index.
+fn const_elem_field(e: &Expr) -> bool {
+    let ExprT::Member(b, _) = &strip_vattr(e).val else {
+        return false;
+    };
+    let mut b = b;
+    loop {
+        match &strip_vattr(b).val {
+            ExprT::Member(b2, _) => b = b2,
+            ExprT::Index(_, k) => return const_index(&strip_vattr(k).val).is_some(),
+            _ => return false,
+        }
+    }
+}
+
 /// A subscript's index when it is a constant, after the casts C wraps it in.
 fn const_index(e: &ExprT) -> Option<u64> {
     match e {
@@ -20110,6 +20125,16 @@ struct Body<'a> {
     at_call_hint: bool,
     // Only annotated arms opt into cut points for unrolled overlay writes.
     checkpoint_overlay_writes: bool,
+    /// In an arm that is joined, or a loop body, where `array_checkpoint`
+    /// is not emitted: the arrays a run of field stores at constant indices
+    /// is writing (`focus_elem`). Kept from one statement to the next only
+    /// while each is such a store.
+    arm_runs: HashMap<String, ArmRun>,
+    /// Whether the statement being translated is such a store.
+    arm_store: bool,
+    /// The `part` of `focus_elem` for the subscript `addr` is asked for, when
+    /// that is the base of a field access (`base_addr`).
+    elem_part: Option<bool>,
     /// While reading through a walked pointer whose pointee is the element
     /// type at the other signedness (`walk_sign_view`).
     sign_view: bool,
@@ -20551,7 +20576,7 @@ impl<'a> Body<'a> {
         {
             let (base, idx) = (base.clone(), idx.clone());
             let mark = self.lines.len();
-            let Ok(f) = self.focus_elem(&base, Some(&idx), false, false) else {
+            let Ok(f) = self.focus_elem(&base, Some(&idx), false, None) else {
                 self.lines.truncate(mark);
                 return;
             };
@@ -21804,6 +21829,7 @@ impl<'a> Body<'a> {
             // afterwards, exactly as a subscript does; the difference is that
             // the access happens in the callee rather than here.
             ExprT::Index(base, idx) => {
+                let part = self.elem_part.take();
                 if let Some((g, i)) = self.global_elem(e)? {
                     let (at, close) = self.acquire_global_elem(&g, &i);
                     self.pending_close.push(close);
@@ -21840,7 +21866,7 @@ impl<'a> Body<'a> {
                 }
                 self.holds_value(base, Some(idx))?;
                 let mark = self.pending_close.len();
-                let f = self.focus_elem(base, Some(idx), false, false)?;
+                let f = self.focus_elem(base, Some(idx), false, part)?;
                 self.lines.extend(f.open_read.iter().cloned());
                 self.close_before(mark, f.close_write);
                 Ok(f.at)
@@ -22277,7 +22303,7 @@ impl<'a> Body<'a> {
                     close_write,
                 })
             }
-            ExprT::Index(base, idx) => self.focus_elem(base, Some(idx), writing, false),
+            ExprT::Index(base, idx) => self.focus_elem(base, Some(idx), writing, None),
             _ => Err(format!("a place that is {}", expr_kind_of(&e.val))),
         }
     }
@@ -23788,7 +23814,7 @@ impl<'a> Body<'a> {
         {
             let inner = inner.clone();
             self.holds_value(&inner, None)?;
-            let f = self.focus_elem(&inner, None, false, false)?;
+            let f = self.focus_elem(&inner, None, false, None)?;
             // The element has to be *opened* as well as focused: a block whose
             // elements may be uninitialised is owned at the `maybe` view, and
             // a field of one cannot be reached until the element has been
@@ -23821,7 +23847,7 @@ impl<'a> Body<'a> {
         {
             self.holds_value(arr, Some(idx))?;
             let mark = self.lines.len();
-            let f = self.focus_elem(arr, Some(idx), false, true)?;
+            let f = self.focus_elem(arr, Some(idx), false, Some(writing))?;
             // An element `$unfold-uninit` already opened stays open: the
             // focus is standing, so taking it again would be taking the
             // ownership twice. There is no way to ask for the address without
@@ -23833,7 +23859,13 @@ impl<'a> Body<'a> {
             self.lines.extend(f.open_read);
             return Ok((f.at, f.close_read, f.close_write));
         }
-        Ok((self.addr(base)?, Vec::new(), Vec::new()))
+        // A store to a field of an element of an array field, `s->t[i].f = v`:
+        // the element is focused for the rest of the statement.
+        let part = (writing && matches!(strip_vattr(base).val, ExprT::Index(..))).then_some(true);
+        let outer = std::mem::replace(&mut self.elem_part, part);
+        let a = self.addr(base);
+        self.elem_part = outer;
+        Ok((a?, Vec::new(), Vec::new()))
     }
 
     /// The allocated array block an expression names, as an index into
@@ -24190,7 +24222,7 @@ impl<'a> Body<'a> {
             ));
             return Ok(t);
         }
-        let f = self.focus_elem(p, None, false, false)?;
+        let f = self.focus_elem(p, None, false, None)?;
         self.lines.extend(f.open_read.iter().cloned());
         let t = self.fresh("elem");
         self.lines
@@ -24892,13 +24924,13 @@ impl<'a> Body<'a> {
     }
 
     /// Open one element of an array for a single access. `part`: the access
-    /// is to a part of the element, such as a field.
+    /// is to a part of the element, such as a field, and whether it writes it.
     fn focus_elem(
         &mut self,
         base: &Expr,
         idx: Option<&Expr>,
         writing: bool,
-        part: bool,
+        part: Option<bool>,
     ) -> Result<Focus, String> {
         // `array_focus` demands `i < Seq.length xs`. A constant index of an
         // array whose extent is in its type carries that bound with it;
@@ -24992,6 +25024,68 @@ impl<'a> Body<'a> {
                 }
             }
         }
+        // A field store at a constant index, in an arm that is joined: the
+        // element written back is built from the old one, so the new contents
+        // mention the old twice, and the arm cannot name them (see below). The
+        // element is stated instead in terms of the contents before the run of
+        // such stores, or of its value after the run's last store to it, so
+        // each store mentions the contents before it only once. A read in the
+        // same statement is stated the same way, or the value it reads would
+        // bring the contents back in.
+        let k = i
+            .strip_suffix("sz")
+            .and_then(|d| d.parse::<u64>().ok())
+            .filter(|_| {
+                self.arm_store
+                    && !maybe
+                    && walk.is_none()
+                    && !self.open_elems.iter().any(|(a, _)| *a == at)
+            });
+        let run = k.filter(|_| part == Some(true));
+        // Any other write to the array -- through a walked pointer, or to an
+        // element `$unfold-uninit` opened -- changes what the run would state
+        // an element as, so it ends the run.
+        if run.is_none() && (writing || part == Some(true)) {
+            self.arm_runs.remove(&arr);
+        }
+        let contents = |n: &str| {
+            format!(
+                "with {n}_p {n}. assert (array_pts_to {} (SizeT.v {}) (SizeT.v {}_alignof) {} {n}_p {n});",
+                repr, esize, pn, arr
+            )
+        };
+        let mut rebase = None;
+        match (k, self.arm_runs.get(&arr)) {
+            (Some(k), Some(r)) if run.is_some() || !writing => {
+                // Only a store focuses the array field again: a read hands the
+                // struct back at the value it had.
+                if let (Some(c), Some(_)) = (&r.cur, run) {
+                    self.lines.push(format!(
+                        "array_rebase {} {} {} {}_alignof {};",
+                        repr, arr, esize, pn, c
+                    ));
+                }
+                rebase = Some(
+                    r.elems
+                        .get(&k)
+                        .cloned()
+                        .unwrap_or_else(|| format!("(Seq.index {} {})", r.base, k)),
+                );
+            }
+            (_, None) if run.is_some() => {
+                let base = self.fresh("run");
+                self.lines.push(contents(&base));
+                self.arm_runs.insert(
+                    arr.clone(),
+                    ArmRun {
+                        base,
+                        cur: None,
+                        elems: HashMap::new(),
+                    },
+                );
+            }
+            _ => {}
+        }
         self.lines.push(format!(
             "array_offset_fits{} {} {} {} {}_alignof{} {};",
             if at_sfx.is_empty() { "" } else { "_at" },
@@ -25006,6 +25100,10 @@ impl<'a> Body<'a> {
             "array_focus{} {} {} {} {}_alignof{} {} {};",
             at_sfx, repr, arr, esize, pn, cur, i, off
         ));
+        if let Some(y) = rebase {
+            self.lines
+                .push(format!("elem_rebase {} {} {};", repr, at, y));
+        }
         let common = format!("{} {} {}_alignof{} {} {}", arr, esize, pn, cur, i, off);
         if !maybe {
             self.lines.push(format!("{}_of_elem {};", pn, at));
@@ -25013,14 +25111,30 @@ impl<'a> Body<'a> {
                 format!("{}_to_elem {};", pn, at),
                 format!("array_unfocus_read{} {} {};", at_sfx, repr, common),
             ];
-            let mut close_write = vec![
-                format!("{}_to_elem {};", pn, at),
-                format!("array_unfocus{} {} {};", at_sfx, repr, common),
-            ];
+            let mut close_write = vec![format!("{}_to_elem {};", pn, at)];
+            if let Some(k) = run {
+                let e = self.fresh("elem");
+                close_write.push(format!(
+                    "with {e}_p {e}. assert (elem_pts_to {} {} {e}_p {e});",
+                    repr, at
+                ));
+                close_write.push(format!("array_unfocus{} {} {};", at_sfx, repr, common));
+                // Focusing a struct field again states the array through the
+                // struct, whose value mentions these contents already.
+                let c = (!cl_write.is_empty()).then(|| self.fresh("run"));
+                if let Some(c) = &c {
+                    close_write.push(contents(c));
+                }
+                let r = self.arm_runs.get_mut(&arr).unwrap();
+                r.elems.insert(k, e);
+                r.cur = c;
+            } else {
+                close_write.push(format!("array_unfocus{} {} {};", at_sfx, repr, common));
+            }
             // The element written back is built from the old one, so the new
             // contents mention the old twice; name them. Not in an arm that is
             // joined, which would lose the name.
-            if part && (!self.in_branch || self.tail_branch) && !self.in_cond {
+            if part.is_some() && (!self.in_branch || self.tail_branch) && !self.in_cond {
                 close_write.push(format!(
                     "array_checkpoint {} {} {} {}_alignof;",
                     repr, arr, esize, pn
@@ -28806,7 +28920,7 @@ impl<'a> Body<'a> {
             {
                 let writing = consts.get(i) != Some(&true);
                 let mark = self.pending_close.len();
-                let fo = self.focus_elem(strip_casts(a), None, writing, false)?;
+                let fo = self.focus_elem(strip_casts(a), None, writing, None)?;
                 self.lines.extend(if writing {
                     fo.open_write.iter().cloned()
                 } else {
@@ -31266,7 +31380,7 @@ impl<'a> Body<'a> {
                 || matches!(&inner.val, ExprT::Var(v) if self.arrays.contains_key(&*v.val.to_string()))
             {
                 {
-                    let f = self.focus_elem(inner, None, true, false)?;
+                    let f = self.focus_elem(inner, None, true, None)?;
                     self.lines.extend(f.open_write.iter().cloned());
                     self.lines
                         .push(format!("{} {} {};", f.write_fn, f.at, value));
@@ -32637,6 +32751,7 @@ impl<'a> Body<'a> {
         let outer = std::mem::take(&mut self.lines);
         let was_branch = self.in_branch;
         self.in_branch = true;
+        self.arm_runs.clear();
         let was_tail_branch = std::mem::replace(&mut self.tail_branch, false);
         let was_loop = self.in_loop;
         self.in_loop = true;
@@ -32763,6 +32878,7 @@ impl<'a> Body<'a> {
         self.slots.truncate(mark);
         self.revive(&outer_slots);
         self.in_branch = was_branch;
+        self.arm_runs.clear();
         self.tail_branch = was_tail_branch;
         self.in_loop = was_loop;
         self.break_flag = outer_flag;
@@ -33164,6 +33280,28 @@ impl<'a> Body<'a> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        // A run of field stores in an arm that is joined goes on only through
+        // the stores themselves: any other statement may change the arrays,
+        // or end the Pulse block the run's names are bound in.
+        let store = self.in_branch
+            && !self.tail_branch
+            && !self.in_cond
+            && self.inlining == 0
+            && matches!(&s.val, StmtT::Assign(l, r)
+                if const_elem_field(l) && !has_effects(l) && !has_effects(r));
+        if !store {
+            self.arm_runs.clear();
+        }
+        let outer = std::mem::replace(&mut self.arm_store, store);
+        let r = self.stmt_arm_run(s);
+        self.arm_store = outer;
+        if !store {
+            self.arm_runs.clear();
+        }
+        r
+    }
+
+    fn stmt_arm_run(&mut self, s: &Stmt) -> Result<(), String> {
         self.scattered_reads.clear();
         if let Some(s2) = self.split_byte_field(s)? {
             return self.stmt(&s2);
@@ -33201,7 +33339,11 @@ impl<'a> Body<'a> {
                     // An uninitialized field starts with an existential sequence
                     // of its declared length. Carry the established prefix
                     // through each real write without nesting concrete values.
-                    let slots = if ap.maybe && self.checkpoint_overlay_writes {
+                    // Outside such arms the contents keep their values, and each
+                    // write is followed by their length and the written prefix,
+                    // so that no later step has to derive those from the chain
+                    // of updates, which is costly once it is a dozen long.
+                    let slots = if ap.maybe {
                         let slots = format!("overlay_slots{}_{}", self.tmp, i);
                         self.lines.push(format!(
                             "with {slots}. assert (array_pts_to {repr} (SizeT.v {}) (SizeT.v {}_alignof) {} 1.0R {slots});",
@@ -33236,13 +33378,31 @@ impl<'a> Body<'a> {
                     }
                     self.lines.push(format!("array_unfocus {args};"));
                     if let Some(slots) = slots {
+                        let step = match self.checkpoint_overlay_writes {
+                            true => "seal",
+                            false => "mark",
+                        };
                         self.lines.push(format!(
-                            "Pulse.Lib.C.Palow.ArrayCheckpoint.seal {}_repr {} {} {}_alignof {n} {i}sz {slots} #{slots}_value;",
+                            "Pulse.Lib.C.Palow.ArrayCheckpoint.{step} {}_repr {} {} {}_alignof {n} {i}sz {slots} #{slots}_value;",
                             ap.pn, ap.addr, ap.esize, ap.pn
                         ));
                     }
                 }
-                self.lines.extend(ap.close_write);
+                // What `mark` found is what `array_somes` needs of them.
+                let somes = format!(
+                    "array_somes {}_repr {} {} {}_alignof;",
+                    ap.pn, ap.addr, ap.esize, ap.pn
+                );
+                for l in ap.close_write {
+                    if ap.maybe && !self.checkpoint_overlay_writes && l == somes {
+                        self.lines.push(format!(
+                            "Pulse.Lib.C.Palow.ArrayCheckpoint.written_somes {}_repr {} {} {}_alignof {n};",
+                            ap.pn, ap.addr, ap.esize, ap.pn
+                        ));
+                    } else {
+                        self.lines.push(l);
+                    }
+                }
                 self.lines.append(&mut self.pending_close);
                 self.close_own();
                 return Ok(());
@@ -36149,6 +36309,7 @@ impl<'a> Body<'a> {
         let outer_nested = self.nested_scatter.clone();
         let outer_prescattered = self.prescattered.clone();
         let outer_in_branch = std::mem::replace(&mut self.in_branch, true);
+        self.arm_runs.clear();
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, true);
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
 
@@ -36159,6 +36320,7 @@ impl<'a> Body<'a> {
         self.tail_branch = outer_tail_branch;
         self.diverged = outer_diverged;
         self.in_branch = outer_in_branch;
+        self.arm_runs.clear();
         self.open_elems = outer_open;
         self.nested_scatter = outer_nested;
         self.prescattered = outer_prescattered;
@@ -36213,6 +36375,7 @@ impl<'a> Body<'a> {
         let outer_nested = self.nested_scatter.clone();
         let outer_prescattered = self.prescattered.clone();
         let outer_in_branch = std::mem::replace(&mut self.in_branch, true);
+        self.arm_runs.clear();
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, false);
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
 
@@ -36288,6 +36451,7 @@ impl<'a> Body<'a> {
 
         self.tail_branch = outer_tail_branch;
         self.in_branch = outer_in_branch;
+        self.arm_runs.clear();
         let diverged = std::mem::replace(&mut self.diverged, outer_diverged);
         let out = (|| {
             // A diverging arm has `pure False` in hand, which subsumes every
@@ -37585,6 +37749,19 @@ fn binop(tds: &Typedefs, op: BinOp, ty: &Type, signed_ok: bool) -> Result<String
         BinOp::Mod => Ok(format!("`{}.rem`", m)),
         _ => Err("an unsupported operator".to_string()),
     }
+}
+
+/// A run of field stores at constant indices into one array, in an arm that
+/// is joined (`focus_elem`).
+#[derive(Clone)]
+struct ArmRun {
+    /// The array's contents before the run.
+    base: String,
+    /// Its contents after the run's last store, where the array is a struct
+    /// field: focusing the field again states them through the struct.
+    cur: Option<String>,
+    /// The value of each element the run wrote, after its last store.
+    elems: HashMap<u64, String>,
 }
 
 /// A place opened for one access: where it is, what type it is, and the lines
@@ -41095,6 +41272,9 @@ fn emit_body(
         at_call_live: None,
         at_call_hint: false,
         checkpoint_overlay_writes: false,
+        arm_runs: HashMap::new(),
+        arm_store: false,
+        elem_part: None,
         sign_view: false,
         divergent_fns,
         blocks: Vec::new(),

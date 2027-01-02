@@ -1,0 +1,6 @@
+Func_init_if_bad
+Func_init_pairs_bad
+Func_init_join_bad
+Func_init_index_bad
+Func_init_field_bad
+Func_init_read_bad
