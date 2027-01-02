@@ -16727,6 +16727,29 @@ fn declares_pointer(tds: &Typedefs, ss: &Stmts) -> bool {
     })
 }
 
+/// Whether a value of the Palow type `pn` may be given a name at a join: a
+/// number, or a struct of numbers with no ownership of its own.
+fn nameable_palow(tds: &Typedefs, pn: &str) -> bool {
+    if let Some(sn) = pn.strip_prefix("struct_") {
+        return tds.structs.get(sn).is_some_and(|si| {
+            si.own.is_empty()
+                && si.bitfields.is_empty()
+                && si
+                    .fields
+                    .iter()
+                    .all(|f| palow_name(tds, &f.ty).is_some_and(|p| nameable_palow(tds, &p)))
+        });
+    }
+    pn == "bool_t"
+        || pn == "size_t"
+        || pn
+            .strip_prefix('u')
+            .unwrap_or(pn)
+            .strip_prefix("int")
+            .and_then(|w| w.strip_suffix("_t"))
+            .is_some_and(|w| w.parse::<u32>().is_ok())
+}
+
 /// The place an expression denotes through an alias: `*q`, and also `q` on its
 /// own, whose value may be stored through wherever it ends up.
 fn alias_of(e: &Expr, t: &Touched) -> Option<Rc<Expr>> {
@@ -19571,6 +19594,32 @@ struct BranchResult {
     out_params: Vec<String>,
     asserted_uninit: HashSet<(String, String)>,
     asserted_pieces: HashMap<(String, String), bool>,
+    /// Whether what the arm leaves stands on names of its own, which it then
+    /// names again at its end (`Naming::Arm`).
+    named: bool,
+}
+
+/// Where the values Pulse joins after an `if` are given names. Pulse joins
+/// what an arm writes as a `match` on the condition over the old value, and a
+/// condition that reads the old value holds it too, so a run of such `if`s
+/// doubles the term at each one. After the `if`, a fresh name for the value
+/// (`name_value`) keeps it once, and so does a name for the condition before
+/// it, for the condition. A name an arm gives is the arm's own, and where
+/// Pulse infers the join of two arms, it keeps what the arm knows of it apart
+/// and loses the other arm's value. So there only the condition is named, and
+/// the arm ends by naming what it leaves with the equation in the name's type
+/// (`name_value_refined`), which the join takes apart from the other arm's.
+#[derive(Clone, Copy, PartialEq)]
+enum Naming {
+    /// No names: an arm Pulse joins that `Body::arm_naming` rules out, and
+    /// what is in it but loop bodies.
+    Off,
+    /// Names, with nothing that joins them: the function's body, a loop body,
+    /// the arms of a `switch` or of an `if` with an `_ensures`.
+    Free,
+    /// An arm Pulse joins, and whether what it leaves stands on a condition
+    /// it, or an arm in it, named.
+    Arm(bool),
 }
 
 /// An arm of a branching statement, as far as the allocated blocks go.
@@ -20095,6 +20144,40 @@ struct Body<'a> {
     /// through a pointer it does not own, and so is any function verified on
     /// that assumption), or has `Touched::model_writes`.
     main_frames: bool,
+    /// Whether the values Pulse joins after an `if` may be named here; see
+    /// `Naming`.
+    naming: Naming,
+    /// How the arm `branch` translates next may name values, set by an `if`;
+    /// `Naming::Free` when unset.
+    next_arm_naming: Option<Naming>,
+    /// Whether nothing is emitted after the statement being translated in
+    /// its block (`Body::nothing_after`).
+    last_in_block: bool,
+    /// Whether the statement being translated is an `if` in tail position
+    /// (`sink_release`) where Pulse knows what the block must end in: a loop
+    /// body (the invariant), the function's body or a tail arm (the
+    /// postcondition), an arm of an `if` or `switch` with `_ensures`, or an
+    /// arm of such an `if`. Pulse checks each of its arms against that, and
+    /// joins none -- if nothing is emitted after the `if` in its block, which
+    /// is checked once the function is done (`misplaced_tails`).
+    tail_hint: bool,
+    /// `tail_hint` for the `if` whose arm `branch` translates next.
+    next_arm_hint: bool,
+    /// How many `if`s have been translated: the number of the next one.
+    ifs: usize,
+    /// The `if`s, by number, that `misplaced_tails` found something emitted
+    /// after: translated without `tail_hint`.
+    unhinted: HashSet<usize>,
+    /// The objects whose value is, so far in the block being translated,
+    /// what an earlier `if` of it joined, with no store of a value of their
+    /// own since (`note_joined`): a condition that reads one of them reads a
+    /// link of a chain. In an arm of `Naming::Arm`, the enclosing such arms'
+    /// count too.
+    joined: HashSet<String>,
+    /// How many `if`s of the `Naming::Free` block being translated would
+    /// have their conditions bound (`chained_ifs`): a block with one binds
+    /// none, as it costs more than it saves.
+    free_chain: usize,
     /// Proof annotation for the next lowered conditional; useful when the
     /// conditional comes from a C initializer rather than a statement with
     /// an `_ensures` of its own. Both arms must establish the clause.
@@ -32037,6 +32120,280 @@ impl<'a> Body<'a> {
         (t, opaque)
     }
 
+    /// What statements name, each alias read as its place.
+    fn names_touched(&self, arms: &[&Stmts]) -> Touched {
+        let mut t = Touched {
+            aliases: self.aliases.clone(),
+            ..Touched::default()
+        };
+        for arm in arms {
+            touch_stmts(arm, &mut t);
+        }
+        t
+    }
+
+    /// The points-tos, less their value, of the objects among the first
+    /// `upto` slots and the parameters' pointees that `t` may write and that
+    /// a name may stand for (`Naming`): a whole number, or struct of numbers,
+    /// held in a local, a global or the single object a parameter that is
+    /// never assigned points at. With them, the names of all such objects `t`
+    /// may write.
+    fn nameable_writes(&self, t: &Touched, upto: usize) -> (Vec<String>, HashSet<String>) {
+        let mut names = Vec::new();
+        let mut covered: HashSet<String> = HashSet::new();
+        for s in &self.slots[..upto] {
+            if s.ended.is_some() {
+                continue;
+            }
+            if (t.written.contains(&s.name) || t.through.contains(&s.name))
+                && s.array.is_none()
+                && s.scattered.is_empty()
+                && !s.name.starts_with('*')
+                && !self.prescattered.contains(&s.addr)
+                && !self.nested_scatter.contains_key(&s.addr)
+                && !self.nested_scatter.values().any(|(a, _, _)| *a == s.addr)
+                && !self.author_slots.contains(&s.name)
+                && nameable_palow(self.tds, &s.palow_ty)
+            {
+                covered.insert(s.name.clone());
+                if s.init {
+                    names.push(s.pts_to("").trim_end().to_string());
+                }
+            }
+        }
+        for o in self.owned.iter() {
+            if let Some((pts, _)) = &o.single
+                && t.through.contains(&o.base)
+                && o.own.is_none()
+                && !self.seeds.values().any(|c| *c == o.base)
+                && !self.consumed_freed.contains(&o.base)
+                && !self.slots.iter().any(|s| s.name == o.base)
+                && pts
+                    .strip_suffix("_pts_to")
+                    .is_some_and(|pn| nameable_palow(self.tds, pn))
+            {
+                covered.insert(o.base.clone());
+                names.push(o.pre.trim_end().to_string());
+            }
+        }
+        (names, covered)
+    }
+
+    /// How an arm of an `if` that Pulse joins may name values: `Naming::Arm`
+    /// where it writes at most one object a name can stand for, and the other
+    /// arm is straight-line code. Pulse takes what an arm knows of its own
+    /// names out of the join only where the other arm knows nothing of names
+    /// of its own, and for two objects the solver does not find them. And
+    /// only where at least two `if`s in the arm would have their conditions
+    /// bound (`chained_ifs`), and no store in it reads the object it writes
+    /// (`stores_old`): short of that, binding and naming cost Pulse more than
+    /// the join they save.
+    fn arm_naming(&self, arm: &Stmts, other: &Stmts) -> Naming {
+        let (_, objects) = self.nameable_writes(&self.names_touched(&[arm]), self.slots.len());
+        // A `?:` stored whole is an `if` unless it is a number (`stmt`).
+        let straight = other.iter().all(|s| match &s.val {
+            StmtT::Assign(_, rhs) => !matches!(strip_vattr(rhs).val, ExprT::Cond(..)),
+            StmtT::Decl(..) | StmtT::Assert(..) | StmtT::ScopeEnd(..) => true,
+            _ => false,
+        });
+        let mut joined = match self.naming {
+            Naming::Arm(_) => self.joined.clone(),
+            _ => HashSet::new(),
+        };
+        // With a heap block of more than one object in the frame, the name
+        // and the join that takes it cost Pulse more than two or three links
+        // double.
+        let blocks = self
+            .blocks
+            .iter()
+            .any(|b| !b.freed && (b.array.is_some() || b.flex.is_some() || b.bytes.is_some()));
+        if objects.len() <= 1
+            && straight
+            && !self.stores_old(arm, &objects)
+            && self.chained_ifs(arm, &mut joined, true) >= if blocks { 4 } else { 2 }
+        {
+            Naming::Arm(false)
+        } else {
+            Naming::Off
+        }
+    }
+
+    /// Whether the condition `cond` of an `if` whose arms write `objects`
+    /// reads a link of a chain: an object among them that an earlier `if`
+    /// joined (`joined`). Only there does a name save a doubling.
+    fn chained(cond: &Expr, objects: &HashSet<String>, joined: &HashSet<String>) -> bool {
+        let mut read = Touched::default();
+        touch_expr(cond, &mut read);
+        read.vars
+            .iter()
+            .any(|n| objects.contains(n) && joined.contains(n))
+    }
+
+    /// Whether an `if` in an arm has its condition bound to a name
+    /// (`rereads`): where it is `chained`, and reads something else besides.
+    /// A condition that reads nothing else is a constant wherever the old
+    /// value is known, which a name would hide.
+    fn arm_rebinds(cond: &Expr, objects: &HashSet<String>, joined: &HashSet<String>) -> bool {
+        let mut read = Touched::default();
+        touch_expr(cond, &mut read);
+        Self::chained(cond, objects, joined) && read.vars.iter().any(|n| !objects.contains(n))
+    }
+
+    /// How many `if`s in `body` would have their conditions bound, `joined`
+    /// being what is joined before it (and updated past it): in an arm
+    /// (`arm`), those in the arms of its `if`s too, by `arm_rebinds`, where
+    /// a `?:` stored whole counts as the `if` it is (`stmt`); in a block of
+    /// `Naming::Free`, its own `chained` `if`s. A block is counted before its
+    /// declarations are, so there any object an `if` writes counts.
+    fn chained_ifs(&self, body: &[Rc<Stmt>], joined: &mut HashSet<String>, arm: bool) -> usize {
+        let mut n = 0;
+        for s in body {
+            match &s.val {
+                StmtT::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    let arms = self.names_touched(&[then_branch, else_branch]);
+                    let objects = if arm {
+                        self.nameable_writes(&arms, self.slots.len()).1
+                    } else {
+                        arms.written.into_iter().chain(arms.through).collect()
+                    };
+                    let binds = if arm {
+                        Self::arm_rebinds(cond, &objects, joined)
+                    } else {
+                        Self::chained(cond, &objects, joined)
+                    };
+                    // As `rereads` has it.
+                    let quiet = arm || (self.in_branch && !self.tail_branch);
+                    if binds
+                        && !(quiet
+                            && (self.stores_old(then_branch, &objects)
+                                || self.stores_old(else_branch, &objects)))
+                    {
+                        n += 1;
+                    }
+                    if arm {
+                        n += self.chained_ifs(then_branch, &mut joined.clone(), true);
+                        n += self.chained_ifs(else_branch, &mut joined.clone(), true);
+                    }
+                }
+                StmtT::Assign(_, rhs) if arm => {
+                    if let ExprT::Cond(c, ..) = &strip_vattr(rhs).val {
+                        let t = self.names_touched(&[&vec![s.clone()]]);
+                        let (_, objects) = self.nameable_writes(&t, self.slots.len());
+                        if Self::arm_rebinds(c, &objects, joined) {
+                            n += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.note_joined(s, joined);
+        }
+        n
+    }
+
+    /// `joined` past the statement `s`: what a branching statement, or a `?:`
+    /// stored whole, writes is joined; what another stores is a value of its
+    /// own, unless it reads the old one (`stores_old`).
+    fn note_joined(&self, s: &Rc<Stmt>, joined: &mut HashSet<String>) {
+        let t = self.names_touched(&[&vec![s.clone()]]);
+        let written = t.written.into_iter().chain(t.through);
+        match &s.val {
+            StmtT::If { .. } | StmtT::Match { .. } => joined.extend(written),
+            StmtT::Assign(_, rhs) if matches!(strip_vattr(rhs).val, ExprT::Cond(..)) => {
+                joined.extend(written)
+            }
+            _ => {
+                for n in written {
+                    if !self.stores_old(&vec![s.clone()], &HashSet::from([n.clone()])) {
+                        joined.remove(&n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a store in `body` to one of `objects` reads the object it
+    /// writes (`r = r + 1`, `++*p`). What it leaves holds the old value
+    /// whatever is named, and in an arm or a loop body naming it, or the
+    /// condition before it, costs Pulse more than it saves.
+    fn stores_old(&self, body: &Stmts, objects: &HashSet<String>) -> bool {
+        let touched = |f: &dyn Fn(&mut Touched)| {
+            let mut t = Touched {
+                aliases: self.aliases.clone(),
+                ..Touched::default()
+            };
+            f(&mut t);
+            t
+        };
+        body.iter().any(|s| match &s.val {
+            StmtT::If {
+                then_branch,
+                else_branch,
+                ..
+            } => self.stores_old(then_branch, objects) || self.stores_old(else_branch, objects),
+            StmtT::Match {
+                branches,
+                default_branch,
+                ..
+            } => {
+                branches.iter().any(|b| self.stores_old(&b.body, objects))
+                    || self.stores_old(default_branch, objects)
+            }
+            StmtT::While { body, .. } | StmtT::GotoBlock { body, .. } => {
+                self.stores_old(body, objects)
+            }
+            StmtT::Assign(lhs, rhs) => {
+                let w = touched(&|t| touch_write(lhs, t));
+                let r = touched(&|t| touch_expr(rhs, t));
+                w.written
+                    .iter()
+                    .chain(&w.through)
+                    .any(|n| objects.contains(n) && r.vars.contains(n))
+            }
+            _ => {
+                let t = touched(&|t| touch_stmts(&vec![s.clone()], t));
+                t.written
+                    .iter()
+                    .chain(&t.through)
+                    .any(|n| objects.contains(n) && t.vars.contains(n))
+            }
+        })
+    }
+
+    /// Whether `after`, what follows a statement in its block, translates to
+    /// nothing, so that the statement is in tail position: a bare `return`
+    /// from the function, or a `goto` to a label whose continuation is one.
+    fn nothing_after(&self, after: &[Rc<Stmt>]) -> bool {
+        let mut after = after;
+        for _ in 0..8 {
+            match after.first().map(|s| &s.val) {
+                None => return true,
+                _ if self.in_loop || self.early_exit => return false,
+                Some(StmtT::Return(None)) => return true,
+                Some(StmtT::Goto(label)) => {
+                    let Some(at) = self
+                        .gotos
+                        .iter()
+                        .rposition(|(n, ..)| *n == label.val.to_string())
+                    else {
+                        return false;
+                    };
+                    if self.gotos[at].4.is_some() {
+                        return false;
+                    }
+                    after = without_final_ends(&self.gotos[at].1);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The allocated blocks whose contents these statements may change.
     fn changed_blocks(&self, body: &Stmts) -> HashSet<String> {
         let consts = self.callees.iter();
@@ -32638,6 +32995,9 @@ impl<'a> Body<'a> {
         let was_branch = self.in_branch;
         self.in_branch = true;
         let was_tail_branch = std::mem::replace(&mut self.tail_branch, false);
+        let was_naming = std::mem::replace(&mut self.naming, Naming::Free);
+        let was_joined = self.joined.clone();
+        let was_chain = self.free_chain;
         let was_loop = self.in_loop;
         self.in_loop = true;
         let outer_flag = std::mem::replace(&mut self.break_flag, flag.clone());
@@ -32696,12 +33056,16 @@ impl<'a> Body<'a> {
                 ));
             }
             let folded = fold_exits(without_final_ends(body));
+            // What the invariant leaves at the loop head is a name.
+            self.joined.clear();
+            self.free_chain = self.chained_ifs(&folded, &mut HashSet::new(), false);
             // Where the body ends in an `if` one arm of which leaves, the
             // start of its lines and whether `then` is the arm that falls
             // through to the closing brace.
             let mut tail_if = None;
             for (k, s) in folded.iter().enumerate() {
                 self.begin_stmt(s)?;
+                self.last_in_block = self.nothing_after(&folded[k + 1..]);
                 if matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     break;
@@ -32709,8 +33073,13 @@ impl<'a> Body<'a> {
                 if k + 1 == folded.len() {
                     tail_if = tail_if_arms(s).map(|arms| (self.lines.len(), arms));
                 }
+                self.tail_hint = k + 1 == folded.len() && tail_if.is_some();
                 self.env.push_stmt(s);
                 self.stmt(s)?;
+                self.tail_hint = false;
+                let mut joined = std::mem::take(&mut self.joined);
+                self.note_joined(s, &mut joined);
+                self.joined = joined;
             }
             self.at_call_unused()?;
             // Storage declared in the body belongs to the iteration, and the
@@ -32764,6 +33133,9 @@ impl<'a> Body<'a> {
         self.revive(&outer_slots);
         self.in_branch = was_branch;
         self.tail_branch = was_tail_branch;
+        self.naming = was_naming;
+        self.joined = was_joined;
+        self.free_chain = was_chain;
         self.in_loop = was_loop;
         self.break_flag = outer_flag;
         self.ghost_loop = outer_ghost;
@@ -34240,6 +34612,8 @@ impl<'a> Body<'a> {
                             _ => return Err("a `case` that is not a literal".to_string()),
                         };
                         restore(self);
+                        // Each case is checked against the `switch`'s `_ensures`.
+                        self.next_arm_hint = !ensures.is_empty();
                         arms.push((format!("({})", lit), self.branch(&br.body)?));
                         arm_blocks.push((self.blocks.clone(), &br.body));
                         if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
@@ -34248,6 +34622,7 @@ impl<'a> Body<'a> {
                     }
                 }
                 restore(self);
+                self.next_arm_hint = !ensures.is_empty();
                 arms.push(("_".to_string(), self.branch(default_branch)?));
                 arm_blocks.push((self.blocks.clone(), default_branch));
                 if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
@@ -34959,6 +35334,24 @@ impl<'a> Body<'a> {
                 let states_own = frame_clauses(self.tds, ensures)
                     .iter()
                     .any(|e| is_slprop_clause(self.tds, e));
+                let last_in_block = self.last_in_block;
+                let number = self.ifs;
+                self.ifs += 1;
+                let hinted =
+                    std::mem::take(&mut self.tail_hint) && !self.unhinted.contains(&number);
+                // Pulse infers the join of an `if` without annotation, and an
+                // arm that names a value has to say what it is again at its
+                // end (`Naming`).
+                let annotated = states_own
+                    || source_contract.is_some()
+                    || ensures.iter().any(|e| !live_only(e));
+                let arm_naming = |b: &Self, arm: &Stmts, other: &Stmts| match b.naming {
+                    _ if annotated => Naming::Free,
+                    Naming::Off => Naming::Off,
+                    _ => b.arm_naming(arm, other),
+                };
+                let then_naming = arm_naming(self, then_branch, else_branch);
+                let else_naming = arm_naming(self, else_branch, then_branch);
                 let mut fps: Vec<(String, String)> = Vec::new();
                 let nt = self.null_test(cond);
                 let pt = if nt.is_none() {
@@ -34992,12 +35385,45 @@ impl<'a> Body<'a> {
                     .iter()
                     .chain(else_branch.iter())
                     .any(|x| matches!(x.val, StmtT::If { .. }));
+                // So does one that reads an object the arms write, of a kind
+                // a name can stand for (`Naming`): the joined value then holds
+                // the old one once, not twice, and a condition that is a name
+                // is one atom for the solver to split on, not a term it
+                // evaluates again at every link of a chain.
+                let objects = if self.naming == Naming::Off || self.in_cond {
+                    HashSet::new()
+                } else {
+                    let t = self.names_touched(&[then_branch, else_branch]);
+                    self.nameable_writes(&t, self.slots.len()).1
+                };
+                let stores_old = self.in_branch
+                    && !self.tail_branch
+                    && (self.stores_old(then_branch, &objects)
+                        || self.stores_old(else_branch, &objects));
+                let mut read = Touched::default();
+                touch_expr(cond, &mut read);
+                let rereads = !annotated
+                    && !self.in_cond
+                    && !stores_old
+                    && read.vars.iter().any(|n| objects.contains(n))
+                    && match self.naming {
+                        Naming::Free => {
+                            !last_in_block
+                                && self.free_chain >= 2
+                                && Self::chained(cond, &objects, &self.joined)
+                        }
+                        Naming::Arm(_) => Self::arm_rebinds(cond, &objects, &self.joined),
+                        Naming::Off => false,
+                    };
                 let c = if nt.is_none()
                     && (matches!(strip_vattr(cond).val, ExprT::FnCall(..))
-                        || (nested && !is_fstar_name(&c)))
+                        || ((nested || rereads) && !is_fstar_name(&c)))
                 {
                     let t = self.fresh("cond");
                     self.lines.push(format!("let {} = {};", t, c));
+                    if let (true, Naming::Arm(named)) = (rereads, &mut self.naming) {
+                        *named = true;
+                    }
                     t
                 } else {
                     c
@@ -35039,6 +35465,8 @@ impl<'a> Body<'a> {
                 let outer_checkpoints = self.checkpoint_overlay_writes;
                 self.checkpoint_overlay_writes |= source_contract.is_some();
                 self.arm_stated = states_own;
+                self.next_arm_naming = Some(then_naming);
+                self.next_arm_hint = hinted || annotated;
                 let then = self.branch(then_branch);
                 if pt.is_some() && pt_live_then {
                     self.unguarded.pop();
@@ -35064,6 +35492,8 @@ impl<'a> Body<'a> {
                     self.unguarded.push(p.clone());
                 }
                 self.arm_stated = states_own;
+                self.next_arm_naming = Some(else_naming);
+                self.next_arm_hint = hinted || annotated;
                 let els = self.branch(else_branch);
                 self.checkpoint_overlay_writes = outer_checkpoints;
                 if pt.is_some() && !pt_live_then {
@@ -35357,6 +35787,11 @@ impl<'a> Body<'a> {
                     }
                 }
                 let pure_join = pure_join || join.is_some();
+                // Whether anything follows it is checked once the function is
+                // done (`misplaced_tails`).
+                if hinted {
+                    self.lines.push(format!("{}{}", TAIL, number));
+                }
                 self.lines.push(format!("if ({})", c));
                 if let Some(contract) = &source_contract {
                     self.lines.push(format!("  {contract}"));
@@ -35412,28 +35847,49 @@ impl<'a> Body<'a> {
                 // against the outer expectation from the `if`'s own.
                 if pure_join || states_own || source_contract.is_some() {
                     self.lines.push("();".to_string());
-                } else if !self.in_branch || self.tail_branch {
+                } else if self.naming == Naming::Free
+                    && !last_in_block
+                    && !self.in_cond
+                    && !stores_old
+                {
                     // Pulse joins what an arm writes as a `match` on the
                     // condition over the old value; a later condition reading
-                    // it would double the term. A fresh name keeps it once.
-                    let (t, _) = self.join_touched(&[then_branch, else_branch]);
-                    for s in &self.slots {
-                        if t.written.contains(&s.name)
-                            && s.init
-                            && self.env.local_type(&s.name).is_some_and(|ty| {
-                                matches!(
-                                    peel(self.tds, &ty).val,
-                                    TypeT::Bool
-                                        | TypeT::Int { .. }
-                                        | TypeT::SizeT
-                                        | TypeT::PtrdiffT
-                                )
-                            })
-                        {
-                            self.lines
-                                .push(format!("name_value ({});", s.pts_to("").trim_end()));
+                    // it would double the term. A fresh name keeps it once
+                    // (`Naming`). Nothing reads it after the last statement of
+                    // a block, whose end may instead be what the join is
+                    // checked against. Short of a chain (`free_chain`), only
+                    // a number local is named, at the top level of the
+                    // function or a tail arm.
+                    if self.free_chain >= 2 {
+                        let t = self.names_touched(&[then_branch, else_branch]);
+                        for n in self.nameable_writes(&t, self.slots.len()).0 {
+                            self.lines.push(format!("name_value ({});", n));
+                        }
+                    } else if !self.in_branch || self.tail_branch {
+                        let (t, _) = self.join_touched(&[then_branch, else_branch]);
+                        for s in &self.slots {
+                            if t.written.contains(&s.name)
+                                && s.init
+                                && self.env.local_type(&s.name).is_some_and(|ty| {
+                                    matches!(
+                                        peel(self.tds, &ty).val,
+                                        TypeT::Bool
+                                            | TypeT::Int { .. }
+                                            | TypeT::SizeT
+                                            | TypeT::PtrdiffT
+                                    )
+                                })
+                            {
+                                self.lines
+                                    .push(format!("name_value ({});", s.pts_to("").trim_end()));
+                            }
                         }
                     }
+                }
+                if (then.named || els.named)
+                    && let Naming::Arm(named) = &mut self.naming
+                {
+                    *named = true;
                 }
                 for (addr, key) in fps {
                     self.seeded
@@ -35515,13 +35971,23 @@ impl<'a> Body<'a> {
         Ok(())
     }
 
+    /// `rest_chained`, with `free_chain` counted for `stmts`.
     fn rest(&mut self, stmts: &[Rc<Stmt>]) -> Result<bool, String> {
+        let chain = self.chained_ifs(without_final_ends(stmts), &mut self.joined.clone(), false);
+        let outer_chain = std::mem::replace(&mut self.free_chain, chain);
+        let r = self.rest_chained(stmts);
+        self.free_chain = outer_chain;
+        r
+    }
+
+    fn rest_chained(&mut self, stmts: &[Rc<Stmt>]) -> Result<bool, String> {
         let stmts = without_final_ends(stmts);
         for (i, s) in stmts.iter().enumerate() {
             if self.diverged {
                 return Ok(false);
             }
             self.begin_stmt(s)?;
+            self.last_in_block = self.nothing_after(&stmts[i + 1..]);
             if let StmtT::If {
                 cond,
                 then_branch,
@@ -35927,8 +36393,18 @@ impl<'a> Body<'a> {
                     return r;
                 }
                 _ => {
+                    // An `if` in tail position is checked arm by arm against
+                    // the postcondition, as a loop body's last is against the
+                    // invariant.
+                    self.tail_hint =
+                        self.last_in_block && !self.returns_early() && tail_if_arms(s).is_some();
                     self.env.push_stmt(s);
-                    self.stmt(s)?;
+                    let r = self.stmt(s);
+                    self.tail_hint = false;
+                    r?;
+                    let mut joined = std::mem::take(&mut self.joined);
+                    self.note_joined(s, &mut joined);
+                    self.joined = joined;
                 }
             }
         }
@@ -36150,6 +36626,8 @@ impl<'a> Body<'a> {
         let outer_prescattered = self.prescattered.clone();
         let outer_in_branch = std::mem::replace(&mut self.in_branch, true);
         let outer_tail_branch = std::mem::replace(&mut self.tail_branch, true);
+        let outer_naming = std::mem::replace(&mut self.naming, Naming::Free);
+        let outer_joined = self.joined.clone();
         let outer_diverged = std::mem::replace(&mut self.diverged, false);
 
         let out = self
@@ -36157,6 +36635,8 @@ impl<'a> Body<'a> {
             .map(|v| (std::mem::take(&mut self.lines), v, self.diverged));
 
         self.tail_branch = outer_tail_branch;
+        self.naming = outer_naming;
+        self.joined = outer_joined;
         self.diverged = outer_diverged;
         self.in_branch = outer_in_branch;
         self.open_elems = outer_open;
@@ -36180,6 +36660,17 @@ impl<'a> Body<'a> {
     /// to agree on.
     fn branch(&mut self, stmts: &Stmts) -> Result<BranchResult, String> {
         let stated = std::mem::take(&mut self.arm_stated);
+        let naming = self.next_arm_naming.take().unwrap_or(Naming::Free);
+        let hinted = std::mem::take(&mut self.next_arm_hint);
+        let outer_naming = std::mem::replace(&mut self.naming, naming);
+        let touched = matches!(naming, Naming::Arm(_)).then(|| self.names_touched(&[stmts]));
+        // An arm's chain links are its own, or an enclosing arm's; a `Free`
+        // arm goes on from the block it is in.
+        let inherited = match (naming, outer_naming) {
+            (Naming::Free, _) | (_, Naming::Arm(_)) => self.joined.clone(),
+            _ => HashSet::new(),
+        };
+        let outer_joined = std::mem::replace(&mut self.joined, inherited);
         let mark = self.slots.len();
         let outer_union_values = self.union_values.clone();
         // What the enclosing slots hold before the arm runs. An arm is one
@@ -36225,6 +36716,11 @@ impl<'a> Body<'a> {
             stmts.to_vec()
         };
         let leaves = exits(&folded);
+        let chain = match naming {
+            Naming::Free => self.chained_ifs(&folded, &mut self.joined.clone(), false),
+            _ => 0,
+        };
+        let outer_chain = std::mem::replace(&mut self.free_chain, chain);
         // Where the arm ends in an `if`, the start of its lines and which of
         // its arms fall through.
         let mut tail_if = None;
@@ -36234,9 +36730,11 @@ impl<'a> Body<'a> {
                     break;
                 }
                 self.begin_stmt(s)?;
+                self.last_in_block = self.nothing_after(&folded[k + 1..]);
                 if k + 1 == folded.len() {
                     tail_if = tail_if_arms(s).map(|arms| (self.lines.len(), arms));
                 }
+                self.tail_hint = hinted && k + 1 == folded.len() && tail_if.is_some();
                 if self.returns_early() && matches!(s.val, StmtT::Goto(_)) {
                     self.rest(std::slice::from_ref(s))?;
                     return Ok(true);
@@ -36279,22 +36777,40 @@ impl<'a> Body<'a> {
                 }
                 self.env.push_stmt(s);
                 self.stmt(s)?;
+                self.tail_hint = false;
+                let mut joined = std::mem::take(&mut self.joined);
+                self.note_joined(s, &mut joined);
+                self.joined = joined;
             }
             if !self.diverged {
                 self.at_call_unused()?;
             }
             Ok(false)
         })();
+        self.tail_hint = false;
+        self.joined = outer_joined;
+        self.free_chain = outer_chain;
 
         self.tail_branch = outer_tail_branch;
         self.in_branch = outer_in_branch;
+        let arm_naming = std::mem::replace(&mut self.naming, outer_naming);
         let diverged = std::mem::replace(&mut self.diverged, outer_diverged);
         let out = (|| {
             // A diverging arm has `pure False` in hand, which subsumes every
             // frame it is still holding; releasing them would be emitting
             // steps after the program has stopped.
             let returned = result?;
+            // An arm Pulse checks against a known end has nothing to name
+            // for, and a name would take a trailing `if` out of tail position.
+            let named = !returned && !diverged && !hinted && arm_naming == Naming::Arm(true);
             if !returned && !diverged {
+                // Ahead of the release, which is then not moved into a
+                // trailing `if`: the names have to come after its join.
+                if let (true, Some(t)) = (named, &touched) {
+                    for n in self.nameable_writes(t, mark).0 {
+                        self.lines.push(format!("name_value_refined ({});", n));
+                    }
+                }
                 let released = self.lines.len();
                 if !leaves {
                     self.end_seeds(outer_seeded.len(), mark, stated);
@@ -36339,6 +36855,7 @@ impl<'a> Body<'a> {
                 out_params: std::mem::take(&mut self.out_params),
                 asserted_uninit: std::mem::take(&mut self.asserted_uninit),
                 asserted_pieces: std::mem::take(&mut self.asserted_pieces),
+                named,
             })
         })();
 
@@ -41090,6 +41607,15 @@ fn emit_body(
         frame_slots: Vec::new(),
         join_written: None,
         main_frames,
+        naming: Naming::Free,
+        next_arm_naming: None,
+        last_in_block: false,
+        tail_hint: false,
+        next_arm_hint: false,
+        ifs: 0,
+        unhinted: HashSet::new(),
+        joined: HashSet::new(),
+        free_chain: 0,
         next_if_contract: None,
         at_call: None,
         at_call_live: None,
@@ -41228,7 +41754,24 @@ fn emit_body(
         let _ = b.give_storage(&n, &a.ty);
     }
 
-    b.rest(&defn.body)?;
+    // Whether an `if` is the tail of its block (`tail_hint`) is only known
+    // once the code around it is: what an enclosing `if` or loop adds at the
+    // end of an arm or a body comes after it. So the body is translated
+    // again without the hint for each `if` that turned out to be followed by
+    // something, until none is. Each round withdraws it from more `if`s.
+    let start = b.clone();
+    loop {
+        b.rest(&defn.body)?;
+        let misplaced = misplaced_tails(&b.lines);
+        if misplaced.is_empty() {
+            break;
+        }
+        let mut unhinted = std::mem::take(&mut b.unhinted);
+        unhinted.extend(misplaced);
+        b = start.clone();
+        b.unhinted = unhinted;
+    }
+    b.lines.retain(|l| !l.trim_start().starts_with(TAIL));
     if b.next_if_contract.is_some() {
         return Err("unused next conditional proof annotation".into());
     }
@@ -41602,6 +42145,38 @@ fn tail_if_arms(s: &Stmt) -> Option<(bool, bool)> {
         }
         _ => None,
     }
+}
+
+/// What goes before an `if` translated with `tail_hint`, followed by its
+/// number, until the function is done (`misplaced_tails`). It is a location
+/// marker to everything else.
+const TAIL: &str = "//\u{1}tail ";
+
+/// The numbers of the `if`s translated with `tail_hint` in a function's
+/// finished lines that are followed by anything but location markers in
+/// their block. Pulse joins the arms of such an `if`, so they cannot go
+/// without naming what they write (`Naming`). An `if` ends at the first `};`
+/// indented as its `TAIL` line is, and its block at the first line indented
+/// less.
+fn misplaced_tails(lines: &[String]) -> Vec<usize> {
+    let depth = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some(Ok(number)) = l.trim_start().strip_prefix(TAIL).map(str::parse) else {
+            continue;
+        };
+        let d = depth(l);
+        let mut after = lines[i + 1..].iter();
+        let close = after.find(|l| depth(l) < d || (depth(l) == d && l[d..] == *"};"));
+        if close.is_none_or(|l| depth(l) < d)
+            || after
+                .take_while(|l| depth(l) >= d)
+                .any(|l| !l.trim_start().starts_with(MARK))
+        {
+            out.push(number);
+        }
+    }
+    out
 }
 
 /// Move the release lines from `released` on into the arms of the `if` whose
