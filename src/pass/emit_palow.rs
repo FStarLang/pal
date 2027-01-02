@@ -19833,6 +19833,9 @@ struct Body<'a> {
     /// folded back into one value, so `?:`, `&&` and `||` keep their arms as
     /// values rather than giving each its own branch.
     inlining: usize,
+    /// How many ghost steps standing inside an expression have been emitted,
+    /// so that `inline` can tell one ran among the lines it folds.
+    expr_steps: usize,
     /// Variables bound by a quantifier in an assertion. They have no storage,
     /// so they resolve to their own name rather than through a slot.
     spec_binders: HashMap<String, String>,
@@ -25162,6 +25165,7 @@ impl<'a> Body<'a> {
             }
         }
         let before = self.lines.len();
+        let steps = self.expr_steps;
         self.inlining += 1;
         let r = self.rvalue(e);
         self.inlining -= 1;
@@ -25179,6 +25183,13 @@ impl<'a> Body<'a> {
                 return self.ghost_value(e).ok_or(why);
             }
         };
+        // A ghost step's `let` is the author's, not a load's binding: folded
+        // into the value, what it states would be dropped unchecked. The lines
+        // stay statements, as for any other step, and a guard takes the block
+        // form, which runs them on every evaluation.
+        if self.expr_steps != steps {
+            return Ok(v);
+        }
         let added: Vec<String> = self.lines[before..].to_vec();
         let v0 = v.clone();
         let mut bound = Vec::new();
@@ -27049,6 +27060,9 @@ impl<'a> Body<'a> {
                 let was = std::mem::replace(&mut self.keep_reads, true);
                 let t = self.inline_pulse(code);
                 self.keep_reads = was;
+                // As after a statement's step: an object a later step names is
+                // named where that step runs, not by the name this one gave it.
+                self.ghost_named.clear();
                 let hint = flatten_fragment(t?.trim())?;
                 if hint.starts_with("pal_next_if ") {
                     return Err(
@@ -27058,6 +27072,7 @@ impl<'a> Body<'a> {
                     );
                 }
                 self.lines.push(format!("{};", hint));
+                self.expr_steps += 1;
                 self.rvalue(x)
             }
             ExprT::Var(v) => {
@@ -41012,6 +41027,7 @@ fn emit_body(
         tail_branch: false,
         in_guard: false,
         inlining: 0,
+        expr_steps: 0,
         spec_binders: HashMap::new(),
         ret_binding: None,
         fp_witness: None,

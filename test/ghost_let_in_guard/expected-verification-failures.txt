@@ -1,0 +1,13 @@
+FuncImpl_in_while_bad
+FuncImpl_in_while_exit_bad
+FuncImpl_in_while_entry_bad
+FuncImpl_scope_bad
+FuncImpl_in_and_bad
+FuncImpl_in_or_bad
+FuncImpl_in_cond_bad
+FuncImpl_in_for_bad
+FuncImpl_in_do_continue_bad
+FuncImpl_in_field_bad
+FuncImpl_in_nested_bad
+FuncImpl_decl_named_bad
+FuncImpl_within_restore_bad

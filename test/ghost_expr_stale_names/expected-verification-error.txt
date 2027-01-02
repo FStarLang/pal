@@ -1,0 +1,3 @@
+Failed to prove pure property: ‘5 == 0’
+‘Int32.v (struct_counter_upd_n (Mkstruct_counter 0l 0l) 5l).fld_n == 0’
+Failed to prove pure property: ‘loc_b == loc_a’
