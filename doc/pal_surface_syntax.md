@@ -195,6 +195,8 @@ Pure builtins with a Pulse model may be used in specifications too, e.g. `__buil
 
 In function bodies, an integer constant expression built from literals and operators (`(size_t)-1/UCHAR_MAX`, `ONES * (UCHAR_MAX/2+1)`) is emitted as a single literal of its type, so it carries no overflow or division obligations. Expressions mentioning `sizeof`/`_Alignof`, enumerators, or whose evaluation is undefined (`INT_MAX + 1`) are translated operator by operator as before (`test/int_const_fold`).
 
+In a function body, the outermost size of a local array (`int32_t a[n++];`) is translated where C evaluates it, unless the local is `_pal_ignore`, which drops it with its initializer. PAL translates any other type without its variable-length array sizes, so it refuses one that may have side effects (any call counts, even to a `_pure` function): in `sizeof`, `_Alignof`, `_Countof`, a cast, a compound literal or `typeof`, further inside the type of a local, under `_Atomic`, or anywhere in a parameter of a definition, whose sizes C evaluates on entry, a `sizeof` or cast within one included (`test/vla_size_effects`, `test/vla_size_effects_bad`).
+
 In function bodies, `__builtin_mul_overflow(a, b, result)` supports unsigned
 operands of at most 64 bits and a nonvolatile unsigned 32-bit destination.
 The definition-backed `Pulse.Lib.C.Palow.Checked` operation always writes the
