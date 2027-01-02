@@ -928,6 +928,12 @@ pub struct TypeLayout {
     /// A bit-field is addressed by the byte range its storage unit occupies
     /// plus its position inside it, and this is the second half of that.
     pub field_bit_offsets: Vec<(Rc<str>, u64)>,
+    /// The type is known to have the layout C's rules give its members, as
+    /// the translation represents them, on every target: see
+    /// `isLaidOutByRules` in cpp/impl.cpp, which lists what qualifies. Only
+    /// `--portable` cares, which lays such a type out again for the other
+    /// pointer width (see `pass::portable`). False unless shown otherwise.
+    pub by_rules: bool,
 }
 
 /// Target-specific layout of every named C type in the translation unit.

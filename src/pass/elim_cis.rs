@@ -220,6 +220,8 @@ pub fn elim_simple_cis(_diags: &mut Diagnostics, tu: &mut TranslationUnit) {
                     align: l.align,
                     field_offsets: vec![(info.named_field.val.name().val.clone(), 0)],
                     field_bit_offsets: Vec::new(),
+                    // The other members still count towards the size.
+                    by_rules: false,
                 },
             ));
         }

@@ -1691,6 +1691,11 @@ struct Typedefs<'a> {
     /// See [`own_part_clauses`]. Keyed by `struct X` or `union X`, and one of
     /// each for the same reason.
     part_clauses: RefCell<HashMap<String, Option<Vec<Rc<Expr>>>>>,
+    /// Under `--portable`, for each struct, the fields followed by padding at
+    /// either pointer width. The padding after them is emitted even where it
+    /// is empty, so that both widths' translations have the same shape and
+    /// can be merged. See `portable.rs`.
+    forced_gaps: HashMap<String, HashSet<String>>,
 }
 
 impl<'a> Typedefs<'a> {
@@ -1769,6 +1774,7 @@ impl<'a> Typedefs<'a> {
             files: RefCell::new(Vec::new()),
             value_clauses: RefCell::new(HashMap::new()),
             part_clauses: RefCell::new(HashMap::new()),
+            forced_gaps: HashMap::new(),
             typedefs: m,
             structs: HashMap::new(),
             unions: HashMap::new(),
@@ -1940,6 +1946,7 @@ fn describe(ty: &Type) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct PalowModule {
     pub module_name: String,
     /// The implementation, `None` for a module that is only an interface:
@@ -13974,17 +13981,21 @@ fn emit_struct(tds: &Typedefs, name: &str) -> String {
     let mut sorted: Vec<&StructField> = si.fields.iter().collect();
     sorted.sort_by_key(|f| f.offset);
     let mut cursor = 0u64;
+    let forced = tds.forced_gaps.get(name);
+    let forced_after =
+        |f: Option<&&StructField>| f.is_some_and(|f| forced.is_some_and(|g| g.contains(&f.name)));
+    let mut prev: Option<&StructField> = None;
     for f in &sorted {
-        if f.offset > cursor {
+        if f.offset > cursor || (f.offset == cursor && forced_after(prev.as_ref())) {
             gaps.push((cursor, f.offset - cursor));
         }
         cursor = cursor.max(f.offset + f.size);
+        prev = Some(f);
     }
-    let flex_padding = si
-        .fields
-        .last()
-        .filter(|f| matches!(f.shape, FieldShape::Flex { .. }) && si.size > f.offset);
-    if si.size > cursor && flex_padding.is_none() {
+    let flex_padding = flex_tail_padding(tds, name, si);
+    if flex_padding.is_none()
+        && (si.size > cursor || (si.size == cursor && forced_after(prev.as_ref())))
+    {
         gaps.push((cursor, si.size - cursor));
     }
     // A struct with no members has no bytes, but it still occupies a range --
@@ -14294,7 +14305,8 @@ fn emit_struct_bytes(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> String 
         .map(Region::Field)
         .chain(gaps.iter().map(|(off, n)| Region::Gap(*off, *n)))
         .collect();
-    regions.sort_by_key(|r| r.offset());
+    // An empty gap goes before the field that starts where it does.
+    regions.sort_by_key(|r| (r.offset(), matches!(r, Region::Field(_))));
 
     let at = |off: u64| {
         if off == 0 {
@@ -14430,6 +14442,12 @@ fn emit_struct_bytes(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> String 
         r += &format!("  drop_mem_pts_to_nil {};\n", at);
     }
     let mut accs: Vec<String> = Vec::new();
+    // The regions joined into the one at `a` so far. The joins run left to
+    // right at the end, except that an empty gap -- one only `--portable`
+    // asks for -- is joined as soon as it is named: it shares its address
+    // with the field after it, and left in the context it would be the
+    // first candidate when that field's bytes are looked for.
+    let mut joined = 0;
     for (k, reg) in regions.iter().enumerate() {
         let v = format!("r{}", k);
         match reg {
@@ -14475,6 +14493,12 @@ fn emit_struct_bytes(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> String 
                     at = at(*off),
                     n = n
                 );
+                if *n == 0 && k > 0 {
+                    for reg in &regions[joined + 1..=k] {
+                        r += &format!("  mem_join a {}sz;\n", reg.offset());
+                    }
+                    joined = k;
+                }
             }
         }
         accs.push(if k == 0 {
@@ -14483,7 +14507,7 @@ fn emit_struct_bytes(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> String 
             format!("(append {} {})", accs[k - 1], v)
         });
     }
-    for reg in regions.iter().skip(1) {
+    for reg in regions.iter().skip(joined + 1) {
         r += &format!("  mem_join a {}sz;\n", reg.offset());
     }
     // Associate the suffixes once, then expose each field with two slice
@@ -14594,7 +14618,11 @@ fn emit_struct_bytes(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> String 
     // ---- conceal: bytes to fields ----
     let mut w = String::new();
     let mut hi = si.size;
-    for reg in regions.iter().skip(1).rev() {
+    // An empty gap -- one only `--portable` asks for -- is not split off but
+    // conjured just before the padding is folded: split off, it would share
+    // its address with the field after it while that field is concealed.
+    let empty_gap = |r: &&Region| matches!(r, Region::Gap(_, 0));
+    for reg in regions.iter().skip(1).rev().filter(|r| !empty_gap(r)) {
         let off = reg.offset();
         w += &format!("  mem_split a {}sz;\n", off);
         w += &format!("  slice_prefix b {hi} 0 {off};\n", hi = hi, off = off);
@@ -14625,6 +14653,13 @@ fn emit_struct_bytes(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> String 
             f.shape.pts_to_at(&at(f.offset), "p", &val),
             f.shape
                 .pts_to_at(&format!("(a +! {}_offsetof_{})", sn, f.name), "p", &val)
+        );
+    }
+    for reg in regions.iter().skip(1).filter(empty_gap) {
+        w += &format!(
+            "  mem_pts_to_nil {at} p (slice b {lo} {lo});\n",
+            at = at(reg.offset()),
+            lo = reg.offset()
         );
     }
     c += &format!(
@@ -14805,6 +14840,25 @@ fn {f}_read (a: ptr) (#p: perm) (#xs: erased (xs: Seq.seq {t} {{ Seq.length xs =
         .replace("}}", "}")
 }
 
+/// The flexible array member that tail padding follows, if any: the struct's
+/// fixed size then goes beyond where the array starts. With `--portable` also
+/// one it follows at the other pointer width, see `Typedefs::forced_gaps`; the
+/// padding is then empty here.
+fn flex_tail_padding<'a>(
+    tds: &Typedefs,
+    name: &str,
+    si: &'a StructInfo,
+) -> Option<&'a StructField> {
+    si.fields.last().filter(|f| {
+        matches!(f.shape, FieldShape::Flex { .. })
+            && (si.size > f.offset
+                || tds
+                    .forced_gaps
+                    .get(name)
+                    .is_some_and(|g| g.contains(&f.name)))
+    })
+}
+
 /// The storage operations for a struct whose last field is a flexible array
 /// member.
 ///
@@ -14859,7 +14913,7 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
         .filter(|f| !std::ptr::eq(*f, flex))
         .collect();
     let flex_at = format!("(a +! {}_offsetof_{})", sn, flex.name);
-    let padded = si.size > flex.offset;
+    let padded = flex_tail_padding(tds, name, si).is_some();
     let padding_arg = if padded { " (SizeT.v n)" } else { "" };
     // Storage the source is going to fill one element at a time, which is
     // the `option` view: `array_pts_to_uninit` hides the sequence, and a
@@ -14969,12 +15023,15 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
 
     // The carve, as in the general case, except that the tail is claimed at
     // the length that was asked for rather than at one the type fixed.
-    let mut bounds: Vec<u64> = si
+    // Each boundary says whether a field may start there; only an empty gap
+    // -- one that only `--portable` asks for, see `Typedefs::forced_gaps` --
+    // says no. It starts where the next field does, and is split off after it.
+    let mut bounds: Vec<(u64, bool)> = si
         .fields
         .iter()
-        .map(|f| f.offset)
-        .chain(gaps.iter().map(|(off, _)| *off))
-        .filter(|off| *off != 0)
+        .map(|f| (f.offset, true))
+        .chain(gaps.iter().map(|(off, n)| (*off, *n != 0)))
+        .filter(|(off, _)| *off != 0)
         .collect();
     bounds.sort_unstable();
     bounds.dedup();
@@ -15033,9 +15090,9 @@ fn emit_struct_flex_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> 
                 "  mem_pts_to_fits a;\n  mem_split a ({sn}_padding_offset (SizeT.v n));\n"
             );
         }
-        for off in bounds.iter().rev() {
+        for (off, starts_field) in bounds.iter().rev() {
             alloc += &format!("  mem_split a {}sz;\n", off);
-            match field_at(*off) {
+            match field_at(*off).filter(|_| *starts_field) {
                 Some(f) if std::ptr::eq(f, flex) => {
                     if zeroed {
                         alloc += &format!(
@@ -15364,13 +15421,18 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
     }
 
     // Every boundary inside the object, in the order the splits have to run.
-    let mut bounds: Vec<u64> = si
+    // Each says whether a field may start there; only an empty gap -- one
+    // that only `--portable` asks for, see `Typedefs::forced_gaps` -- says
+    // no. It starts where the next field does: it is split off after that
+    // field going down, and joined before it going up, as a gap of any other
+    // length would be.
+    let mut bounds: Vec<(u64, bool)> = si
         .fields
         .iter()
         .filter(|f| f.size > 0)
-        .map(|f| f.offset)
-        .chain(gaps.iter().map(|(off, _)| *off))
-        .filter(|off| *off != 0)
+        .map(|f| (f.offset, true))
+        .chain(gaps.iter().map(|(off, n)| (*off, *n != 0)))
+        .filter(|(off, _)| *off != 0)
         .collect();
     bounds.sort_unstable();
     bounds.dedup();
@@ -15461,9 +15523,18 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
     let field_at = |off: u64| si.fields.iter().find(|f| f.offset == off && f.size > 0);
     // In a wide struct each piece is carved, and joined back, by a ghost
     // function of its own, which sees only the bytes not yet carved.
-    let piecewise = si.fields.len() > PIECEWISE_FIELDS;
-    let starts: Vec<u64> = std::iter::once(0).chain(bounds.iter().copied()).collect();
-    let end_of = |off: u64| bounds.iter().copied().find(|b| *b > off).unwrap_or(si.size);
+    let piecewise =
+        si.fields.len() > PIECEWISE_FIELDS && bounds.iter().all(|&(_, starts_field)| starts_field);
+    let starts: Vec<u64> = std::iter::once(0)
+        .chain(bounds.iter().map(|&(off, _)| off))
+        .collect();
+    let end_of = |off: u64| {
+        bounds
+            .iter()
+            .map(|&(b, _)| b)
+            .find(|b| *b > off)
+            .unwrap_or(si.size)
+    };
     let piece = |off: u64| match field_at(off) {
         Some(f) => f
             .shape
@@ -15507,9 +15578,9 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
             alloc += &format!("  {sn}__claim_at_{off} a;\n");
         }
     }
-    for off in bounds.iter().rev().filter(|_| !piecewise) {
+    for (off, starts_field) in bounds.iter().rev().filter(|_| !piecewise) {
         alloc += &format!("  mem_split a {}sz;\n", off);
-        if let Some(f) = field_at(*off) {
+        if let Some(f) = field_at(*off).filter(|_| *starts_field) {
             align_at(f, &mut alloc);
             claim_at(f, &mut alloc);
         }
@@ -15624,8 +15695,8 @@ fn emit_struct_storage(tds: &Typedefs, name: &str, gaps: &[(u64, u64)]) -> Strin
     if let Some(f) = field_at(0).filter(|_| !piecewise) {
         reveal_at(f, &mut free);
     }
-    for off in bounds.iter().filter(|_| !piecewise) {
-        if let Some(f) = field_at(*off) {
+    for (off, starts_field) in bounds.iter().filter(|_| !piecewise) {
+        if let Some(f) = field_at(*off).filter(|_| *starts_field) {
             reveal_at(f, &mut free);
         }
         free += &format!("  mem_join a {}sz;\n", off);
@@ -17744,7 +17815,158 @@ pub fn emit_palow(
     split_invariants: bool,
 ) -> Vec<PalowModule> {
     SPLIT_INVARIANTS.store(split_invariants, std::sync::atomic::Ordering::Relaxed);
+    // Under `--portable` the pointer width is not known either, so the
+    // translation is made for both widths and merged. See `portable.rs`.
+    let other = portable.then(|| super::portable::other_width(tu)).flatten();
+    let no_gaps = HashMap::new();
+    let gaps = other.as_ref().map_or(&no_gaps, |(_, g)| g);
+    let mut modules = emit_modules(tu, header_statics, has_errors, portable, gaps);
+    if let Some((other, gaps)) = &other {
+        let others = emit_modules(other, header_statics, has_errors, portable, gaps);
+        let wide_first = tu.pointer_size == 8;
+        let merged = merge_widths(&mut modules, &others, wide_first);
+        // A module that was not merged is the one `--portable` made before:
+        // the single-width translation, without the padding `forced_gaps`
+        // adds for the merge. If some were merged, that is the wide one,
+        // whose names the merged ones use.
+        let plain = |tu| emit_modules(tu, header_statics, has_errors, portable, &no_gaps);
+        if merged.iter().all(|m| !m) {
+            modules = plain(tu);
+        } else if merged.iter().any(|m| !m) {
+            let wide = plain(if wide_first { tu } else { other });
+            if wide.len() == modules.len()
+                && wide
+                    .iter()
+                    .zip(&modules)
+                    .all(|(w, m)| w.module_name == m.module_name)
+            {
+                for ((m, w), merged) in modules.iter_mut().zip(wide).zip(&merged) {
+                    if !merged {
+                        *m = w;
+                    }
+                }
+            } else {
+                modules = plain(tu);
+            }
+        }
+    }
+    for m in &mut modules {
+        if let Some(c) = &m.code {
+            m.code = Some(widen_sizet_literals(c));
+        }
+        if let Some(i) = &m.iface {
+            m.iface = Some(widen_sizet_literals(i));
+        }
+    }
+    modules
+}
+
+/// Replace each module's text by the one `portable::merge` makes of it and
+/// its translation for the other pointer width. A module the two translations
+/// do not agree on up to numerals and a consistent renaming of generated names
+/// is not replaced, and none is if the two translations are not made of the
+/// same modules. Which ones were replaced is returned; the caller decides what
+/// the others become.
+fn merge_widths(
+    modules: &mut [PalowModule],
+    others: &[PalowModule],
+    wide_first: bool,
+) -> Vec<bool> {
+    use super::portable::{consistent_renames, defined_names, merge};
+    let none = vec![false; modules.len()];
+    if modules.len() != others.len()
+        || modules
+            .iter()
+            .zip(others)
+            .any(|(m, o)| m.module_name != o.module_name)
+    {
+        return none;
+    }
+    let (wides, narrows) = if wide_first {
+        (&*modules, others)
+    } else {
+        (others, &*modules)
+    };
+    let defs = |ms: &[PalowModule]| {
+        let mut d = HashSet::new();
+        for m in ms {
+            for t in [&m.code, &m.iface].into_iter().flatten() {
+                d.extend(defined_names(t));
+            }
+        }
+        d
+    };
+    let (wide_defs, narrow_defs) = (defs(wides), defs(narrows));
+    // Each module's merged texts and the names they rename.
+    let mut merged: Vec<Option<(Option<String>, Option<String>)>> = Vec::new();
+    let mut renames = Vec::new();
+    for (w, n) in wides.iter().zip(narrows) {
+        let mut mine = Vec::new();
+        let mut pick = |a: &Option<String>, b: &Option<String>| -> Option<Option<String>> {
+            match (a, b) {
+                (None, None) => Some(None),
+                (Some(a), Some(b)) => merge(a, b, &mut mine).map(Some),
+                _ => None,
+            }
+        };
+        let m = match (pick(&w.code, &n.code), pick(&w.iface, &n.iface)) {
+            (Some(c), Some(i)) if consistent_renames(&mine, &wide_defs, &narrow_defs) => {
+                renames.extend(mine);
+                Some((c, i))
+            }
+            _ => None,
+        };
+        merged.push(m);
+    }
+    // The renaming has to be one renaming across all the modules, since one
+    // module names what another defines.
+    if !consistent_renames(&renames, &wide_defs, &narrow_defs) {
+        return none;
+    }
+    let rename = |t: Option<String>| t.map(|t| super::portable::rename_narrow_bodies(&t, &renames));
+    let mut done = Vec::with_capacity(modules.len());
+    for ((m, o), merged) in modules.iter_mut().zip(others).zip(merged) {
+        let merged = merged.and_then(|(code, iface)| {
+            let merged = PalowModule {
+                code: rename(code),
+                iface: rename(iface),
+                ..m.clone()
+            };
+            says_what_either_does_not_translate(&merged, m, o).then_some(merged)
+        });
+        done.push(merged.is_some());
+        if let Some(merged) = merged {
+            *m = merged;
+        }
+    }
+    done
+}
+
+/// Whether a merged module still reports each thing that one of the two
+/// translations it was made from could not express. A body translated for one
+/// width only is `admit()` in the other's branch, and that has to be an error
+/// whichever width clang parsed for.
+fn says_what_either_does_not_translate(
+    merged: &PalowModule,
+    a: &PalowModule,
+    b: &PalowModule,
+) -> bool {
+    let said = |m: &PalowModule| -> HashSet<String> {
+        weakenings(m).into_iter().map(|(why, _)| why).collect()
+    };
+    let merged = said(merged);
+    [a, b].iter().all(|m| said(m).is_subset(&merged))
+}
+
+fn emit_modules(
+    tu: &TranslationUnit,
+    header_statics: &[super::linkage::HeaderStatic],
+    has_errors: bool,
+    portable: bool,
+    forced_gaps: &HashMap<String, HashSet<String>>,
+) -> Vec<PalowModule> {
     let mut tds = Typedefs::new(tu);
+    tds.forced_gaps = forced_gaps.clone();
     let mut base = Env::new();
     for decl in &tu.decls {
         base.push_decl(decl);
@@ -18664,10 +18886,7 @@ pub fn emit_palow(
     let files = mark_files(&tds.files.borrow(), &tu.main_file_names);
     for m in &mut modules {
         if let Some(c) = &m.code {
-            m.code = Some(resolve_marks(&widen_sizet_literals(c), &files));
-        }
-        if let Some(i) = &m.iface {
-            m.iface = Some(widen_sizet_literals(i));
+            m.code = Some(resolve_marks(c, &files));
         }
     }
     modules
@@ -19146,6 +19365,58 @@ mod module_import_tests {
             module: module.to_owned(),
             code: code.to_owned(),
             origin: None,
+        }
+    }
+
+    /// Merges one module's two translations, with clang parsing for 8-byte
+    /// pointers or for 4-byte ones: the merged text, if it was merged, and
+    /// the errors it makes `pal` report.
+    fn merged_widths(
+        wide: &str,
+        narrow: &str,
+        host_is_wide: bool,
+    ) -> (Option<String>, Vec<String>) {
+        let module = |code: &str| PalowModule {
+            module_name: "Func_f".to_string(),
+            code: Some(code.to_string()),
+            iface: None,
+            origin: None,
+        };
+        let (host, other) = if host_is_wide {
+            (wide, narrow)
+        } else {
+            (narrow, wide)
+        };
+        let mut modules = [module(host)];
+        let merged = merge_widths(&mut modules, &[module(other)], host_is_wide);
+        let errors = weakenings(&modules[0]).into_iter().map(|e| e.0).collect();
+        (merged[0].then(|| modules[0].code.clone().unwrap()), errors)
+    }
+
+    #[test]
+    fn a_body_translated_for_one_width_only_is_an_error() {
+        let f = |body: &str| {
+            format!("module Func_f\n\nfn func_f (n: t)\n  ensures emp\n{{\n{body}}}\n")
+        };
+        let (good, bad) = (f("  g n\n"), f("  admit() (* body: no such cast *)\n"));
+        for host_is_wide in [true, false] {
+            for (wide, narrow) in [(&good, &bad), (&bad, &good)] {
+                let (code, errors) = merged_widths(wide, narrow, host_is_wide);
+                assert_eq!(code.unwrap().matches("admit()").count(), 1);
+                assert_eq!(errors, ["its body is not translated: no such cast"]);
+            }
+        }
+    }
+
+    #[test]
+    fn modules_whose_merge_would_hide_an_error_are_not_merged() {
+        // A merged text keeps the comments of one width.
+        let f = |note: &str| format!("module Func_f\n\n{note}\nlet x = 1\n");
+        let wide = f("(* a note *)");
+        let narrow = f("(* contract dropped: no such cast *)");
+        for host_is_wide in [true, false] {
+            let (code, _) = merged_widths(&wide, &narrow, host_is_wide);
+            assert_eq!(code, None);
         }
     }
 
