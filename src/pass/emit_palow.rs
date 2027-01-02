@@ -21502,6 +21502,18 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The local whose block `p` points into -- `b`, or `b` plus or minus an
+    /// offset -- once `free(b)` has given the block back.
+    fn freed_base(&self, p: &Expr) -> Option<String> {
+        match &strip_vattr(p).val {
+            ExprT::Var(v) if self.blocks.iter().any(|b| b.freed && self.holds(&v.val, b)) => {
+                Some(v.val.to_string())
+            }
+            ExprT::BinOp(BinOp::Add | BinOp::Sub, a, _) => self.freed_base(a),
+            _ => None,
+        }
+    }
+
     fn stable_ptr(&self, e: &Expr) -> bool {
         match &strip_vattr(e).val {
             ExprT::Var(v) => {
@@ -21748,6 +21760,12 @@ impl<'a> Body<'a> {
                 {
                     self.rvalue(inner)
                 }
+                // What a freed block held is gone, however the pointer into
+                // it is spelled.
+                _ if self.freed_base(inner).is_some() => Err(format!(
+                    "a dereference of `{}`'s block after it is freed",
+                    self.freed_base(inner).unwrap_or_default()
+                )),
                 ExprT::Var(v) => Err(format!(
                     "a dereference of local `{}`, whose target the contract does not grant",
                     v.val
@@ -21769,6 +21787,31 @@ impl<'a> Body<'a> {
                 // slprop matching decide -- which is where the honesty is: if
                 // the splice did not grant this, F* rejects the access.
                 _ if self.spliced_own => self.rvalue(inner),
+                // What the front end could not trace to an object
+                // (`trHeldPointer` in `cpp/impl.cpp`) is an address and
+                // nothing more: no contract can grant its target. An
+                // `_assert` is not C the front end sees.
+                ExprT::Cast(x, _)
+                    if self.ty_of(x).is_ok_and(|t| {
+                        matches!(
+                            peel(self.tds, &t).val,
+                            TypeT::Int { .. }
+                                | TypeT::SizeT
+                                | TypeT::PtrdiffT
+                                | TypeT::SpecInt
+                                | TypeT::SpecNat
+                        )
+                    }) =>
+                {
+                    Err(
+                        "a dereference of a pointer converted from an integer that PAL does not \
+                         trace to an object of the type read: it traces only `(uintptr_t)p`, \
+                         with `p` a pointer and not an array, plus or minus constants, in \
+                         unsigned types as wide as an address, directly or through a local that \
+                         is never changed, and none in an `_assert` or through an alignment mask"
+                            .to_string(),
+                    )
+                }
                 other => Err(format!(
                     "a dereference of {}, whose target the contract does not grant{}",
                     expr_kind_of(other),
@@ -36922,9 +36965,12 @@ fn convert_scalar(from: &Type, to: &Type, v: &str, ptr_bytes: u64) -> Result<Str
         // is a fact about a linker script, not about the C.
         //
         // Other than `(T *)(uintptr_t)p`, which bodies and contracts read as
-        // `p`, a program that does mean the round trip writes it through
-        // `uintptr_to_ptr`, which charges for a usable pointer with `exposed`
-        // and `in_footprint`. That cannot be reached from a cast alone.
+        // `p`, and what else the front end places in an object in a body --
+        // a constant offset from it or a stored copy (`heldAddress` in
+        // `cpp/impl.cpp`) -- a program that does mean the round trip writes
+        // it through `uintptr_to_ptr`, which charges for a usable pointer
+        // with `exposed` and `in_footprint`. That cannot be reached from a
+        // cast alone.
         (TypeT::Int { .. } | TypeT::SizeT, TypeT::Pointer(..))
             if match &from.val {
                 TypeT::Int { width, .. } => u64::from(*width) == 8 * ptr_bytes,
