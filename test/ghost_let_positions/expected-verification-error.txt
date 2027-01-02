@@ -1,0 +1,3 @@
+Failed to prove: FStar.Int32.v __inv_i1112 <> 1
+| false -> __inv_i1213) >=
+Failed to prove: FStar.Int32.v var_x > 0

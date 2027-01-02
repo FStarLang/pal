@@ -470,15 +470,39 @@ hint before the first is used, and `$arg` out of range or outside a hint
 
 Inside an expression, `(_ghost_stmt(S), e)` runs `S` where C evaluates the
 comma: in an operand of `&&`, `||` or `?:`, only when that operand is
-evaluated, and in a loop condition each time it is evaluated
-(`test/ghost_in_expr`). Like a statement-level step, it grants the body
+evaluated, and in a loop condition each time it is evaluated, a name its
+`let` binds being in scope in the condition only (`test/ghost_in_expr`,
+`test/ghost_let_in_guard`). Like a statement-level step, it grants the body
 access to the objects it names. Only a plain step can stand there: PAL
 refuses a `$witness`, `pal_at_call`, `pal_next_if`, `$activate` or
 `$unfold`/`$fold`/`$scattered`/`$gathered`/`$released` step inside an
-expression, and a step in the right operand of GNU `a ?: b`, which PAL would
-run even when `a` is nonzero. Outside operands C does not evaluate, a
-`_ghost_stmt` or `_assert` that cannot run where it stands is refused, not
-dropped (`test/ghost_in_expr_refused`).
+expression, a step that names `$(return)`, which only a `_ghost_stmt` right
+after the `return` has a name for, and a step in the right operand of GNU
+`a ?: b`, which PAL would run even when `a` is nonzero. Outside operands C
+does not evaluate, a `_ghost_stmt` or `_assert` that cannot run where it
+stands is refused, not dropped (`test/ghost_in_expr_refused`).
+
+Steps may stand in a row, `(_ghost_stmt(A), _ghost_stmt(B), e)`, and run in
+order. `(_ghost_stmt(pal_after S), e)` runs the plain step `S` once
+everything to its right has been evaluated, and its value is still `e`'s.
+That is how a step settles what a call in an operand left behind before the
+arms of `&&`, `||` or `?:` join. With `check` needing `*p` lent,
+
+```c
+bool r = *p > 0 && (_ghost_stmt(H.lend $(p)), _ghost_stmt(pal_after H.settle $(p)), check(p));
+```
+
+reads `*p`, lends it, calls `check` and settles the loan, so each arm leaves
+`*p` as it found it. Without the `pal_after` step, one arm ends with `*p` lent
+and the other without, and the arms cannot join. A later `pal_after` step
+runs before an earlier one, so lends and settles nest like brackets
+(`test/ghost_after_operand`). A comma whose value is dropped -- an expression
+statement, one cast to `void`, a `for` initializer or increment -- is split
+into statements, so a `pal_after` step there is refused; write
+`e, _ghost_stmt(S)` instead. PAL also refuses a `pal_after` step standing as
+a statement (`_ghost_stmt(S)` after the statement is the step), one with no
+step after it, and one whose step is not plain
+(`test/ghost_after_operand_refused`).
 
 ## Pulse interop
 

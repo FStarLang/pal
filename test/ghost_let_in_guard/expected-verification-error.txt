@@ -1,0 +1,5 @@
+Failed to prove: Prims.l_False
+Failed to prove: FStar.Int32.v _inv_i6 < 10
+Failed to prove: FStar.Int32.v _inv_i6 == 0
+Failed to prove: FStar.Int32.v _inv_i10 == 0
+Identifier not found: h

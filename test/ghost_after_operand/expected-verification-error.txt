@@ -1,0 +1,9 @@
+Failed to prove pure property: ‘1 == 0’
+‘Int32.v (struct_counter_upd_n val_c 5l).fld_n == 0’
+‘Int32.v (Seq.index (Seq.upd val_a (SizeT.v (sizet_of_uint32 var_i)) 6l)
+Failed to prove pure property: ‘rewrites_to_p (Int32.add var_x 1l) var_x’
+Failed to prove pure property: ‘Int32.v var_x > 0’
+      owes var_p
+Failed to prove pure property: ‘Int32.v (Int32.add tmp3_old 1l) < 3’
+Failed to prove: Prims.l_False
+Failed to prove: FStar.Int32.v _inv_i6 < 10

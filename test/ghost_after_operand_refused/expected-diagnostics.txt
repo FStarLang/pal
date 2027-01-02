@@ -1,0 +1,10 @@
+# Expected translation diagnostic substrings
+`Func_statement`: its body is not translated: a `pal_after` step runs once the operand after it in a comma has been evaluated, so it stands only in a comma whose value is used
+`Func_comma_statement`: its body is not translated: a `pal_after` step runs once the operand after it in a comma has been evaluated, so it stands only in a comma whose value is used
+`Func_empty`: its body is not translated: expected a ghost step after `pal_after`
+`Func_twice`: its body is not translated: `pal_after` twice in one step
+`Func_witness`: its body is not translated: a `$witness`, `pal_at_call`, `pal_next_if`
+`Func_next_if`: its body is not translated: a `$witness`, `pal_at_call`, `pal_next_if`
+ghost_after_operand_refused.c:45: unsupported rvalue expression BinaryOperator
+`Func_void_cast`: its body is not translated: a `pal_after` step runs once the operand after it in a comma has been evaluated, so it stands only in a comma whose value is used
+`Func_for_increment`: its body is not translated: a `pal_after` step runs once the operand after it in a comma has been evaluated, so it stands only in a comma whose value is used
