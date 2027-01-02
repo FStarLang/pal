@@ -1,0 +1,43 @@
+# Expected translation diagnostic substrings
+ghost_binder_reserved.c:14: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:29: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:38: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:48: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:57: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:68: inline Pulse that binds `func_five`: names starting with `func_` are reserved
+ghost_binder_reserved.c:76: inline Pulse that binds `func_five`: names starting with `func_` are reserved
+ghost_binder_reserved.c:84: inline Pulse that binds `int32_t_read`: names starting with `int32_` are reserved
+ghost_binder_reserved.c:96: inline Pulse that binds `tmp2_i`: names starting with `tmp2_` are reserved
+ghost_binder_reserved.c:105: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:114: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:123: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:132: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:141: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:150: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:159: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:168: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:177: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:186: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:197: inline Pulse that binds `func_half`: names starting with `func_` are reserved
+ghost_binder_reserved.c:206: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:217: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:226: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:234: inline Pulse that binds `var_n`: names starting with `var_` are reserved
+ghost_binder_reserved.c:243: inline Pulse that binds `null` around an antiquotation whose translation names `null`
+ghost_binder_reserved.c:250: inline Pulse that binds `int` around an antiquotation whose translation names `int`
+ghost_binder_reserved.c:258: inline Pulse that binds `null` around an antiquotation whose translation names `null`
+ghost_binder_reserved.c:270: an `_include_pulse` that defines `var_limit`: names starting with `var_` are reserved
+ghost_binder_reserved.c:278: an `_include_pulse` that defines `int32_t_read`: names starting with `int32_` are reserved
+ghost_binder_reserved.c:290: an `_include_pulse` that defines `func_seven`: names starting with `func_` are reserved
+ghost_binder_reserved.c:300: an `_include_pulse` that defines `var_bound`: names starting with `var_` are reserved
+ghost_binder_reserved.c:313: an `_include_pulse` named like a module PAL generates
+ghost_binder_reserved.c:329: a `_type` whose body defines `var_level`
+ghost_binder_reserved.c:340: an `_include_pulse` that defines `var_depth`: names starting with `var_` are reserved
+ghost_binder_reserved.c:355: an `_include_pulse` that defines `var_mark`: names starting with `var_` are reserved
+ghost_binder_reserved.c:368: an `_include_pulse` that defines `inv_k`: names starting with `inv_` are reserved
+ghost_binder_reserved.c:381: an `_include_pulse` that defines `func_add1__fp`: names starting with `func_` are reserved
+ghost_binder_reserved.c:383: an `_include_pulse` that defines `func_other__fp`: names starting with `func_` are reserved
+ghost_binder_reserved.c:393: an `_include_pulse` that defines `ty_small`, a name a module PAL generates defines
+ghost_binder_reserved.c:402: an `_include_pulse` that defines `var_k`: names starting with `var_` are reserved
+ghost_binder_reserved.c:411: an `_include_pulse` with a `%splice`
+ghost_binder_reserved.c:430: a `_type` whose body has a `%splice`

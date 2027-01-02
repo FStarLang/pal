@@ -6020,6 +6020,7 @@ impl<'a> Spec<'a> {
                 }
             }
         }
+        own_binders(code, &out)?;
         whole(flatten_fragment(&out)?)
     }
 
@@ -17767,8 +17768,21 @@ pub fn emit_palow(
         let DeclT::OpaqueTypeDecl(td) = &decl.val else {
             continue;
         };
+        // A body is one type: one that also defined a name at the top level
+        // (`int` and a line `let var_g = 100l`) would put it in `Type_<name>`,
+        // which a function that uses the name opens.
         let text = match include_pulse(&tds, &td.code) {
-            Ok(t) => format!("unfold\nlet ty_{} : Type = {}\n\n", td.name.val, t.trim()),
+            Ok(t) if has_splice(&fstar_lexemes(&t)) => format!(
+                "(* `{}` is not translated: a `_type` whose body has a `%splice` *)\n\n",
+                td.name.val
+            ),
+            Ok(t) => match top_definitions(&t).first() {
+                Some((n, _)) => format!(
+                    "(* `{}` is not translated: a `_type` whose body defines `{}` *)\n\n",
+                    td.name.val, n
+                ),
+                None => format!("unfold\nlet ty_{} : Type = {}\n\n", td.name.val, t.trim()),
+            },
             Err(why) if why == UNBALANCED => {
                 format!("(* `{}` is not translated: {} *)\n\n", td.name.val, why)
             }
@@ -17842,7 +17856,13 @@ pub fn emit_palow(
         let DeclT::IncludeDecl(id) = &decl.val else {
             continue;
         };
+        // One named like a module PAL generates would be merged into it.
         let text = match include_pulse(&tds, &id.code) {
+            Ok(_) if generated_module(&id.module_name) => format!(
+                "(* `{}` is not translated: an `_include_pulse` named like a module PAL \
+                 generates *)\n\n",
+                id.module_name
+            ),
             Ok(t) => format!("{}\n\n", t.trim_end()),
             Err(why) => format!("(* `{}` is not translated: {} *)\n\n", id.module_name, why),
         };
@@ -18649,6 +18669,31 @@ pub fn emit_palow(
     if let Some(ch) = emit_array_fill_helpers(&tds, tu, &chunks) {
         chunks.insert(fill_at, ch);
     }
+    // A function opens the module that defines a name its code uses, so an
+    // include must not define one PAL generates; checked once every module
+    // PAL generates exists (see `include_definitions`).
+    let includes: HashSet<String> = tu
+        .decls
+        .iter()
+        .filter_map(|d| match &d.val {
+            DeclT::IncludeDecl(id) if !generated_module(&id.module_name) => {
+                Some(id.module_name.to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    let generated: HashSet<String> = chunks
+        .iter()
+        .filter(|c| !includes.contains(&c.module))
+        .flat_map(|c| [Some(&c.code), ifaces.get(&c.module)])
+        .flatten()
+        .flat_map(|code| defined_names(code))
+        .collect();
+    for ch in chunks.iter_mut().filter(|c| includes.contains(&c.module)) {
+        if let Err(why) = include_definitions(&ch.code, &generated) {
+            ch.code = format!("(* `{}` is not translated: {} *)\n\n", ch.module, why);
+        }
+    }
     for ch in &mut chunks {
         // What the compiler declares itself is on no line.
         if let Some(o) = &ch.origin
@@ -18993,11 +19038,16 @@ fn into_modules(
 
         // A caller sees the interface, not its implementation dependencies.
         // Scan both with the same name owners and public dependency graph.
+        // F* takes a name from the module opened last, so an author's module
+        // (an `_include_pulse`) is opened before the generated ones: whatever
+        // it defines, a name a generated module defines keeps its meaning.
         let preamble = |opens: &BTreeSet<String>| {
             let mut p = format!("module {}\n", ch.module);
             p += HEADER;
             p += PREAMBLE;
-            for m in opens {
+            let (generated, authors): (Vec<&String>, Vec<&String>) =
+                opens.iter().partition(|m| generated_module(m));
+            for m in authors.into_iter().chain(generated) {
                 p += &format!("open {}\n", m);
             }
             if !opens.is_empty() {
@@ -26133,6 +26183,7 @@ impl<'a> Body<'a> {
                 }
             }
         }
+        own_binders(code, &out)?;
         whole(flatten_fragment(&out)?)?;
         whole(out)
     }
@@ -42011,6 +42062,494 @@ fn fstar_balanced(text: &str) -> bool {
     comments == 0 && parens == 0
 }
 
+/// The prefixes of the names the translation of a function and of its
+/// contract refers to, besides `tmp<N>_` and `int<N>_`/`uint<N>_`: C's
+/// objects, their values, permissions and loop witnesses (`var_n`, `loc_i`,
+/// `val_p`, `inv_i`), the emitter's temporaries, the definitions generated
+/// around a function (`func_f`, `struct_s_pts_to`, `literal_0`), and the
+/// storage operations and conversions named after a type (`int32_t_read`,
+/// `ptr_write`, `sizet_of_uint32`). A capitalised name (`Func_f`, `Struct_s`)
+/// is a module or a constructor, which an F* binder cannot take.
+const RESERVED_PREFIXES: &str = "var_ val_ perm_ own_ loc_ inv_ gval_ arg_ ret_ gm_ \
+    addr_var_ acquire_var_ acquire_elem_var_ release_elem_var_ elem_off_var_ __pal_ \
+    overlay_slots func_ struct_ union_ fld_ array_ pun_ literal_ acquire_literal_ \
+    const_array_ lit_seq_ bool_t_ size_t_ sizet_ float32_t_ float64_t_ ptr_ spec_to_";
+
+/// The reserved prefix `name` starts with, if any: see `RESERVED_PREFIXES`.
+fn reserved_prefix(name: &str) -> Option<&str> {
+    if let Some(p) = RESERVED_PREFIXES
+        .split_whitespace()
+        .find(|p| name.starts_with(p))
+    {
+        return Some(&name[..p.len()]);
+    }
+    let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if let Some(rest) = name.strip_prefix("tmp") {
+        let d = digits(rest);
+        return (d > 0 && rest[d..].starts_with('_')).then(|| &name[..4 + d]);
+    }
+    let rest = name.strip_prefix('u').unwrap_or(name);
+    let w = rest.strip_prefix("int")?;
+    ["8_", "16_", "32_", "64_"]
+        .iter()
+        .find(|n| w.starts_with(**n))
+        .map(|n| &name[..name.len() - w.len() + n.len()])
+}
+
+/// A word of F* text, as far as finding its binders needs: a name, and
+/// whether it is qualified -- a module path with what it names is one name
+/// (`FStar.Pervasives.Native.Some`, `SizeT.v`), and so is a field after `x.`,
+/// `).` or `?.` (`(x).fld_n`, `Union_u_f?.v`), but a keyword never is; a bracket or a run of
+/// operator characters; anything else the scan knows -- a literal, a string,
+/// a type variable, an antiquotation (`\0`); and a character it does not
+/// (`Unclear`), such as the non-ASCII spellings of `forall` and `fun`.
+#[derive(Clone, Copy, PartialEq)]
+enum Lexeme<'a> {
+    Name(&'a str, bool),
+    Sym(&'a str),
+    Atom,
+    Unclear,
+}
+
+fn fstar_lexemes(text: &str) -> Vec<Lexeme<'_>> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '\'';
+    let starts_name = |s: &str| s.starts_with(|d: char| d.is_ascii_alphabetic() || d == '_');
+    let op = |c: char| "!$%&*+-./:<=>?@^|~\\".contains(c);
+    let (mut out, mut comments, mut i) = (Vec::new(), 0, 0);
+    while let Some(c) = text[i..].chars().next() {
+        let rest = &text[i..];
+        let run = |from: usize, p: &dyn Fn(char) -> bool| {
+            from + rest[from..]
+                .find(|d: char| !p(d))
+                .unwrap_or(rest.len() - from)
+        };
+        let n = if rest.starts_with("(*") {
+            comments += 1;
+            2
+        } else if comments > 0 && rest.starts_with("*)") {
+            comments -= 1;
+            2
+        } else if comments > 0 || c.is_whitespace() {
+            c.len_utf8()
+        } else if c == '"' {
+            out.push(Lexeme::Atom);
+            let mut esc = false;
+            rest[1..]
+                .char_indices()
+                .find(|&(_, d)| {
+                    let end = d == '"' && !esc;
+                    esc = d == '\\' && !esc;
+                    end
+                })
+                .map_or(rest.len(), |(j, _)| j + 2)
+        } else if starts_name(rest) {
+            let mut n = run(0, &ident);
+            while rest[rest[..n].rfind('.').map_or(0, |j| j + 1)..].starts_with(char::is_uppercase)
+                && rest[n..].starts_with('.')
+                && starts_name(&rest[n + 1..])
+                && !fstar_keyword(&rest[n + 1..run(n + 1, &ident)])
+            {
+                n = run(n + 1, &ident);
+            }
+            let name = &rest[..n];
+            let projected = text[..i].ends_with('.')
+                && text[..i - 1].ends_with(|d: char| ident(d) || d == ')' || d == '?');
+            out.push(Lexeme::Name(
+                name,
+                !fstar_keyword(name) && (projected || name.contains('.')),
+            ));
+            n
+        } else if c.is_ascii_digit() {
+            out.push(Lexeme::Atom);
+            let mut n = run(0, &ident);
+            while rest[n..].starts_with('.')
+                && rest[n + 1..].starts_with(|d: char| d.is_ascii_digit())
+            {
+                n = run(n + 1, &ident);
+            }
+            n
+        } else if c == '\'' {
+            out.push(Lexeme::Atom);
+            let lit = rest[1..].chars().next().is_some_and(|d| d != '\\')
+                && rest[1..].chars().nth(1) == Some('\'');
+            if lit {
+                rest[1..].chars().next().unwrap().len_utf8() + 2
+            } else if rest[1..].starts_with('\\') {
+                rest[2..].find('\'').map_or(rest.len(), |j| j + 3)
+            } else {
+                run(1, &ident)
+            }
+        } else if op(c) {
+            // A `.` ends a list of binders whatever follows it.
+            let n = if c == '.' { 1 } else { run(0, &op) };
+            out.push(Lexeme::Sym(&rest[..n]));
+            n
+        } else {
+            out.push(match c {
+                '\0' => Lexeme::Atom,
+                _ if c.is_ascii() => Lexeme::Sym(&rest[..1]),
+                _ => Lexeme::Unclear,
+            });
+            c.len_utf8()
+        };
+        i += n;
+    }
+    out
+}
+
+/// Words F* reserves, which are never binders.
+const FSTAR_KEYWORDS: &str = "_ and as assert assume begin by calc each eliminate else end \
+    ensures exists false fn fold forall fun function ghost if in introduce let match module \
+    mut of open preserves rec requires returns rewrite then true type unfold val when with";
+
+fn fstar_keyword(s: &str) -> bool {
+    FSTAR_KEYWORDS.split_whitespace().any(|k| k == s)
+}
+
+fn fstar_variable(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_lowercase() || c == '_') && !fstar_keyword(s)
+}
+
+/// The names in binding position from `k` to the first `stop` outside
+/// brackets: not in a type or a refinement (after a `:`), and not a record
+/// pattern's labels.
+fn binder_group<'a>(lx: &[Lexeme<'a>], mut k: usize, stop: &[&str], out: &mut Vec<&'a str>) {
+    let mut typed = vec![false];
+    while let Some(l) = lx.get(k) {
+        let depth = typed.len() - 1;
+        let label = depth > 0 && lx.get(k + 1) == Some(&Lexeme::Sym("="));
+        match *l {
+            Lexeme::Sym(s) | Lexeme::Name(s, false) if depth == 0 && stop.contains(&s) => return,
+            Lexeme::Sym("(" | "[" | "{") => typed.push(typed[depth]),
+            Lexeme::Sym(")" | "]" | "}") if depth == 0 => return,
+            Lexeme::Sym(")" | "]" | "}") => {
+                typed.pop();
+            }
+            Lexeme::Sym(":") => typed[depth] = true,
+            Lexeme::Name(s, false) if !typed[depth] && !label && fstar_variable(s) => out.push(s),
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+/// Whether what follows `k` can be a `match` case's pattern: anything but a
+/// `;`, `=`, `.` or keyword outside brackets, up to `->` or `when`. It errs
+/// on the side of a pattern: a negative literal or a qualified constructor
+/// is one.
+fn pattern_at(lx: &[Lexeme], k: usize) -> bool {
+    let mut depth = 0;
+    for (j, l) in lx.iter().enumerate().skip(k) {
+        match *l {
+            Lexeme::Sym("(" | "[" | "{") => depth += 1,
+            Lexeme::Sym(")" | "]" | "}") if depth == 0 => return false,
+            Lexeme::Sym(")" | "]" | "}") => depth -= 1,
+            _ if depth > 0 => {}
+            Lexeme::Sym("->") | Lexeme::Name("when", false) => return j > k,
+            Lexeme::Sym(";" | "=" | ".") => return false,
+            Lexeme::Name(s, false)
+                if fstar_keyword(s) && !matches!(s, "_" | "as" | "true" | "false") =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `k` starts the binders of a Pulse `with x y. ...`: names and
+/// bracketed binders up to a `.`. A record update (`{ r with f = v }`) or
+/// the cases of a `match` are not.
+fn with_binders_at(lx: &[Lexeme], k: usize) -> bool {
+    let mut depth = 0;
+    for l in &lx[k..] {
+        match *l {
+            Lexeme::Sym("(") => depth += 1,
+            Lexeme::Sym(")") if depth == 0 => return false,
+            Lexeme::Sym(")") => depth -= 1,
+            _ if depth > 0 => {}
+            Lexeme::Sym(".") => return true,
+            Lexeme::Sym("#") | Lexeme::Name(_, false) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The names hand-written F* binds: with `let` and `and` (patterns and
+/// parameters), `fun`, `forall`, `exists`, a Pulse `with ... .` and `fn`, in a
+/// `match` case's pattern, `as x returns`, and in any `x : t`. A group runs to
+/// the end of the text if it does not end: the scan errs on the side of
+/// seeing a binder.
+fn fstar_binders<'a>(lx: &[Lexeme<'a>]) -> Vec<&'a str> {
+    let name = |k: usize| match lx.get(k) {
+        Some(Lexeme::Name(s, false)) => Some(*s),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for (k, l) in lx.iter().enumerate() {
+        if let Some(s) = name(k).filter(|s| fstar_variable(s))
+            && lx.get(k + 1) == Some(&Lexeme::Sym(":"))
+        {
+            out.push(s);
+        }
+        match *l {
+            Lexeme::Name("let" | "and", false) => {
+                let mut j = k + 1;
+                while matches!(name(j), Some("rec" | "mut")) {
+                    j += 1;
+                }
+                if name(j) != Some("open") {
+                    binder_group(lx, j, &["=", "in", ";", "."], &mut out);
+                }
+            }
+            // `match e as x returns t with`
+            Lexeme::Name("as", false)
+                if matches!(lx.get(k + 2), Some(Lexeme::Name("returns", _))) =>
+            {
+                out.extend(name(k + 1))
+            }
+            Lexeme::Name("fun", false) => binder_group(lx, k + 1, &["->"], &mut out),
+            Lexeme::Name("forall" | "exists", false) => {
+                let j = k + 1 + (lx.get(k + 1) == Some(&Lexeme::Sym("*"))) as usize;
+                binder_group(lx, j, &["."], &mut out);
+            }
+            Lexeme::Name("with", false) if with_binders_at(lx, k + 1) => {
+                binder_group(lx, k + 1, &["."], &mut out)
+            }
+            Lexeme::Name("fn", false) => {
+                let stop = ["requires", "ensures", "preserves", "returns", "{", ":"];
+                binder_group(lx, k + 1, &stop, &mut out);
+            }
+            _ => {}
+        }
+        let case = matches!(
+            *l,
+            Lexeme::Sym("|" | "{" | "}") | Lexeme::Name("with" | "function", false)
+        );
+        if case && pattern_at(lx, k + 1) {
+            binder_group(lx, k + 1, &["->", "when"], &mut out);
+        }
+    }
+    out
+}
+
+/// Refuses a binder of hand-written Pulse in a function or a contract, `code`
+/// as rendered to `out`, that would capture a name PAL generates. One whose
+/// name starts with a prefix of `RESERVED_PREFIXES` would hide what PAL means
+/// by it from the code PAL generates after a ghost step, as well as from the
+/// antiquotations in its scope: `let var_n = 100l` would make the parameter
+/// `n` 100 from there on. Any other is refused where the translation of an
+/// antiquotation in the fragment names it: `ret` around `$(return)` of a
+/// `_pure` function, whose `return` is `ret`.
+fn own_binders(code: &InlinePulseCode, out: &str) -> Result<(), String> {
+    let mut text = String::new();
+    for tok in &code.tokens {
+        match tok {
+            InlinePulseToken::Verbatim(ct) => {
+                text.push_str(ct.before);
+                text.push_str(&ct.text.val);
+            }
+            InlinePulseToken::RValueAntiquot { .. }
+            | InlinePulseToken::LValueAntiquot { .. }
+            | InlinePulseToken::TypeAntiquot { .. }
+            | InlinePulseToken::FieldAntiquot { .. }
+            | InlinePulseToken::AuxFnAntiquot { .. } => text.push_str(" \0 "),
+            InlinePulseToken::WitnessAntiquot(_) | InlinePulseToken::Declare { .. } => {}
+        }
+    }
+    let own = fstar_lexemes(&text);
+    let spliced = fstar_lexemes(out);
+    let count =
+        |lx: &[Lexeme], b: &str| lx.iter().filter(|l| **l == Lexeme::Name(b, false)).count();
+    let mut bound = fstar_binders(&own);
+    // Text the scan cannot read: any name in it may be a binder.
+    if own.contains(&Lexeme::Unclear) {
+        bound.extend(own.iter().filter_map(|l| match *l {
+            Lexeme::Name(n, false) => Some(n),
+            _ => None,
+        }));
+    }
+    for b in bound {
+        if let Some(p) = reserved_prefix(b) {
+            return Err(format!(
+                "inline Pulse that binds `{}`: names starting with `{}` are reserved \
+                 for the code PAL generates, which the binder would hide",
+                b, p
+            ));
+        }
+        if count(&spliced, b) > count(&own, b) {
+            return Err(format!(
+                "inline Pulse that binds `{b}` around an antiquotation whose translation names `{b}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `m` is the name of a module PAL generates.
+fn generated_module(m: &str) -> bool {
+    matches!(m, "ArrayFill" | "TranslationErrors")
+        || [
+            "Func_",
+            "FuncImpl_",
+            "Funcptr_",
+            "Struct_",
+            "Union_",
+            "Global_",
+            "Let_",
+            "Type_",
+        ]
+        .iter()
+        .any(|p| m.starts_with(p))
+}
+
+/// The names F* text defines at its top level, each with the qualified name
+/// it is defined as when that is all it is (`let n = M.n`). A `let` outside
+/// brackets that an `in` closes is local, and so is anything in brackets (the
+/// parameters of a `fn`, its body).
+fn toplevel_definitions<'a>(lx: &[Lexeme<'a>]) -> Vec<(&'a str, Option<&'a str>)> {
+    let next_definition = |l: Option<&Lexeme>| match l {
+        None | Some(Lexeme::Sym("[")) => true,
+        Some(Lexeme::Name(s, false)) => {
+            fstar_keyword(s) || matches!(*s, "inline_for_extraction" | "noextract" | "irreducible")
+        }
+        _ => false,
+    };
+    // What a `class` (its methods) or an effect defines is not read: every
+    // name up to the next definition counts.
+    let (mut out, mut lets, mut depth, mut unclear) = (Vec::new(), Vec::new(), 0, false);
+    for (k, l) in lx.iter().enumerate() {
+        match *l {
+            Lexeme::Name(
+                "class" | "effect" | "new_effect" | "sub_effect" | "layered_effect"
+                | "total_effect",
+                false,
+            ) if depth == 0 => unclear = true,
+            Lexeme::Name("let" | "val" | "fn" | "type" | "instance", false) if depth == 0 => {
+                unclear = false
+            }
+            Lexeme::Name(n, false) if unclear && fstar_variable(n) => out.push((n, None)),
+            _ => {}
+        }
+        match *l {
+            Lexeme::Sym("(" | "[" | "{") => depth += 1,
+            Lexeme::Sym(")" | "]" | "}") => depth -= 1,
+            _ if depth != 0 => {}
+            Lexeme::Name("in", false) => drop(lets.pop()),
+            Lexeme::Name(kw @ ("let" | "and" | "val" | "fn" | "type" | "instance"), false) => {
+                let mut j = k + 1;
+                while matches!(lx.get(j), Some(Lexeme::Name("rec" | "mut", false))) {
+                    j += 1;
+                }
+                // A function's name, with its parameters local (`let f x =`,
+                // `fn f (x: t)`); otherwise every name of the pattern
+                // (`let x, y =`).
+                let mut names = Vec::new();
+                match (lx.get(j), lx.get(j + 1)) {
+                    (Some(Lexeme::Name("open", false)), _) => {}
+                    (Some(Lexeme::Name(n, false)), next)
+                        if fstar_variable(n)
+                            && (kw != "let" && kw != "and"
+                                || !matches!(next, Some(Lexeme::Sym("," | "::")))) =>
+                    {
+                        let alias = match (next, lx.get(j + 2)) {
+                            (Some(Lexeme::Sym("=")), Some(Lexeme::Name(q, true)))
+                                if next_definition(lx.get(j + 3)) =>
+                            {
+                                Some(*q)
+                            }
+                            _ => None,
+                        };
+                        names.push((*n, alias));
+                    }
+                    _ => {
+                        let mut b = Vec::new();
+                        binder_group(lx, j, &["="], &mut b);
+                        names.extend(b.into_iter().map(|n| (n, None)));
+                    }
+                }
+                match (kw, lets.last_mut()) {
+                    ("let", _) => lets.push(names),
+                    ("and", Some(l)) => l.extend(names),
+                    _ => out.extend(names),
+                }
+            }
+            _ => {}
+        }
+    }
+    out.extend(lets.into_iter().flatten());
+    out
+}
+
+/// Whether F* text has a `%splice` or `%splice_t`: what it defines is what
+/// its tactic builds (`%splice[] (mk "var_g")`), which no scan reads.
+fn has_splice(lx: &[Lexeme]) -> bool {
+    lx.windows(2).any(|w| {
+        matches!(w, [Lexeme::Sym(s), Lexeme::Name("splice" | "splice_t", false)] if s.ends_with('%'))
+    })
+}
+
+/// The names F* text defines at its top level (see `toplevel_definitions`),
+/// and whatever else the owner map takes it to define (see `defined_names`).
+fn top_definitions(text: &str) -> Vec<(String, Option<&str>)> {
+    let mut names: Vec<(String, Option<&str>)> = toplevel_definitions(&fstar_lexemes(text))
+        .into_iter()
+        .map(|(n, alias)| (n.to_string(), alias))
+        .collect();
+    for n in defined_names(text) {
+        if !names.iter().any(|(m, _)| *m == n) {
+            names.push((n, None));
+        }
+    }
+    names
+}
+
+/// Refuses an `_include_pulse`, rendered to `text`, that would take over a
+/// name PAL generates. A function opens whichever module defines a name its
+/// code uses, so an include that defines `var_g` would be the pure global `g`
+/// there, and one that defines `int32_t_read` every read of an `int32_t`. A
+/// top-level definition is refused when its name starts with a reserved
+/// prefix, or when a module PAL generates defines it (the names `generated`),
+/// but for a re-export of a generated module's own (`let n = ArrayFill.n`)
+/// and for a `func_`, `struct_` or `union_` name PAL does not generate (an
+/// author's `struct_T_hole_*` loan, say; `func_<f>__fp` is a function
+/// pointer's wrapper). One with a `%splice` is refused outright.
+fn include_definitions(text: &str, generated: &HashSet<String>) -> Result<(), String> {
+    if has_splice(&fstar_lexemes(text)) {
+        return Err(
+            "an `_include_pulse` with a `%splice`, whose definitions PAL cannot read".into(),
+        );
+    }
+    for (n, alias) in top_definitions(text) {
+        let n = n.as_str();
+        let reexport = alias
+            .and_then(|q| q.rsplit_once('.'))
+            .is_some_and(|(m, x)| x == n && generated_module(m));
+        if reexport {
+            continue;
+        }
+        if let Some(p) = reserved_prefix(n) {
+            let authors = matches!(p, "func_" | "struct_" | "union_")
+                && !n.ends_with("__fp")
+                && !generated.contains(n);
+            if !authors {
+                return Err(format!(
+                    "an `_include_pulse` that defines `{n}`: names starting with `{p}` are \
+                     reserved for the code PAL generates, which the definition would replace"
+                ));
+            }
+        } else if generated.contains(n) {
+            return Err(format!(
+                "an `_include_pulse` that defines `{n}`, a name a module PAL generates \
+                 defines, which the definition would replace"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The generated name a `$field` stands for: a record field of a struct, or
 /// the constructor of a union member.
 /// A spliced fragment is dropped into a `requires`/`ensures` clause or into
@@ -42345,6 +42884,9 @@ fn has_arg_antiquot(code: &InlinePulseCode) -> bool {
 /// the argument's evaluation bound, or a pure term over such names -- so the
 /// replacement evaluates nothing a second time.
 fn subst_args(g: &str, args: &[String]) -> Result<String, String> {
+    // The hint's binders were checked against its antiquotations, but an
+    // argument is known only here: `let null = ... in $arg(0)` of `f(NULL)`.
+    let bound = fstar_binders(&fstar_lexemes(g));
     let mut out = String::new();
     let mut rest = g;
     while let Some(at) = rest.find("$arg(") {
@@ -42360,6 +42902,14 @@ fn subst_args(g: &str, args: &[String]) -> Result<String, String> {
         let a = args
             .get(k)
             .ok_or_else(|| format!("`$arg({})` of a call with {} argument(s)", k, args.len()))?;
+        if let Some(n) = fstar_lexemes(a).into_iter().find_map(|l| match l {
+            Lexeme::Name(n, false) if bound.contains(&n) => Some(n),
+            _ => None,
+        }) {
+            return Err(format!(
+                "inline Pulse that binds `{n}` around an antiquotation whose translation names `{n}`"
+            ));
+        }
         out.push_str(&format!("({})", a));
         rest = &after[close + 1..];
     }
