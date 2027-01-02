@@ -1,0 +1,5 @@
+union_U_own_any val_q.fld_u perm_q ==
+union_U_own_any val_u perm_u ==
+.own_a.own_p == 7
+Failed to prove: Union_U_a? _val_u'
+union_U_own val_q.fld_u (*?

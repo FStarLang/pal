@@ -1,0 +1,4 @@
+Int32.v own_u.own_p + 1
+Int32.v tmp1_sum2 == 4
+own_r.own_ctx.fld_count + 1
+.own_p == 1’
