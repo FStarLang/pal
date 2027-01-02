@@ -359,6 +359,23 @@ public:
   int doContCounter = 0;
   int switchCounter = 0;
 
+  // An `asm` with an empty template executes no instructions, and without
+  // outputs or labels it cannot change a C variable or jump: it is a compiler
+  // barrier (`__asm__ volatile ("" : : "r"(p) : "memory")`, as in
+  // explicit_bzero), so only its inputs' side effects remain.
+  static GCCAsmStmt *emptyAsm(Stmt *s) {
+    auto *as = dyn_cast<GCCAsmStmt>(s);
+#if LLVM_VERSION_MAJOR >= 21
+    // Since LLVM 21, the template may be a constant expression
+    // (getAsmStringExpr), and getAsmString returns its value.
+    if (!as || !as->getAsmString().empty())
+#else
+    if (!as || !as->getAsmString()->getString().empty())
+#endif
+      return nullptr;
+    return as->getNumOutputs() == 0 && as->getNumLabels() == 0 ? as : nullptr;
+  }
+
   static bool shadowsBlockExtern(const FunctionDecl *fn, const VarDecl *vd) {
     for (auto *decl : fn->decls())
       if (auto *other = dyn_cast<VarDecl>(decl);
@@ -4373,6 +4390,44 @@ public:
       bool switchCanBreak = false;
       for (auto *child : comp->body())
         switchCanBreak |= containsSwitchBreak(containsSwitchBreak, child);
+      // Whether a jump may land in `s`: it holds a label, or a `case` or
+      // `default` of this switch.
+      auto holdsLabel = [&](auto &self, Stmt *s, bool inner) -> bool {
+        if (isa<LabelStmt>(s) || (!inner && isa<SwitchCase>(s)))
+          return true;
+        for (auto *child : s->children())
+          if (child && self(self, child, inner || isa<SwitchStmt>(s)))
+            return true;
+        return false;
+      };
+      // The switch jumps to one of its labels, past anything before the
+      // first (C17 6.8.4.2p7), which then never runs unless a jump lands in
+      // it.
+      bool prefixLabel = false;
+      for (auto *child : comp->body()) {
+        if (isa<SwitchCase>(child))
+          break;
+        prefixLabel |= holdsLabel(holdsLabel, child, false);
+      }
+      // Whether `s` would do nothing if it ran: a null statement, an
+      // expression without side effects, an empty `asm` whose inputs have
+      // none, or a block or `do ... while (0)` of those.
+      auto noOp = [&](auto &self, Stmt *s) -> bool {
+        auto pure = [&](Expr *e) { return !e->HasSideEffects(*astCtx); };
+        if (auto *e = dyn_cast<Expr>(s))
+          return pure(e);
+        if (auto *as = emptyAsm(s))
+          return llvm::all_of(as->inputs(), pure);
+        if (auto *d = dyn_cast<DoStmt>(s)) {
+          bool again = true;
+          return pure(d->getCond()) &&
+                 d->getCond()->EvaluateAsBooleanCondition(again, *astCtx) &&
+                 !again && self(self, d->getBody());
+        }
+        return isa<NullStmt, CompoundStmt, AttributedStmt>(s) &&
+               llvm::all_of(s->children(),
+                            [&](Stmt *c) { return !c || self(self, c); });
+      };
 
       // Walk the compound statement collecting case/default groups
       // Clang attaches only the first statement after a label to CaseStmt or
@@ -4424,10 +4479,56 @@ public:
             currentGroup->body.push_back(ds->getSubStmt());
         } else if (currentGroup) {
           currentGroup->body.push_back(child);
-        } else {
-          // Statements before the first label are unreachable in C, but retain
-          // the old behavior so malformed inputs still receive diagnostics.
+        } else if (prefixLabel) {
+          // What runs before the first label depends on the jumps that land
+          // there, so a label there is refused; only the declarations are
+          // kept, for the cases.
+          auto childLoc = getRange(child->getSourceRange());
+          if (holdsLabel(holdsLabel, child, false)) {
+            ctx.report_diag(childLoc.clone(), true,
+                            "a label before the first top-level `case` or "
+                            "`default` of a `switch` is not supported"_rs);
+            stmts.push(mk_stmt_err(std::move(childLoc)));
+          }
+          Stmt *s = child;
+          while (auto *ls = dyn_cast<LabelStmt>(s))
+            s = ls->getSubStmt();
+          if (isa<DeclStmt>(s))
+            trStmt(stmts, s);
+        } else if (auto *ds = dyn_cast<DeclStmt>(child)) {
+          // A declaration before the first label still declares its object
+          // for the cases, but leaves an automatic one uninitialized (a static
+          // one is initialized before the program starts). Clang rejects the
+          // jump into the scope of a variably modified type, so one here is
+          // only in a switch without labels.
+          for (auto *d : ds->decls()) {
+            auto *vd = dyn_cast<VarDecl>(d);
+            if (!vd || !vd->hasLocalStorage() ||
+                hasAnnotation(vd, "pal-ignore"))
+              continue;
+            std::string name = "`" + vd->getName().str() + "`", what;
+            if (vd->hasInit())
+              what = "the initializer of " + name;
+            else if (vd->getType()->isVariablyModifiedType())
+              what =
+                  "the declaration of " + name + ", of variably modified type,";
+            else
+              continue;
+            auto dloc = getRange(vd->getSourceRange());
+            ctx.report_diag(
+                dloc.clone(), true,
+                toStr(what + " never runs: the `switch` jumps past it"));
+            stmts.push(mk_stmt_err(std::move(dloc)));
+          }
           trStmt(stmts, child);
+        } else if (!noOp(noOp, child)) {
+          // Nothing before the first label runs, so a statement that does
+          // something is refused rather than translated as if it ran.
+          auto childLoc = getRange(child->getSourceRange());
+          ctx.report_diag(
+              childLoc.clone(), true,
+              "a statement before the first label of a `switch` never runs"_rs);
+          stmts.push(mk_stmt_err(std::move(childLoc)));
         }
       }
 
@@ -5109,19 +5210,7 @@ public:
                               Vec<Rc<ir::Expr>>::new_()));
     } else if (dyn_cast<NullStmt>(stmt) || dyn_cast<IntegerLiteral>(stmt)) {
       return rust::Unit();
-    } else if (auto *as = dyn_cast<GCCAsmStmt>(stmt);
-#if LLVM_VERSION_MAJOR >= 21
-               // Since LLVM 21, the template may be a constant expression
-               // (getAsmStringExpr), and getAsmString returns its value.
-               as && as->getAsmString().empty() &&
-#else
-               as && as->getAsmString()->getString().empty() &&
-#endif
-               as->getNumOutputs() == 0 && as->getNumLabels() == 0) {
-      // An empty template executes no instructions, and without outputs or
-      // labels it cannot change a C variable or jump: it is a compiler
-      // barrier (`__asm__ volatile ("" : : "r"(p) : "memory")`, as in
-      // explicit_bzero), so only its inputs' side effects remain.
+    } else if (auto *as = emptyAsm(stmt)) {
       for (unsigned i = 0; i < as->getNumInputs(); i++) {
         trStmt(stmts, as->getInputExpr(i));
       }
