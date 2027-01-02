@@ -27063,6 +27063,14 @@ impl<'a> Body<'a> {
             ExprT::Var(v) => {
                 self.check_not_ended(&v.val)?;
                 if let Some(s) = self.slots.iter().rev().find(|s| s.name == *v.val) {
+                    // A local a `break`ing loop writes first is storage as
+                    // far as its `ensures` can see; its mirror has the value.
+                    if !s.init
+                        && self.mirror_reads
+                        && let Some(gm) = self.mirrors.get(&*v.val)
+                    {
+                        return Ok(format!("(Pulse.Lib.GhostReference.op_Bang {})", gm));
+                    }
                     if !s.init {
                         return Err(format!("`{}` is read before it is written", v.val));
                     }
@@ -32152,25 +32160,12 @@ impl<'a> Body<'a> {
     ) -> Result<(), String> {
         // Locals unwritten on entry that every iteration writes, in a loop
         // that cannot be left before an iteration is over.
-        let once = match &strip_casts(cond).val {
-            ExprT::IntLit(n, _) => n.to_string() != "0",
-            // A desugared `do`/`while`, whose `cont` is `true` on entry.
-            ExprT::Var(c) => c.val.starts_with("__do_cont_"),
-            _ => false,
-        };
-        // A loop contract or an ownership clause frames the loop itself.
-        let first = if once
-            && requires.is_empty()
-            && ensures.is_empty()
-            && !frame_clauses(self.tds, inv)
-                .iter()
-                .any(|e| is_slprop_clause(self.tds, e))
-        {
+        let first = if first_loop(self.tds, cond, inv, requires) {
             (0..self.slots.len())
                 .filter(|&i| {
                     let s = &self.slots[i];
                     !s.init
-                        && written_each_iteration(body, &s.name)
+                        && written_first(self.tds, self.callees, cond, body, &s.name)
                         && self
                             .env
                             .local_type(&s.name)
@@ -32528,8 +32523,13 @@ impl<'a> Body<'a> {
         if let Some(w) = &written {
             binders.push(format!("({}_v: bool)", w));
             owns.push(format!("Pulse.Lib.GhostReference.pts_to {} {}_v", w, w));
-            // A `do`/`while`'s guard holds until the flag is set.
-            if let ExprT::Var(c) = &strip_casts(cond).val {
+            // A `do`/`while`'s guard, or its flag `first` where the guard is
+            // `first || c`, holds until the flag is set.
+            let on_entry = match &strip_casts(cond).val {
+                ExprT::BinOp(BinOp::LogOr, f, _) => strip_casts(f),
+                _ => strip_casts(cond),
+            };
+            if let ExprT::Var(c) = &on_entry.val {
                 props.push(format!("({}_v == false ==> inv_{} == true)", w, c.val));
             }
         }
@@ -32561,8 +32561,16 @@ impl<'a> Body<'a> {
         };
 
         let before = self.lines.len();
+        // The guard `first || c` of a `do`/`while` with a `continue`.
+        let first_or = match (&written, &strip_casts(cond).val) {
+            (Some(_), ExprT::BinOp(BinOp::LogOr, f, c)) => Some((f, c)),
+            _ => None,
+        };
         self.in_guard = true;
-        let head = self.inline(cond);
+        let head = match first_or {
+            Some((f, c)) => self.first_guard(&first, f, c),
+            None => self.inline(cond),
+        };
         self.in_guard = false;
         let head = head?;
         // A condition that reads through a focus -- `i < d->n` -- is a
@@ -32571,12 +32579,17 @@ impl<'a> Body<'a> {
         // what C does: the field is read anew each time round. It is emitted
         // again as an ordinary value so `&&` and `||` keep their short
         // circuit: `i < r->count && r->data[i]` must not read past the end.
+        // `first_guard`'s statements already are such a sequence.
         let head = if self.lines.len() != before {
-            self.lines.truncate(before);
-            self.in_guard = true;
-            let head = self.rvalue(cond);
-            self.in_guard = false;
-            let head = head?;
+            let head = if first_or.is_some() {
+                head
+            } else {
+                self.lines.truncate(before);
+                self.in_guard = true;
+                let head = self.rvalue(cond);
+                self.in_guard = false;
+                head?
+            };
             let pre = self.lines.split_off(before);
             let mut g = String::from("{\n");
             for l in &pre {
@@ -32610,20 +32623,30 @@ impl<'a> Body<'a> {
                 if !named.vars.contains(n) && !spliced.contains(n) {
                     continue;
                 }
-                let Some(sl) = self.slots.iter().rev().find(|s| s.name == *n) else {
+                let Some(k) = self.slots.iter().rposition(|s| s.name == *n) else {
                     continue;
                 };
+                let sl = &self.slots[k];
                 if sl.array.is_some() || sl.global || !sl.scattered.is_empty() {
                     continue;
                 }
-                let (pty, addr) = (sl.palow_ty.clone(), sl.addr.clone());
-                let tmp = self.fresh("mirror");
+                let (pty, addr, fty) = (sl.palow_ty.clone(), sl.addr.clone(), sl.fstar_ty.clone());
                 let gm = format!("gm_{}", n);
-                self.lines
-                    .push(format!("let {} = {}_read {};", tmp, pty, addr));
+                // A local the loop writes first has no value to read: the
+                // invariant starts its binder at the value `intro_cond_false`
+                // was given.
+                let start = if first.contains(&k) {
+                    let ty = self.env.local_type(n).ok_or("a local")?;
+                    format!("#({}) ({})", fty, zero_value(self.tds, &ty)?)
+                } else {
+                    let tmp = self.fresh("mirror");
+                    self.lines
+                        .push(format!("let {} = {}_read {};", tmp, pty, addr));
+                    tmp
+                };
                 self.lines.push(format!(
                     "let {} = Pulse.Lib.GhostReference.alloc {};",
-                    gm, tmp
+                    gm, start
                 ));
                 owns.push(format!("Pulse.Lib.GhostReference.pts_to {} inv_{}", gm, n));
                 mirrors.push((n.clone(), gm));
@@ -32848,11 +32871,9 @@ impl<'a> Body<'a> {
                 self.mirror_reads = false;
             }
             if let Some(w) = &written {
-                self.lines.push(format!(
-                    "  ensures (Pulse.Lib.GhostReference.op_Bang {} == true)",
-                    w
-                ));
-            } else if ens.is_empty() {
+                ens.insert(0, format!("Pulse.Lib.GhostReference.op_Bang {} == true", w));
+            }
+            if ens.is_empty() {
                 self.lines.push("  ensures true".to_string());
             } else {
                 self.lines
@@ -32911,6 +32932,56 @@ impl<'a> Body<'a> {
             s.pts_to(v),
             format!("{}_pts_to_uninit {}", s.palow_ty, s.addr),
         )
+    }
+
+    /// The guard `f || c` of a `do`/`while` with a `continue`, whose flag `f`
+    /// is `true` until the body has run once. `c` may read the locals of
+    /// `first`, so it runs only where `f` is `false`, which is where the
+    /// invariant has them written: they are taken out of their `cond` around
+    /// it.
+    fn first_guard(&mut self, first: &[usize], f: &Expr, c: &Expr) -> Result<String, String> {
+        let once = self.rvalue(f)?;
+        let w = self.fresh("written");
+        let mut states = Vec::new();
+        for (k, &i) in first.iter().enumerate() {
+            let v = self.fresh("value");
+            let (p, q) = self.first_states(i, &v);
+            let names = if k == 0 { format!("{} {}", w, v) } else { v };
+            self.lines.push(format!(
+                "with {}. assert (cond {} ({}) ({}));",
+                names, w, p, q
+            ));
+            states.push((i, p, q));
+        }
+        let outer = std::mem::take(&mut self.lines);
+        for (i, p, q) in &states {
+            self.lines
+                .push(format!("elim_cond_true {} ({}) ({});", w, p, q));
+            self.slots[*i].init = true;
+        }
+        let cv = self.rvalue(c);
+        for (i, ..) in &states {
+            self.slots[*i].init = false;
+        }
+        let r = self.fresh("cond");
+        self.lines.push(format!("let {} : bool = {};", r, cv?));
+        for (_, p, q) in &states {
+            self.lines.push(format!("intro_cond_true ({}) ({});", p, q));
+            self.lines.push(format!(
+                "rewrite (cond true ({}) ({})) as (cond {} ({}) ({}));",
+                p, q, w, p, q
+            ));
+        }
+        self.lines.push(r);
+        let arm = std::mem::replace(&mut self.lines, outer);
+        let t = self.fresh("cond");
+        self.lines
+            .push(format!("let {} : bool = if ({}) {{", t, once));
+        self.lines.push("  true".to_string());
+        self.lines.push("} else {".to_string());
+        self.lines.extend(arm.iter().map(|l| indent(l)));
+        self.lines.push("};".to_string());
+        Ok(t)
     }
 
     /// A way out of an iteration, which has written the `loop_first` locals.
@@ -41704,15 +41775,93 @@ fn fills_cells(body: &Stmts, names: &HashSet<String>) -> bool {
     })
 }
 
-/// Whether `x = e` comes before every way out of an iteration of a loop body:
-/// its end, `break` and `continue`.
-fn written_each_iteration(body: &Stmts, x: &str) -> bool {
+/// Whether a loop can hold a local its iterations write first as
+/// `cond w (value) (storage)` (see `Body::loop_`): its condition holds on
+/// entry, so it cannot be left before an iteration is over, and no
+/// `_requires` or ownership clause frames it.
+fn first_loop(tds: &Typedefs, cond: &Expr, inv: &Exprs, requires: &Exprs) -> bool {
+    let once = match &strip_casts(cond).val {
+        ExprT::IntLit(n, _) => n.to_string() != "0",
+        // `for (;;)`.
+        ExprT::BoolLit(b) => *b,
+        // A desugared `do`/`while`: `cont`, or `first || c` when the body has
+        // a `continue`, is `true` on entry.
+        ExprT::Var(c) => c.val.starts_with("__do_cont_"),
+        ExprT::BinOp(BinOp::LogOr, f, _) => {
+            matches!(&strip_casts(f).val, ExprT::Var(f) if f.val.starts_with("__do_first_"))
+        }
+        _ => false,
+    };
+    once && requires.is_empty()
+        && !frame_clauses(tds, inv)
+            .iter()
+            .any(|e| is_slprop_clause(tds, e))
+}
+
+/// Whether evaluating `e` writes `x`: an assignment to `x`, or `&x` passed
+/// to an `_out` parameter. An operand `&&` or `||` may skip counts too, as
+/// one that initialises a local is refused where it is emitted.
+fn expr_writes(e: &Expr, x: &str, callees: &HashMap<String, Callee>) -> bool {
+    let w = |e: &Expr| expr_writes(e, x, callees);
+    match &e.val {
+        ExprT::AssignExpr(l, r) => lvalue_name(l).as_deref() == Some(x) || w(r),
+        ExprT::BinOp(_, l, r) => w(l) || w(r),
+        ExprT::FnCall(f, args) => args.iter().enumerate().any(|(k, a)| {
+            w(a) || callees
+                .get(&*f.val)
+                .is_some_and(|c| c.outs.get(k) == Some(&true))
+                && matches!(&strip_casts(a).val,
+                    ExprT::Ref(v) if lvalue_name(v).as_deref() == Some(x))
+        }),
+        ExprT::UnOp(_, a) | ExprT::Cast(a, _) | ExprT::VAttr(_, a) => w(a),
+        _ => false,
+    }
+}
+
+/// Whether a loop `first_loop` accepts holds `x` as a local its iterations
+/// write first: a write of `x` comes before every way out of an iteration of
+/// its body -- its end, `break` and `continue` -- and the guard `first || c`
+/// of a `do`/`while` with a `continue`, which reads the written locals in `c`
+/// (`Body::first_guard`), leaves `x` alone.
+fn written_first(
+    tds: &Typedefs,
+    callees: &HashMap<String, Callee>,
+    cond: &Expr,
+    body: &Stmts,
+    x: &str,
+) -> bool {
     // Where `ss` falls through, whether `x` is written; `None` if it does not.
-    fn go(ss: &Stmts, x: &str, mut w: bool, ok: &mut bool) -> Option<bool> {
+    // A write is a statement or an expression that writes it (`expr_writes`),
+    // or a nested loop that holds it this way and so has written it once it
+    // is over.
+    fn go(
+        tds: &Typedefs,
+        callees: &HashMap<String, Callee>,
+        ss: &Stmts,
+        x: &str,
+        mut w: bool,
+        ok: &mut bool,
+    ) -> Option<bool> {
+        let ew = |e: &Expr| expr_writes(e, x, callees);
         for s in ss.iter() {
             let arms: Vec<&Stmts> = match &s.val {
-                StmtT::Assign(l, _) if lvalue_name(l).as_deref() == Some(x) => {
-                    w = true;
+                StmtT::Assign(l, r) => {
+                    w |= lvalue_name(l).as_deref() == Some(x) || ew(r);
+                    continue;
+                }
+                StmtT::Call(e) | StmtT::Let(_, _, e) => {
+                    w |= ew(e);
+                    continue;
+                }
+                StmtT::While {
+                    cond,
+                    inv,
+                    requires,
+                    body,
+                    ..
+                } => {
+                    w |= first_loop(tds, cond, inv, requires)
+                        && written_first(tds, callees, cond, body, x);
                     continue;
                 }
                 StmtT::Break | StmtT::Continue => {
@@ -41720,10 +41869,14 @@ fn written_each_iteration(body: &Stmts, x: &str) -> bool {
                     return None;
                 }
                 StmtT::If {
+                    cond,
                     then_branch,
                     else_branch,
                     ..
-                } => vec![then_branch, else_branch],
+                } => {
+                    w |= ew(cond);
+                    vec![then_branch, else_branch]
+                }
                 StmtT::Match {
                     branches,
                     default_branch,
@@ -41735,7 +41888,10 @@ fn written_each_iteration(body: &Stmts, x: &str) -> bool {
                     .collect(),
                 _ => continue,
             };
-            let ends: Vec<bool> = arms.into_iter().filter_map(|a| go(a, x, w, ok)).collect();
+            let ends: Vec<bool> = arms
+                .into_iter()
+                .filter_map(|a| go(tds, callees, a, x, w, ok))
+                .collect();
             if ends.is_empty() {
                 return None;
             }
@@ -41743,9 +41899,13 @@ fn written_each_iteration(body: &Stmts, x: &str) -> bool {
         }
         Some(w)
     }
+    let mut guard = Touched::default();
+    if let ExprT::BinOp(BinOp::LogOr, _, c) = &strip_casts(cond).val {
+        touch_expr(c, &mut guard);
+    }
     let mut ok = true;
-    let end = go(body, x, false, &mut ok);
-    ok && end != Some(false)
+    let end = go(tds, callees, body, x, false, &mut ok);
+    ok && end != Some(false) && !guard.written.contains(x)
 }
 
 /// A loop body's statements with each `if` one of whose arms always leaves

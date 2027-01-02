@@ -1,0 +1,7 @@
+# Expected translation diagnostic substrings
+`Func_poll_skip`: its body is not translated: `s` is read before it is written
+`Func_retry_skip`: its body is not translated: `s` is read before it is written
+`Func_nested_maybe`: its body is not translated: `s` is read before it is written
+`Func_goto_skip`: its body is not translated: `s` is read before it is written
+`Func_guard_writes`: its body is not translated: a loop that first writes a local in its body
+`Func_retry_member`: its body is not translated: a loop with `r` not yet written
