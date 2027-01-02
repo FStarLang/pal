@@ -1,0 +1,16 @@
+0 <= Int32.v (Int32.sub (Int32.sub 0l var_a) 1l)
+0 <= Int32.v -7l
+Int32.v var_v == 1 ==> Int32.v (Int32.add 10l var_a) == Int32.v var_a
+Int32.v var_v == 3 ==> Int32.v 3l == 2
+Int32.v var_v == 4 ==> 0 <= Int32.v -1l
+0 <= Int32.v -1l
+Failed to prove pure property: ‘false’
+~(Int32.v var_v == 1)
+0 <= Int32.v (Int32.add -1l var_a)
+(FStar.Seq.Base.upd val_arr 2 -1l) 2)
+Int32.v 0l < 0
+% 3 == 0 ==> Int32.v 1l == 0
+== 4 ==> Int32.v 3l == -4
+Failed to prove pure property: ‘Int32.v var_v == 1’
+Int32.v var_v == 1 ==> Int32.v _inv_r
+Int32.v var_v == 1 ==> Int32.v 1l == 0

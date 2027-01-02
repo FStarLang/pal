@@ -110,6 +110,43 @@ static bool endsInJump(const Stmt *s) {
                isa<ReturnStmt>(s) || isa<GotoStmt>(s));
 }
 
+// Whether `s` or a statement in it is one `p` holds of.
+template <typename P> static bool anyStmt(const Stmt *s, P p) {
+  if (!s)
+    return false;
+  if (p(s))
+    return true;
+  for (const Stmt *child : s->children())
+    if (anyStmt(child, p))
+      return true;
+  return false;
+}
+
+static bool isReturnOrGoto(const Stmt *s) {
+  return isa<ReturnStmt>(s) || isa<GotoStmt>(s);
+}
+
+// Whether control may run off the end of `s`, as far as its shape tells: not
+// where it ends in a jump or in an `if` whose arms both do, and maybe not
+// where it ends in a `switch` that may leave the statement around it.
+static std::optional<bool> mayRunOff(const Stmt *s) {
+  s = lastStmt(s);
+  if (endsInJump(s))
+    return false;
+  if (auto *is = dyn_cast_or_null<IfStmt>(s)) {
+    if (!is->getElse())
+      return true;
+    auto t = mayRunOff(is->getThen()), e = mayRunOff(is->getElse());
+    if (t == true || e == true)
+      return true;
+    return t && e ? std::optional<bool>(false) : std::nullopt;
+  }
+  if (isa_and_nonnull<SwitchStmt>(s) &&
+      (anyStmt(s, isReturnOrGoto) || hasTopLevelContinue(s)))
+    return std::nullopt;
+  return true;
+}
+
 // The variable an lvalue such as `v`, `v.f` or `v[i].f` designates part of.
 static const VarDecl *lvalueRoot(const Expr *e) {
   while (e) {
@@ -4446,9 +4483,16 @@ public:
 
       // A switch whose cases all end in a direct break has no fall-through.
       // Emit it as one match and omit the terminal breaks.
-      // A case may also leave the switch by `return` or `goto`.
+      // A case may also leave the switch by `return` or `goto`. With an
+      // `_ensures`, a case may also fall through into the next one, if its
+      // shape shows it may, and the switch has no label: a `goto` cannot
+      // reach one inside a `match` arm.
+      bool hasLabel = std::any_of(
+          labelScopes.begin(), labelScopes.end(),
+          [&](const auto &label) { return label.second.count(comp) > 0; });
       bool hasOnlyTerminalBreaks = !groups.empty();
       bool someCaseLeaves = false;
+      std::vector<bool> fallsThrough;
       std::vector<SwitchGroup *> cases;
       SwitchGroup *defaultGroup = nullptr;
       for (auto &group : groups) {
@@ -4457,10 +4501,14 @@ public:
         bool leaves =
             !group.body.empty() && (isa<ReturnStmt>(group.body.back()) ||
                                     isa<GotoStmt>(group.body.back()));
-        if (!hasTerminalBreak && !leaves) {
+        bool falls = !hasTerminalBreak && !leaves;
+        if (falls &&
+            (switchEnss.empty() || hasLabel ||
+             (!group.body.empty() && mayRunOff(group.body.back()) != true))) {
           hasOnlyTerminalBreaks = false;
           break;
         }
+        fallsThrough.push_back(falls);
         someCaseLeaves |= leaves;
 
         size_t bodySize = group.body.size() - (hasTerminalBreak ? 1 : 0);
@@ -4477,6 +4525,26 @@ public:
         }
         if (!hasOnlyTerminalBreaks)
           break;
+      }
+      // A case that another falls into is copied into that one's arm, so it
+      // may hold no `switch`, whose copies would multiply. A `return` or
+      // `goto` before the end of a case tells the join nothing, unless its
+      // arm ends in one too: the flags keep what it tells the code after.
+      bool someFalls = std::find(fallsThrough.begin(), fallsThrough.end(),
+                                 true) != fallsThrough.end();
+      for (size_t g = 0;
+           someFalls && hasOnlyTerminalBreaks && g < fallsThrough.size(); g++) {
+        size_t end = g;
+        while (end < groups.size() && fallsThrough[end])
+          end++;
+        bool armLeaves =
+            end < groups.size() && isReturnOrGoto(groups[end].body.back());
+        bool copied = g > 0 && fallsThrough[g - 1];
+        for (auto *s : groups[g].body)
+          if ((copied &&
+               anyStmt(s, [](const Stmt *c) { return isa<SwitchStmt>(c); })) ||
+              (!armLeaves && anyStmt(s, isReturnOrGoto)))
+            hasOnlyTerminalBreaks = false;
       }
 
       // Declarations directly in the switch's body belong to that body, but
@@ -4503,7 +4571,9 @@ public:
         auto bodyStmts = Vec<Rc<ir::Stmt>>::new_();
         trGroup(bodyStmts, group,
                 group.body.size() -
-                    (isa<BreakStmt>(group.body.back()) ? 1 : 0));
+                    (!group.body.empty() && isa<BreakStmt>(group.body.back())
+                         ? 1
+                         : 0));
         return bodyStmts;
       };
 
@@ -4588,10 +4658,26 @@ public:
         }
 
         if (canUseMatch) {
+          // Each case is translated once. The arm of one that falls through
+          // goes on with the next case's arm, so the clause is the join at
+          // the end of the switch only, as for the other cases.
+          std::vector<Vec<Rc<ir::Stmt>>> arms;
+          arms.reserve(groups.size());
+          for (auto &group : groups)
+            arms.push_back(makeBody(group));
+          for (size_t i = groups.size() - 1; i > 0; i--)
+            if (fallsThrough[i - 1])
+              stmts_append(arms[i - 1], arms[i]);
+
           auto matchBranches = Vec<Rc<ir::MatchBranch>>::new_();
-          for (auto *group : cases) {
+          auto defaultBody = Vec<Rc<ir::Stmt>>::new_();
+          for (size_t i = 0; i < groups.size(); i++) {
+            if (groups[i].isDefault) {
+              defaultBody = std::move(arms[i]);
+              continue;
+            }
             auto patterns = Vec<Rc<ir::Expr>>::new_();
-            for (auto *caseValue : group->caseValues) {
+            for (auto *caseValue : groups[i].caseValues) {
               Expr::EvalResult result;
               bool evaluated = caseValue->EvaluateAsInt(result, *astCtx);
               assert(evaluated && result.Val.isInt());
@@ -4600,11 +4686,9 @@ public:
                                        scrutTy.clone()));
             }
             matchBranches.push(
-                mk_match_branch(std::move(patterns), makeBody(*group)));
+                mk_match_branch(std::move(patterns), std::move(arms[i])));
           }
 
-          auto defaultBody = defaultGroup ? makeBody(*defaultGroup)
-                                          : Vec<Rc<ir::Stmt>>::new_();
           // Keep the clauses apart: an ownership clause is recognised only
           // when it stands alone.
           auto matchEnss = Vec<Rc<ir::Expr>>::new_();
