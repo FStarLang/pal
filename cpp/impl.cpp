@@ -78,19 +78,39 @@ static bool hasTopLevelContinue(const Stmt *s) {
 
 // A `break` that would bind to the enclosing do-while. Unlike `continue`, a
 // `break` also binds to a `switch`, so a switch is a boundary here and is not
-// one above.
+// one above. A `for`'s first clause runs before its loop, and a `break` there
+// leaves what is around it, as with clang and gcc.
 static bool hasTopLevelBreak(const Stmt *s) {
   if (!s)
     return false;
   if (isa<BreakStmt>(s))
     return true;
-  if (isa<ForStmt>(s) || isa<WhileStmt>(s) || isa<DoStmt>(s) ||
-      isa<SwitchStmt>(s))
+  if (auto *f = dyn_cast<ForStmt>(s))
+    return hasTopLevelBreak(f->getInit());
+  if (isa<WhileStmt>(s) || isa<DoStmt>(s) || isa<SwitchStmt>(s))
     return false;
   for (const Stmt *child : s->children())
     if (hasTopLevelBreak(child))
       return true;
   return false;
+}
+
+// Whether `s` has a `return`, a `goto` or a label.
+static bool hasExitOrLabel(const Stmt *s) {
+  if (!s)
+    return false;
+  if (isa<ReturnStmt, GotoStmt, IndirectGotoStmt, LabelStmt>(s))
+    return true;
+  for (const Stmt *child : s->children())
+    if (hasExitOrLabel(child))
+      return true;
+  return false;
+}
+
+// Whether `s` has a `return`, a `goto`, a label, or a `continue` of the loop
+// around it.
+static bool jumpsOrLabels(const Stmt *s) {
+  return hasExitOrLabel(s) || hasTopLevelContinue(s);
 }
 
 // The last statement of `s`, looking through nested blocks.
@@ -158,6 +178,16 @@ static bool takesAddressOf(const VarDecl *vd, const Stmt *s) {
     if (takesAddressOf(vd, child))
       return true;
   return false;
+}
+
+// Whether `s` refers to `vd`.
+static bool refersTo(const VarDecl *vd, const Stmt *s) {
+  if (!s)
+    return false;
+  if (auto *dre = dyn_cast<DeclRefExpr>(s); dre && dre->getDecl() == vd)
+    return true;
+  return std::any_of(s->child_begin(), s->child_end(),
+                     [&](const Stmt *c) { return refersTo(vd, c); });
 }
 
 using SnipMap = rust::pal::hauntedc::SnippetMap;
@@ -577,6 +607,8 @@ public:
   const FunctionDecl *currentFn = nullptr;
   // The statements each label of the function is nested in, itself included.
   std::map<const LabelDecl *, std::set<const Stmt *>> labelScopes;
+  // For each label, the statements each `goto` to it is nested in.
+  std::map<const LabelDecl *, std::vector<std::set<const Stmt *>>> gotoScopes;
 
   void indexLabels(const Stmt *s, std::vector<const Stmt *> &path) {
     if (!s)
@@ -584,6 +616,8 @@ public:
     path.push_back(s);
     if (auto *ls = dyn_cast<LabelStmt>(s))
       labelScopes[ls->getDecl()].insert(path.begin(), path.end());
+    if (auto *g = dyn_cast<GotoStmt>(s))
+      gotoScopes[g->getLabel()].emplace_back(path.begin(), path.end());
     for (auto *child : s->children())
       indexLabels(child, path);
     path.pop_back();
@@ -785,6 +819,17 @@ public:
   };
   // When inside a switch desugaring, break sets this flag instead of mk_break
   Rc<ir::Ident> *switchBreakId = nullptr;
+  // Whether that switch has no `_ensures`, which would be the join of each of
+  // its cases; see `trStmtList`.
+  bool switchNoEnsures = false;
+  // Locals of a case declared ahead of the switch; see `trCase`.
+  std::set<const VarDecl *> predeclared;
+  // A position where more of the same statement follows a `break` out of the
+  // switch whose flag is `flag`, and would run anyway; `where` names it.
+  struct BreakMidStatement {
+    Rc<ir::Ident> *flag = nullptr;
+    const char *where = nullptr;
+  } breakMidStatement;
 
   // The arm a `?:` actually takes, when clang can decide the condition at
   // compile time, or null when it cannot.
@@ -3631,12 +3676,16 @@ public:
         if (hoistTarget != nullptr && comp->size() > 0) {
           auto *last = *(comp->body_end() - 1);
           if (auto *lastValue = dyn_cast<Expr>(last)) {
+            auto saved = breakMidStatement;
+            breakMidStatement = {switchBreakId,
+                                 "a statement expression whose value is used"};
             for (auto *s : comp->body()) {
               if (s == last) {
                 break;
               }
               trStmt(*hoistTarget, s);
             }
+            breakMidStatement = saved;
             return trRValue(lastValue);
           }
         }
@@ -3724,6 +3773,258 @@ public:
       closeScope(stmts, switchBreakId != nullptr);
     }
     return stmts;
+  }
+
+  // Push the label `ls` puts on its statement, and return that statement.
+  Stmt *trLabel(Vec<Rc<ir::Stmt>> &stmts, LabelStmt *ls) {
+    auto loc = getRange(ls->getSourceRange());
+    auto label =
+        ctx.mk_ident(toStr(llvm::StringRef(ls->getName())), loc.clone());
+    auto enss = Vec<Rc<ir::Expr>>::new_();
+    auto subStmt = ls->getSubStmt();
+    // Clang attaches __attribute__ to the label decl
+    auto labelDecl = ls->getDecl();
+    if (labelDecl->hasAttrs()) {
+      for (auto attr : labelDecl->getAttrs()) {
+        if (auto ens = isUnaryAttrOf(attr, "pal-ensures")) {
+          enss.push(std::move(ens.value()));
+        }
+      }
+    }
+    // Also check if sub-statement is AttributedStmt
+    if (auto attrStmt = dyn_cast<AttributedStmt>(subStmt)) {
+      for (auto attr : attrStmt->getAttrs()) {
+        if (auto ens = isUnaryAttrOf(attr, "pal-ensures")) {
+          enss.push(std::move(ens.value()));
+        }
+      }
+      subStmt = attrStmt->getSubStmt();
+    }
+    stmts.push(mk_label(std::move(loc), std::move(label), std::move(enss)));
+    return subStmt;
+  }
+
+  // Whether every `goto` to the label `s` is in one of `region`.
+  bool gotosWithin(const Stmt *s, llvm::ArrayRef<Stmt *> region) {
+    for (auto &around : gotoScopes[cast<LabelStmt>(s)->getDecl()])
+      if (std::none_of(region.begin(), region.end(),
+                       [&](Stmt *r) { return around.count(r); }))
+        return false;
+    return true;
+  }
+
+  // Whether `s` declares something the statements after it may use, other
+  // than locals declared ahead of the switch.
+  bool declares(const Stmt *s) {
+    while (auto *ls = dyn_cast<LabelStmt>(s))
+      s = ls->getSubStmt();
+    auto *ds = dyn_cast<DeclStmt>(s);
+    return ds && std::any_of(ds->decl_begin(), ds->decl_end(), [&](Decl *d) {
+             auto *vd = dyn_cast<VarDecl>(d);
+             return !vd || !predeclared.count(vd);
+           });
+  }
+
+  // Whether `s` declares a local other than `vd` that the IR knows by the
+  // same name, a do-while flag included.
+  bool declaresNameOf(const Stmt *s, const VarDecl *vd) {
+    if (!s)
+      return false;
+    auto name = [&](const VarDecl *v) {
+      auto it = localNames.find(v);
+      return it != localNames.end() ? it->second : v->getName().str();
+    };
+    if (auto *ds = dyn_cast<DeclStmt>(s))
+      for (auto *d : ds->decls())
+        if (auto *v = dyn_cast<VarDecl>(d); v && v != vd && name(v) == name(vd))
+          return true;
+    if (auto *as = dyn_cast<AttributedStmt>(s))
+      for (auto *attr : as->getAttrs())
+        if (auto *ann = dyn_cast<AnnotateAttr>(attr);
+            ann && ann->args_size() == 1 &&
+            (ann->getAnnotation() == "pal-do-while-first" ||
+             ann->getAnnotation() == "pal-do-while-cond"))
+          if (auto *lit = dyn_cast<StringLiteral>(
+                  (*ann->args_begin())->IgnoreParenImpCasts());
+              lit && lit->getString() == name(vd))
+            return true;
+    return std::any_of(s->child_begin(), s->child_end(),
+                       [&](const Stmt *c) { return declaresNameOf(c, vd); });
+  }
+
+  // The type the local `vd` is declared with.
+  Rc<ir::Type> localType(VarDecl *vd) {
+    return trTypeAttrs(vd->getAttrs(),
+                       trQualType(vd->getType(), vd->getSourceRange(), nullptr,
+                                  findFnProtoTypeLoc(vd->getTypeSourceInfo())),
+                       vd->getType(), vd->getSourceRange());
+  }
+
+  // Whether the local `vd` may be declared ahead of its switch, holding zero
+  // until its declaration assigns its initializer: a scalar with one, whose
+  // address is not taken, that its declaration would translate as a local.
+  // Every other read of it is in its scope, after its declaration, so no read
+  // sees that zero -- but one in its own initializer, which is still refused as
+  // a read before a write.
+  bool predeclarable(const VarDecl *vd) {
+    return vd->hasLocalStorage() && !vd->isStaticLocal() && vd->hasInit() &&
+           !refersTo(vd, vd->getInit()) && vd->getType()->isScalarType() &&
+           !vd->getType()->isVariablyModifiedType() &&
+           !blockObjects.count(vd->getCanonicalDecl()) &&
+           !shadowingDecls.count(vd) && !vd->hasAttr<CleanupAttr>() &&
+           !hasAnnotation(vd, "pal-ignore") &&
+           !takesAddressOf(vd, currentFn->getBody());
+  }
+
+  // Where `trStmtList` stopped in code that runs only while the switch's flag
+  // is unset: at a label that a `goto` from outside reaches, or where a new
+  // test of the flag begins.
+  struct Stop {
+    size_t at;
+    bool label;
+  };
+
+  // Translate the statements `body[from..]` of a block, or of a `switch`
+  // case, in the innermost open scope. `blocks` are the blocks flattened into
+  // `body`, each with the index its statements start at; each extends to the
+  // end. `first`, if set, stands for `body[from]`: the statement of a label
+  // already translated.
+  //
+  // A `break` out of a `switch` lowered with flags only sets its flag, so
+  // the statements after one that may break run only while the flag is
+  // unset. After an `if` one arm of which always leaves, by that `break` or
+  // otherwise, they go in its other arm. After any other statement they go
+  // under a test of the flag. Under the switch's `_ensures`, the join of the
+  // case, such tests nest, which costs less. Without one, they follow one
+  // another -- of a join inside the arm of another, Pulse keeps little --
+  // unless a declaration under one reaches further. A label among them
+  // that a `goto` from outside reaches stays outside, and the statements after
+  // it test the flag again.
+  //
+  // `guarded` code runs only while the flag is unset, under the test that
+  // begins at `flat`. It stops where a new test begins, and says where. So
+  // does other code, where `split` allows it.
+  Stop trStmtList(Vec<Rc<ir::Stmt>> &stmts, llvm::ArrayRef<Stmt *> body,
+                  llvm::ArrayRef<std::pair<size_t, Stmt *>> blocks = {},
+                  size_t from = 0, size_t nextBlock = 0, bool guarded = false,
+                  size_t flat = 0, Stmt *first = nullptr,
+                  const std::function<bool(size_t)> &split = nullptr) {
+    size_t opened = 0;
+    Stop stop{body.size(), false};
+    for (size_t i = from; i < body.size(); i++) {
+      Stmt *s = i == from && first ? first : body[i];
+      if (guarded && isa<LabelStmt>(s) &&
+          !gotosWithin(s, body.slice(from, i - from))) {
+        stop = {i, true};
+        break;
+      }
+      for (; nextBlock < blocks.size() && blocks[nextBlock].first == i;
+           nextBlock++, opened++)
+        scopes.push_back({blocks[nextBlock].second, {}});
+      if (!switchBreakId || i + 1 == body.size() || !hasTopLevelBreak(s)) {
+        trStmt(stmts, s);
+        continue;
+      }
+      size_t under = guarded ? flat : i + 1;
+      auto rest = [&](Vec<Rc<ir::Stmt>> &out) {
+        return trStmtList(out, body, blocks, i + 1, nextBlock, true, under);
+      };
+      if (auto *ifs = foldable(s, body.drop_front(i + 1))) {
+        stop = trFold(stmts, ifs, rest);
+      } else {
+        trStmt(stmts, s);
+        stop = {i + 1, false};
+        if (guarded) {
+          if (switchNoEnsures &&
+              std::none_of(body.begin() + flat, body.begin() + i + 1,
+                           [&](Stmt *t) { return declares(t); }))
+            break;
+          stop = trUnlessBroke(stmts, getRange(body[i + 1]->getSourceRange()),
+                               rest);
+        }
+      }
+      while (stop.at < body.size() &&
+             (!guarded ||
+              (stop.label &&
+               gotosWithin(body[stop.at], body.slice(from, stop.at - from))))) {
+        if (!guarded && !stop.label && split && split(stop.at))
+          break;
+        size_t at = stop.at, nb = nextBlock;
+        while (nb < blocks.size() && blocks[nb].first < at)
+          nb++;
+        Stmt *sub = body[at];
+        while (auto *ls = stop.label ? dyn_cast<LabelStmt>(sub) : nullptr)
+          sub = trLabel(stmts, ls);
+        stop =
+            trUnlessBroke(stmts, getRange(sub->getSourceRange()),
+                          [&](Vec<Rc<ir::Stmt>> &out) {
+                            return trStmtList(out, body, blocks, at, nb, true,
+                                              guarded ? flat : at, sub);
+                          });
+      }
+      break;
+    }
+    for (; opened > 0; opened--)
+      closeScope(stmts, true);
+    return stop;
+  }
+
+  // Translate `rest(arm)` in the arm of `if (!brk)`, and return where it
+  // stopped.
+  Stop trUnlessBroke(Vec<Rc<ir::Stmt>> &stmts, Rc<ir::SourceInfo> loc,
+                     const std::function<Stop(Vec<Rc<ir::Stmt>> &)> &rest) {
+    auto arm = Vec<Rc<ir::Stmt>>::new_();
+    Stop stop = rest(arm);
+    auto notBrk = mk_rvalue_unop(
+        loc.clone(), ir::UnOp::Not(),
+        mk_rvalue_lvalue(loc.clone(),
+                         mk_lvalue_var(loc.clone(), switchBreakId->clone())));
+    stmts.push(mk_if(loc.clone(), std::move(notBrk), std::move(arm),
+                     Vec<Rc<ir::Stmt>>::new_(), Vec<Rc<ir::Expr>>::new_()));
+    return stop;
+  }
+
+  // `s`, if it is an `if` one arm of which always leaves, by the `break` or
+  // otherwise, and the other of which goes on and does not break. Not when a
+  // `continue` follows in that arm or in `rest`: it is a Pulse `continue`, and
+  // Pulse's join of the `if` then loses which arm continued.
+  IfStmt *foldable(Stmt *s, llvm::ArrayRef<Stmt *> rest) {
+    auto *ifs = dyn_cast<IfStmt>(s);
+    if (!ifs || isa<AttributedStmt>(ifs->getThen()))
+      return nullptr;
+    bool thenLeaves = endsInJump(ifs->getThen());
+    Stmt *goesOn = thenLeaves ? ifs->getElse() : ifs->getThen();
+    if (thenLeaves == endsInJump(ifs->getElse()) || hasTopLevelBreak(goesOn) ||
+        hasTopLevelContinue(goesOn) ||
+        std::any_of(rest.begin(), rest.end(),
+                    [](Stmt *t) { return hasTopLevelContinue(t); }))
+      return nullptr;
+    return ifs;
+  }
+
+  // Translate `ifs` as `trStmt` translates an `if`, with `rest(arm)` at the
+  // end of the arm that goes on, and return where it stopped.
+  Stop trFold(Vec<Rc<ir::Stmt>> &stmts, IfStmt *ifs,
+              const std::function<Stop(Vec<Rc<ir::Stmt>> &)> &rest) {
+    bool thenLeaves = endsInJump(ifs->getThen());
+    auto loc = getRange(ifs->getSourceRange());
+    scopes.push_back({ifs, {}});
+    hoistAddressedCompoundLiterals(stmts, ifs->getCond());
+    hoistRValueMembers(stmts, ifs->getCond());
+    auto cond = trRValue(ifs->getCond());
+    auto thenStmts = trStmts(ifs->getThen());
+    auto elseStmts = trStmts(ifs->getElse());
+    auto own = std::move(scopes.back());
+    scopes.pop_back();
+    auto &leaves = thenLeaves ? thenStmts : elseStmts;
+    auto &on = thenLeaves ? elseStmts : thenStmts;
+    if (isa<BreakStmt>(lastStmt(thenLeaves ? ifs->getThen() : ifs->getElse())))
+      pushScopeEnds(leaves, own, loc);
+    pushScopeEnds(on, own, loc);
+    Stop stop = rest(on);
+    stmts.push(mk_if(loc.clone(), std::move(cond), std::move(thenStmts),
+                     std::move(elseStmts), Vec<Rc<ir::Expr>>::new_()));
+    return stop;
   }
 
   /// Structure-valued call results bound ahead of the statement that projects
@@ -3929,9 +4230,13 @@ public:
         return stmts.push(mk_assign(std::move(loc), trLValue(bo->getLHS()),
                                     trRValue(bo->getRHS())));
 
-      case clang::BO_Comma:
+      case clang::BO_Comma: {
+        auto saved = breakMidStatement;
+        breakMidStatement = {switchBreakId, "the left operand of a comma"};
         trStmt(stmts, bo->getLHS());
+        breakMidStatement = saved;
         return trStmt(stmts, bo->getRHS());
+      }
 
       case clang::BO_AddAssign:
       case clang::BO_SubAssign:
@@ -4358,21 +4663,9 @@ public:
         return {};
       }
 
-      auto containsSwitchBreak = [&](auto &self, Stmt *s) -> bool {
-        if (dyn_cast<BreakStmt>(s))
-          return true;
-        if (dyn_cast<SwitchStmt>(s) || dyn_cast<ForStmt>(s) ||
-            dyn_cast<WhileStmt>(s) || dyn_cast<DoStmt>(s))
-          return false;
-        for (auto *child : s->children()) {
-          if (child && self(self, child))
-            return true;
-        }
-        return false;
-      };
       bool switchCanBreak = false;
       for (auto *child : comp->body())
-        switchCanBreak |= containsSwitchBreak(containsSwitchBreak, child);
+        switchCanBreak |= hasTopLevelBreak(child);
 
       // Walk the compound statement collecting case/default groups
       // Clang attaches only the first statement after a label to CaseStmt or
@@ -4470,7 +4763,7 @@ public:
           cases.push_back(&group);
         }
         for (size_t i = 0; i < bodySize; i++) {
-          if (containsSwitchBreak(containsSwitchBreak, group.body[i])) {
+          if (hasTopLevelBreak(group.body[i])) {
             hasOnlyTerminalBreaks = false;
             break;
           }
@@ -4480,23 +4773,25 @@ public:
       }
 
       // Declarations directly in the switch's body belong to that body, but
-      // a case is a list of its own, so they end with the case as well.
-      auto trGroup = [&](Vec<Rc<ir::Stmt>> &out, SwitchGroup &group, size_t n) {
+      // a case is a list of its own, so they end with the case as well. A
+      // case may be translated in parts, from `from`, as `split` allows.
+      auto trGroup = [&](Vec<Rc<ir::Stmt>> &out, SwitchGroup &group, size_t n,
+                         size_t from = 0,
+                         const std::function<bool(size_t)> &split = nullptr) {
         scopes.push_back({comp, {}});
-        size_t next = 0;
-        for (size_t i = 0; i < n; i++) {
-          for (; next < group.blocks.size() && group.blocks[next].first == i;
-               next++)
-            scopes.push_back({group.blocks[next].second, {}});
-          trStmt(out, group.body[i]);
-        }
-        for (; next > 0; next--)
-          closeScope(out, true);
+        size_t nb = 0;
+        while (nb < group.blocks.size() && group.blocks[nb].first < from)
+          nb++;
+        Stop stop =
+            trStmtList(out, llvm::ArrayRef(group.body).take_front(n),
+                       group.blocks, from, nb, false, 0, nullptr, split);
         auto own = std::move(scopes.back());
         scopes.pop_back();
-        if (group.body.empty() || !endsInJump(group.body.back()) ||
+        if (stop.at < n || group.body.empty() ||
+            !endsInJump(group.body.back()) ||
             isa<BreakStmt>(lastStmt(group.body.back())))
           pushScopeEnds(out, own, getRange(group.label->getSourceRange()));
+        return stop;
       };
 
       auto makeBody = [&](SwitchGroup &group) {
@@ -4638,6 +4933,8 @@ public:
 
       auto savedSwitchBreak = switchBreakId;
       switchBreakId = new Rc<ir::Ident>(brkId.clone());
+      bool savedNoEnsures = switchNoEnsures;
+      switchNoEnsures = switchEnss.empty();
 
       // The switch's `_ensures` is its join, and each case's `if` carries it
       // as its own, so a later case starts from it. That `if` is skipped
@@ -4669,6 +4966,94 @@ public:
         return enss;
       };
 
+      // A case runs while `cond` holds. After a statement at its top level
+      // that may break, where the rest of the case would be under a test of
+      // the flag, the rest is a part of its own, run while the flag is unset
+      // and a case ran -- one `if` of the switch, like the case, rather than
+      // one in the case's arm, of which Pulse keeps little. Not under the
+      // switch's `_ensures`, which is the case's join anyway; not where a
+      // declaration in the part before reaches into it; nor in a case with a
+      // jump or a label, whose target may be in another part. A scalar local
+      // the case declares before such a statement, and no other case uses, is
+      // declared here instead, where the later parts see it too. One that
+      // only a fold would follow is not: there no part begins. Nor is one
+      // whose name the IR gives another local of the case: a block before it
+      // is spliced into the part, so that one may still be in scope where the
+      // declaration assigns the initializer.
+      auto trCase = [&](Rc<ir::Expr> cond, SwitchGroup &group,
+                        Rc<ir::SourceInfo> childLoc) {
+        bool parts =
+            switchNoEnsures &&
+            std::none_of(group.body.begin(), group.body.end(), jumpsOrLabels);
+        size_t lastBreak = 0;
+        for (size_t i = 0; parts && i + 1 < group.body.size(); i++)
+          if (hasTopLevelBreak(group.body[i]) &&
+              !foldable(group.body[i],
+                        llvm::ArrayRef(group.body).drop_front(i + 1)))
+            lastBreak = i;
+        std::vector<const VarDecl *> ahead;
+        for (size_t i = 0; i < lastBreak; i++)
+          if (auto *ds = dyn_cast<DeclStmt>(group.body[i]))
+            for (auto *d : ds->decls())
+              if (auto *vd = dyn_cast<VarDecl>(d);
+                  vd && predeclarable(vd) &&
+                  std::none_of(
+                      group.body.begin(), group.body.end(),
+                      [&](Stmt *t) { return declaresNameOf(t, vd); }) &&
+                  std::none_of(groups.begin(), groups.end(), [&](auto &g) {
+                    return &g != &group &&
+                           std::any_of(
+                               g.body.begin(), g.body.end(),
+                               [&](Stmt *t) { return refersTo(vd, t); });
+                  })) {
+                auto vloc = getRange(vd->getSourceRange());
+                auto id = symbolIdent(vd, vloc.clone(), false);
+                stmts.push(
+                    mk_var_decl(vloc.clone(), id.clone(), localType(vd)));
+                stmts.push(mk_assign(
+                    vloc.clone(), mk_lvalue_var(vloc.clone(), id.clone()),
+                    trZeroInit(vd->getType(), vd->getSourceRange(),
+                               vloc.clone())));
+                predeclared.insert(vd);
+                ahead.push_back(vd);
+              }
+        size_t from = 0;
+        while (true) {
+          auto thenStmts = Vec<Rc<ir::Stmt>>::new_();
+          if (from == 0)
+            thenStmts.push(
+                mk_assign(childLoc.clone(),
+                          mk_lvalue_var(childLoc.clone(), hitId.clone()),
+                          mk_bool_lit(childLoc.clone(), true)));
+          Stop stop = trGroup(
+              thenStmts, group, group.body.size(), from, [&](size_t at) {
+                return parts &&
+                       std::none_of(group.body.begin() + from,
+                                    group.body.begin() + at,
+                                    [&](Stmt *t) { return declares(t); });
+              });
+          bool last = stop.at >= group.body.size();
+          auto enss = last ? caseEnss(thenStmts) : Vec<Rc<ir::Expr>>::new_();
+          stmts.push(mk_if(childLoc.clone(), std::move(cond),
+                           std::move(thenStmts), Vec<Rc<ir::Stmt>>::new_(),
+                           std::move(enss)));
+          if (last)
+            break;
+          from = stop.at;
+          childLoc = getRange(group.body[from]->getSourceRange());
+          cond = mk_rvalue_binop(
+              childLoc.clone(), ir::BinOp::LogAnd(),
+              mk_rvalue_unop(childLoc.clone(), ir::UnOp::Not(),
+                             mk_rvalue_lvalue(childLoc.clone(),
+                                              mk_lvalue_var(childLoc.clone(),
+                                                            brkId.clone()))),
+              mk_rvalue_lvalue(childLoc.clone(),
+                               mk_lvalue_var(childLoc.clone(), hitId.clone())));
+        }
+        for (auto *vd : ahead)
+          predeclared.erase(vd);
+      };
+
       for (auto &group : groups) {
         ensChecked = false;
         auto childLoc = getRange(group.label->getSourceRange());
@@ -4698,18 +5083,7 @@ public:
                                       std::move(notBrk), std::move(hitOrMatch));
 
           // Body: hit = true; case_stmts
-          auto thenStmts = Vec<Rc<ir::Stmt>>::new_();
-          thenStmts.push(mk_assign(
-              childLoc.clone(), mk_lvalue_var(childLoc.clone(), hitId.clone()),
-              mk_bool_lit(childLoc.clone(), true)));
-          trGroup(thenStmts, group, group.body.size());
-
-          auto elseStmts = Vec<Rc<ir::Stmt>>::new_();
-          auto enss = caseEnss(thenStmts);
-          stmts.push(mk_if(std::move(childLoc), std::move(cond),
-                           std::move(thenStmts), std::move(elseStmts),
-                           std::move(enss)));
-
+          trCase(std::move(cond), group, std::move(childLoc));
         } else {
           if (!switchCanBreak) {
             // With no break belonging to this switch, reaching default means
@@ -4726,18 +5100,7 @@ public:
               childLoc.clone(), ir::UnOp::Not(),
               mk_rvalue_lvalue(childLoc.clone(),
                                mk_lvalue_var(childLoc.clone(), brkId.clone())));
-
-          auto thenStmts = Vec<Rc<ir::Stmt>>::new_();
-          thenStmts.push(mk_assign(
-              childLoc.clone(), mk_lvalue_var(childLoc.clone(), hitId.clone()),
-              mk_bool_lit(childLoc.clone(), true)));
-          trGroup(thenStmts, group, group.body.size());
-
-          auto elseStmts = Vec<Rc<ir::Stmt>>::new_();
-          auto enss = caseEnss(thenStmts);
-          stmts.push(mk_if(std::move(childLoc), std::move(notBrk),
-                           std::move(thenStmts), std::move(elseStmts),
-                           std::move(enss)));
+          trCase(std::move(notBrk), group, std::move(childLoc));
         }
       }
 
@@ -4752,12 +5115,17 @@ public:
       }
       delete switchBreakId;
       switchBreakId = savedSwitchBreak;
+      switchNoEnsures = savedNoEnsures;
       return {};
     } else if (auto *f = dyn_cast<ForStmt>(stmt)) {
       // Desugar: for (init; cond; incr) body
       //      --> init; while (cond) { body; incr; }
-      if (f->getInit())
+      if (f->getInit()) {
+        auto saved = breakMidStatement;
+        breakMidStatement = {switchBreakId, "a `for` initializer"};
         trStmt(stmts, f->getInit());
+        breakMidStatement = saved;
+      }
 
       auto cond = f->getCond() ? trRValue(f->getCond())
                                : mk_bool_lit(loc.clone(), true);
@@ -4804,6 +5172,13 @@ public:
                                  std::move(reqs), std::move(enss),
                                  std::move(bodyStmts)));
     } else if (dyn_cast<BreakStmt>(stmt)) {
+      if (switchBreakId && breakMidStatement.flag == switchBreakId) {
+        ctx.report_diag(loc.clone(), true,
+                        toStr(std::string("unsupported `break` out of a "
+                                          "`switch` in ") +
+                              breakMidStatement.where));
+        return stmts.push(mk_stmt_err(std::move(loc)));
+      }
       if (switchBreakId) {
         // Inside a switch: set break flag instead of emitting break
         return stmts.push(mk_assign(
@@ -4833,30 +5208,7 @@ public:
           pushScopeEnds(stmts, scopes[i - 1], loc);
       return stmts.push(mk_goto(std::move(loc), std::move(label)));
     } else if (auto *ls = dyn_cast<LabelStmt>(stmt)) {
-      auto label =
-          ctx.mk_ident(toStr(llvm::StringRef(ls->getName())), loc.clone());
-      auto enss = Vec<Rc<ir::Expr>>::new_();
-      auto subStmt = ls->getSubStmt();
-      // Clang attaches __attribute__ to the label decl
-      auto labelDecl = ls->getDecl();
-      if (labelDecl->hasAttrs()) {
-        for (auto attr : labelDecl->getAttrs()) {
-          if (auto ens = isUnaryAttrOf(attr, "pal-ensures")) {
-            enss.push(std::move(ens.value()));
-          }
-        }
-      }
-      // Also check if sub-statement is AttributedStmt
-      if (auto attrStmt = dyn_cast<AttributedStmt>(subStmt)) {
-        for (auto attr : attrStmt->getAttrs()) {
-          if (auto ens = isUnaryAttrOf(attr, "pal-ensures")) {
-            enss.push(std::move(ens.value()));
-          }
-        }
-        subStmt = attrStmt->getSubStmt();
-      }
-      stmts.push(mk_label(std::move(loc), std::move(label), std::move(enss)));
-      return trStmt(stmts, subStmt);
+      return trStmt(stmts, trLabel(stmts, ls));
     } else if (auto *ds = dyn_cast<DeclStmt>(stmt)) {
       for (auto d : ds->decls()) {
         // Like file-scope assertions, these are checked by Clang and have no
@@ -4959,12 +5311,8 @@ public:
                                            std::move(elemTy),
                                            std::move(sizeExpr)));
           } else {
-            auto ty = trTypeAttrs(
-                vd->getAttrs(),
-                trQualType(vd->getType(), vd->getSourceRange(), nullptr,
-                           findFnProtoTypeLoc(vd->getTypeSourceInfo())),
-                vd->getType(), vd->getSourceRange());
-            stmts.push(mk_var_decl(dloc.clone(), id.clone(), std::move(ty)));
+            if (!predeclared.count(vd))
+              stmts.push(mk_var_decl(dloc.clone(), id.clone(), localType(vd)));
             if (vd->hasInit()) {
               // The initializer is evaluated exactly once, with nothing else
               // in the expression to cross, so a statement expression in it
@@ -5017,8 +5365,7 @@ public:
       return trStmt(stmts, p->getSubExpr());
     } else if (auto *comp = dyn_cast<CompoundStmt>(stmt)) {
       // `trStmt` has opened the block's scope.
-      for (auto stmt : comp->body())
-        trStmt(stmts, stmt);
+      trStmtList(stmts, llvm::ArrayRef(comp->body_begin(), comp->body_end()));
       return rust::Unit();
     } else if (auto *c = dyn_cast<CallExpr>(stmt)) {
       // Intercept __pal_c_assert(expr) — translated from C assert()
@@ -5630,6 +5977,7 @@ public:
         resolveShadowing(FD);
         currentFn = FD;
         labelScopes.clear();
+        gotoScopes.clear();
         std::vector<const Stmt *> path;
         indexLabels(FD->getBody(), path);
         auto body = Vec<Rc<ir::Stmt>>::new_();
