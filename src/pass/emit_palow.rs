@@ -16562,8 +16562,6 @@ struct Touched {
     passed_indirect: Vec<Rc<Expr>>,
     /// Whether the body calls through a function pointer.
     indirect_calls: bool,
-    /// Whether the body has a `_ghost_stmt`, whose writes C does not make.
-    model_writes: bool,
     /// The objects a `memset` writes.
     cleared: HashSet<String>,
     /// The ghost steps that stand inside an expression, `(_ghost_stmt(S), e)`.
@@ -16903,9 +16901,6 @@ fn touch_expr(e: &Expr, t: &mut Touched) {
         ExprT::GhostSeq(code, x) => {
             spliced_addresses(code, &mut t.addressed);
             t.ghost_steps.push(code.clone());
-            // A ghost step in an expression may write what only the model
-            // holds, as a `_ghost_stmt` may.
-            t.model_writes = true;
             touch_expr(x, t)
         }
         ExprT::Live(x) => {
@@ -17269,7 +17264,7 @@ fn uninit_array_offsets(text: &str) -> HashSet<String> {
 /// which is the same trust a spliced contract clause gets. If the splice did
 /// not in fact grant it, F* rejects the access.
 fn ghost_stmt_names(body: &Stmts, out: &mut HashSet<String>) {
-    fn code(c: &InlinePulseCode, out: &mut HashSet<String>) {
+    for c in authored_ghost_steps(body) {
         for tok in &c.tokens {
             let (InlinePulseToken::LValueAntiquot { expr: x, .. }
             | InlinePulseToken::RValueAntiquot { expr: x, .. }) = tok
@@ -17282,10 +17277,15 @@ fn ghost_stmt_names(body: &Stmts, out: &mut HashSet<String>) {
             out.extend(t.written);
         }
     }
-    fn go(body: &Stmts, out: &mut HashSet<String>) {
+}
+
+/// A body's ghost steps that are the author's own Pulse (see
+/// `ghost_interpreted`), as statements and inside expressions.
+fn authored_ghost_steps(body: &Stmts) -> Vec<Rc<InlinePulseCode>> {
+    fn go(body: &Stmts, out: &mut Vec<Rc<InlinePulseCode>>) {
         for s in body.iter() {
             match &s.val {
-                StmtT::GhostStmt(c) if !ghost_interpreted(c) => code(c, out),
+                StmtT::GhostStmt(c) => out.push(c.clone()),
                 StmtT::If {
                     then_branch,
                     else_branch,
@@ -17309,12 +17309,11 @@ fn ghost_stmt_names(body: &Stmts, out: &mut HashSet<String>) {
             }
         }
     }
-    go(body, out);
-    for c in expr_ghost_steps(body) {
-        if !ghost_interpreted(&c) {
-            code(&c, out);
-        }
-    }
+    let mut out = Vec::new();
+    go(body, &mut out);
+    out.extend(expr_ghost_steps(body));
+    out.retain(|c| !ghost_interpreted(c));
+    out
 }
 
 fn spliced_addresses(code: &InlinePulseCode, out: &mut HashSet<String>) {
@@ -17458,10 +17457,7 @@ fn touch_stmts(ss: &Stmts, t: &mut Touched) {
                 touch_exprs(ensures, t);
             }
             StmtT::Label { ensures, .. } => touch_exprs(ensures, t),
-            StmtT::GhostStmt(code) => {
-                t.model_writes = true;
-                spliced_addresses(code, &mut t.addressed)
-            }
+            StmtT::GhostStmt(code) => spliced_addresses(code, &mut t.addressed),
             StmtT::Break
             | StmtT::Continue
             | StmtT::Return(None)
@@ -19814,6 +19810,9 @@ struct Body<'a> {
     ghost_named: HashMap<String, String>,
     /// The C objects this body's ghost statements name.
     ghost_names: HashSet<String>,
+    /// Whether a ghost step of the body may write what C does not: one of
+    /// its own steps (`authored_ghost_steps`) that is not `ghost_read_only`.
+    ghost_writes: bool,
     /// Locals whose address was handed to a callee whose contract carries
     /// hand-written ownership. What such a local points at afterwards is
     /// what the callee's words say, which the emitter cannot read, so a
@@ -19973,13 +19972,17 @@ struct Body<'a> {
     /// The fourth component lists the names the continuation or the label's
     /// `_ensures` mentions that a scope nested in the labelled block also
     /// declares, each with how many slots bore it when the block began; the
-    /// fifth is set for a label that is one join (`label_block`).
+    /// fifth is set for a label that is one join (`label_block`); the sixth
+    /// is `kept_pointees` where the label is, which is what the continuation
+    /// keeps wherever a `goto` translates it: a join whose arm jumps there
+    /// never saw that code.
     gotos: Vec<(
         String,
         Vec<Rc<Stmt>>,
         Rc<Exprs>,
         Vec<(String, usize)>,
         Option<LabelJoin>,
+        HashSet<String>,
     )>,
     /// Whether a loop encloses the statement being translated, so `break` and
     /// `continue` have something to leave.
@@ -20084,17 +20087,16 @@ struct Body<'a> {
     frame_slots: Vec<String>,
     /// While framing the join of an `if` with a pure `_ensures`, of a
     /// `switch` or of a label (`label_block`): the names its arms may write,
-    /// and the names they may change an object through (`Touched::through`;
-    /// `None` when that is not known). Every other slot, and the pointee of
-    /// every other parameter, keeps the value it holds before, bound by a
-    /// `with`.
+    /// and the names they, or a ghost step, may change an object through
+    /// (`join_touched`; `None` when that is not known). Every other slot, and
+    /// the pointee of every other parameter, keeps the value it holds before,
+    /// bound by a `with`.
     join_written: Option<(HashSet<String>, Option<HashSet<String>>)>,
-    /// Whether every join keeps main's frame, because the model may hold a
-    /// value C does not: the function makes a call (a contract may leave out
-    /// what the callee writes: an external is assumed to write nothing
-    /// through a pointer it does not own, and so is any function verified on
-    /// that assumption), or has `Touched::model_writes`.
-    main_frames: bool,
+    /// The pointees the join of an enclosing `if` or `switch` keeps. Every
+    /// frame stated inside its arms -- a loop's invariant above all -- keeps
+    /// them too, or the arm would reach the join with a value it does not
+    /// know.
+    kept_pointees: HashSet<String>,
     /// Proof annotation for the next lowered conditional; useful when the
     /// conditional comes from a C initializer rather than a statement with
     /// an `_ensures` of its own. Both arms must establish the clause.
@@ -31770,22 +31772,25 @@ impl<'a> Body<'a> {
                 olds.insert(o.base.clone(), o.entry.clone());
                 continue;
             }
-            // Nor can the arms change a pointee they change nothing through:
-            // neither its parameter nor a local pointer. A cursor's ownership
-            // is not in this form before its seed is tested.
-            if let Some((_, Some(m))) = &self.join_written
-                && o.own.is_none()
-                && !m.contains(&o.base)
-                && !self
-                    .slots
-                    .iter()
-                    .any(|s| s.palow_ty == "ptr" && m.contains(&s.name))
-                && !self.seeds.values().any(|c| *c == o.base)
-            {
+            // Nor can the arms change a pointee they change nothing through
+            // (`join_keeps`), and so nothing its owned pointers reach either.
+            if self.keeps_pointee(&o.base) {
                 let v = self.fresh("join");
-                let held = format!("{}{}", o.pre, v);
-                self.lines.push(format!("with {}. assert ({});", v, held));
-                owns.push(held);
+                let mut names = v.clone();
+                let mut held = vec![format!("{}{}", o.pre, v)];
+                if let Some(d) = &o.own {
+                    let ov = self.fresh("join_own");
+                    names = format!("{} {}", v, ov);
+                    held.push(format!("{}_own {} {} {}", d.sn, v, d.perm, ov));
+                    deep.insert(v.clone(), (Some(ov.clone()), Some(ov)));
+                    deep.insert(
+                        o.entry.clone(),
+                        (Some(d.entry.clone()), Some(d.entry.clone())),
+                    );
+                }
+                self.lines
+                    .push(format!("with {}. assert ({});", names, held.join(" ** ")));
+                owns.extend(held);
                 pointees.insert(o.base.clone(), (Some(v.clone()), Some(v)));
                 olds.insert(o.base.clone(), o.entry.clone());
                 continue;
@@ -31847,6 +31852,14 @@ impl<'a> Body<'a> {
                     continue;
                 }
                 return Err(format!("{} with `*{}` not yet written", what, o.base));
+            }
+            if self.keeps_pointee(&o.base) {
+                let v = self.fresh("join");
+                let held = format!("{}{}", o.pre, v);
+                self.lines.push(format!("with {}. assert ({});", v, held));
+                owns.push(held);
+                pointees.insert(o.base.clone(), (Some(v.clone()), Some(v)));
+                continue;
             }
             let b = format!("inv_val_{}", o.base);
             binders.push(format!("({}: {})", b, o.vty));
@@ -32014,17 +32027,22 @@ impl<'a> Body<'a> {
         })
     }
 
-    /// What the arms of a join name, each alias read as its place, and
-    /// whether the join binds values afresh, as main does: in a function with
-    /// `main_frames`, or when the arms declare a pointer, whose stores the
-    /// analysis does not tie to an object.
-    fn join_touched(&self, arms: &[&Stmts]) -> (Touched, bool) {
-        if self.main_frames {
-            let mut t = Touched::default();
-            for arm in arms {
-                touch_stmts(arm, &mut t);
-            }
-            return (t, true);
+    /// What the arms of a join name, each alias read as its place, and the
+    /// names an object may be changed through there (`Touched::through`).
+    /// `None` when the join binds every pointee afresh: when an arm makes a
+    /// call (a contract may leave out what the callee writes: an external is
+    /// assumed to write nothing through a pointer it does not own, and so is
+    /// any function verified on that assumption), or declares a pointer,
+    /// whose stores the analysis does not tie to an object, or when a ghost
+    /// step of the body may write (`ghost_writes`). A call outside the arms
+    /// changes nothing at the join.
+    fn join_touched(&self, arms: &[&Stmts]) -> (Touched, Option<HashSet<String>>) {
+        let mut t = Touched::default();
+        for arm in arms {
+            touch_stmts(arm, &mut t);
+        }
+        if !t.calls.is_empty() || t.indirect_calls {
+            return (t, None);
         }
         let mut t = Touched {
             aliases: self.aliases.clone(),
@@ -32033,8 +32051,46 @@ impl<'a> Body<'a> {
         for arm in arms {
             touch_stmts(arm, &mut t);
         }
-        let opaque = arms.iter().any(|a| declares_pointer(self.tds, a));
-        (t, opaque)
+        if self.ghost_writes || arms.iter().any(|a| declares_pointer(self.tds, a)) {
+            return (t, None);
+        }
+        let through = t.through.clone();
+        (t, Some(through))
+    }
+
+    /// Whether a join whose arms may change objects through `m` keeps the
+    /// pointee of `base`: neither it nor a local pointer is among them. A
+    /// cursor's ownership is not in this form before its seed is tested.
+    fn join_keeps(&self, m: &HashSet<String>, base: &str) -> bool {
+        !m.contains(base)
+            && !self
+                .slots
+                .iter()
+                .any(|s| s.palow_ty == "ptr" && m.contains(&s.name))
+            && !self.seeds.values().any(|c| c == base)
+    }
+
+    /// Whether the frame being stated keeps the pointee of `base` at the
+    /// value it holds: at a join that keeps it, or inside the arms of one.
+    fn keeps_pointee(&self, base: &str) -> bool {
+        self.kept_pointees.contains(base)
+            || matches!(&self.join_written, Some((_, Some(m))) if self.join_keeps(m, base))
+    }
+
+    /// The pointees the join of these arms keeps, for the frames stated
+    /// inside them (`kept_pointees`).
+    fn kept_by_join(&self, arms: &[&Stmts]) -> HashSet<String> {
+        let Some(m) = self.join_touched(arms).1 else {
+            return HashSet::new();
+        };
+        self.owned
+            .iter()
+            .filter(|o| !o.fixed)
+            .map(|o| &o.base)
+            .chain(self.outs.iter().map(|o| &o.base))
+            .filter(|b| self.join_keeps(&m, b))
+            .cloned()
+            .collect()
     }
 
     /// The allocated blocks whose contents these statements may change.
@@ -32095,6 +32151,14 @@ impl<'a> Body<'a> {
                 continue;
             }
             let Some(s) = self.slots.iter().rev().find(|s| s.name == n) else {
+                // A struct `_out` parameter's storage is the slot `*n`.
+                if self
+                    .slots
+                    .iter()
+                    .any(|s| s.name.strip_prefix('*') == Some(&n))
+                {
+                    out.insert(n.clone());
+                }
                 // A pointer an arm declares may be to any of the locals.
                 anywhere |= t.declared.contains(&n);
                 continue;
@@ -34222,6 +34286,13 @@ impl<'a> Body<'a> {
                     }
                 };
 
+                let outer_kept = self.kept_pointees.clone();
+                let kept = {
+                    let mut cases: Vec<&Stmts> = branches.iter().map(|b| &*b.body).collect();
+                    cases.push(default_branch);
+                    self.kept_by_join(&cases)
+                };
+                self.kept_pointees.extend(kept);
                 let mut arms: Vec<(String, BranchResult)> = Vec::new();
                 let mut arm_blocks: Vec<(Vec<Block>, &Rc<Stmts>)> = Vec::new();
                 // What a case freed is freed after the `switch` only if the
@@ -34249,6 +34320,7 @@ impl<'a> Body<'a> {
                 }
                 restore(self);
                 arms.push(("_".to_string(), self.branch(default_branch)?));
+                self.kept_pointees = outer_kept;
                 arm_blocks.push((self.blocks.clone(), default_branch));
                 if !arms.last().is_some_and(|(_, a)| a.returned || a.diverged) {
                     freed_after.extend(self.consumed_freed.drain());
@@ -34349,24 +34421,29 @@ impl<'a> Body<'a> {
                 // the frame at the join has to be written out. `switch` is the
                 // one statement PAL already asks the source to annotate, and
                 // that annotation is what goes in the `pure` part.
-                // A local no case may change keeps its value; Pulse checks
-                // that it does. One whose address the function takes, or an
-                // array, may be changed through any local pointer.
+                // A local no case may change, and no ghost step may write,
+                // keeps its value; Pulse checks that it does. One whose
+                // address the function takes, or an array, may be changed
+                // through any local pointer.
                 let mut cases: Vec<&Stmts> = branches.iter().map(|b| &*b.body).collect();
                 cases.push(default_branch);
-                let (t, opaque) = self.join_touched(&cases);
-                let pointers = self
-                    .slots
-                    .iter()
-                    .any(|s| s.palow_ty == "ptr" && t.through.contains(&s.name));
-                let mut changed: HashSet<String> = t.written.union(&t.through).cloned().collect();
-                for s in &self.slots {
-                    if pointers && (s.array.is_some() || self.addressed_locals.contains(&s.name)) {
-                        changed.insert(s.name.clone());
+                let (t, through) = self.join_touched(&cases);
+                let written = through.map(|through| {
+                    let pointers = self
+                        .slots
+                        .iter()
+                        .any(|s| s.palow_ty == "ptr" && through.contains(&s.name));
+                    let mut changed: HashSet<String> = t.written.union(&through).cloned().collect();
+                    for s in &self.slots {
+                        if pointers
+                            && (s.array.is_some() || self.addressed_locals.contains(&s.name))
+                        {
+                            changed.insert(s.name.clone());
+                        }
                     }
-                }
-                let changed = self.join_moved(changed, &t);
-                self.join_written = (!opaque).then_some((changed, Some(t.through)));
+                    (self.join_moved(changed, &t), Some(through))
+                });
+                self.join_written = written;
                 // With cases that leave, the slots no case writes keep their
                 // values even where the rest is bound afresh, and the join is
                 // reached only by cases that do not return.
@@ -35038,6 +35115,11 @@ impl<'a> Body<'a> {
                 }
                 let outer_checkpoints = self.checkpoint_overlay_writes;
                 self.checkpoint_overlay_writes |= source_contract.is_some();
+                let outer_kept = self.kept_pointees.clone();
+                if !states_own && ensures.iter().any(|e| !live_only(e)) {
+                    let kept = self.kept_by_join(&[then_branch, else_branch]);
+                    self.kept_pointees.extend(kept);
+                }
                 self.arm_stated = states_own;
                 let then = self.branch(then_branch);
                 if pt.is_some() && pt_live_then {
@@ -35065,6 +35147,7 @@ impl<'a> Body<'a> {
                 }
                 self.arm_stated = states_own;
                 let els = self.branch(else_branch);
+                self.kept_pointees = outer_kept;
                 self.checkpoint_overlay_writes = outer_checkpoints;
                 if pt.is_some() && !pt_live_then {
                     self.unguarded.pop();
@@ -35297,9 +35380,9 @@ impl<'a> Body<'a> {
                 // write keep their values, and walked pointers their walk.
                 let pure_join = !states_own && ensures.iter().any(|e| !live_only(e));
                 let join = if pure_join {
-                    let (t, opaque) = self.join_touched(&[then_branch, else_branch]);
+                    let (t, through) = self.join_touched(&[then_branch, else_branch]);
                     let moved = self.join_moved(self.join_changed(&t), &t);
-                    self.join_written = Some((moved, (!opaque).then_some(t.through)));
+                    self.join_written = Some((moved, through));
                     let j = self.frame_slprop(ensures, "an `if`", "    ");
                     self.join_written = None;
                     Some(j?)
@@ -35860,8 +35943,14 @@ impl<'a> Body<'a> {
                             (n, k)
                         })
                         .collect();
-                    self.gotos
-                        .push((label.val.to_string(), cont, ensures.clone(), shadowed, None));
+                    self.gotos.push((
+                        label.val.to_string(),
+                        cont,
+                        ensures.clone(),
+                        shadowed,
+                        None,
+                        self.kept_pointees.clone(),
+                    ));
                     let mut seq = body.to_vec();
                     seq.push(StmtT::Goto(label.clone()).with_loc(s.loc.clone()));
                     let r = self.rest(&seq);
@@ -35882,7 +35971,7 @@ impl<'a> Body<'a> {
                     if self.gotos[at].4.is_some() {
                         return self.jump(at);
                     }
-                    let (_, cont, ensures, shadowed, _) = self.gotos[at].clone();
+                    let (_, cont, ensures, shadowed, _, kept) = self.gotos[at].clone();
                     // The continuation is translated here, where a local of
                     // the scope the `goto` leaves is still bound. A name it
                     // mentions must mean what it means at the label, not
@@ -35919,7 +36008,9 @@ impl<'a> Body<'a> {
                     // An enclosing join keeps the paths this copy brings it.
                     let inner = self.gotos[..at].to_vec();
                     let outer = std::mem::replace(&mut self.gotos, inner);
+                    let outer_kept = std::mem::replace(&mut self.kept_pointees, kept);
                     let r = self.rest(&cont);
+                    self.kept_pointees = outer_kept;
                     let inner = std::mem::replace(&mut self.gotos, outer);
                     for (g, i) in self.gotos.iter_mut().zip(inner).take(at) {
                         g.4 = i.4;
@@ -36028,6 +36119,7 @@ impl<'a> Body<'a> {
             ensures.clone(),
             Vec::new(),
             Some(join),
+            self.kept_pointees.clone(),
         ));
         let mut seq = body.to_vec();
         seq.push(StmtT::Goto(label.clone()).with_loc(loc.clone()));
@@ -40951,11 +41043,6 @@ fn emit_body(
             }
         }
     }
-    let main_frames = {
-        let mut t = Touched::default();
-        touch_stmts(&defn.body, &mut t);
-        !t.calls.is_empty() || t.indirect_calls || t.model_writes
-    };
     let escaped = {
         let mut t = Touched {
             aliases: aliases.clone(),
@@ -41008,6 +41095,9 @@ fn emit_body(
             ghost_stmt_names(&defn.body, &mut out);
             out
         },
+        ghost_writes: !authored_ghost_steps(&defn.body)
+            .iter()
+            .all(|c| ghost_read_only(c)),
         author_slots: HashSet::new(),
         tail_branch: false,
         in_guard: false,
@@ -41089,7 +41179,7 @@ fn emit_body(
         loop_flags: Vec::new(),
         frame_slots: Vec::new(),
         join_written: None,
-        main_frames,
+        kept_pointees: HashSet::new(),
         next_if_contract: None,
         at_call: None,
         at_call_live: None,
@@ -42332,6 +42422,72 @@ fn at_call_hint(code: &InlinePulseCode) -> bool {
         code.tokens.first(),
         Some(InlinePulseToken::Verbatim(ct)) if &*ct.text.val == "pal_at_call"
     )
+}
+
+/// Whether an author's ghost step only reads: each of its statements
+/// (separated by `;`) is `assert ...`, `with ... . assert ...`, or
+/// `let x = e` with `e` one name, literal or antiquotation. Anything else --
+/// a call, a `with` followed by more, `rewrite`, `fold` -- may run code
+/// that writes what C does not, whatever it names.
+fn ghost_read_only(code: &InlinePulseCode) -> bool {
+    // The tokens are C's. F* reads a comment, or a primed name that C takes
+    // for a character constant, differently, and either may hide a `;`.
+    let mut text = String::new();
+    code_text(code, &mut text);
+    if text.contains("(*") || text.contains('\'') {
+        return false;
+    }
+    fn word(t: &InlinePulseToken) -> &str {
+        match t {
+            InlinePulseToken::Verbatim(ct) => &ct.text.val,
+            _ => "",
+        }
+    }
+    // The statements, each with the depth of every token in it.
+    let mut stmts: Vec<Vec<(&InlinePulseToken, i32)>> = vec![Vec::new()];
+    let mut depth = 0;
+    for t in &code.tokens {
+        match word(t) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            ";" if depth == 0 => {
+                stmts.push(Vec::new());
+                continue;
+            }
+            _ => {}
+        }
+        stmts.last_mut().expect("a statement").push((t, depth));
+    }
+    let name = |t: &InlinePulseToken| match t {
+        InlinePulseToken::RValueAntiquot { .. } | InlinePulseToken::LValueAntiquot { .. } => true,
+        InlinePulseToken::Verbatim(ct) => {
+            !ct.text.val.is_empty()
+                && ct
+                    .text
+                    .val
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        }
+        _ => false,
+    };
+    stmts
+        .iter()
+        .filter(|s| !s.is_empty())
+        .all(|s| match word(s[0].0) {
+            "assert" => true,
+            "with" => s
+                .iter()
+                .position(|(t, d)| *d == 0 && word(t) == ".")
+                .is_some_and(|i| s.get(i + 1).is_some_and(|(t, _)| word(t) == "assert")),
+            "let" => {
+                s.len() == 4
+                    && matches!(s[1].0, InlinePulseToken::Verbatim(_))
+                    && name(s[1].0)
+                    && word(s[2].0) == "="
+                    && name(s[3].0)
+            }
+            _ => false,
+        })
 }
 
 fn has_arg_antiquot(code: &InlinePulseCode) -> bool {
