@@ -1,4 +1,4 @@
-Failed to prove: ~(FStar.Int32.v _inv_err
+~(FStar.Int32.v _inv_err
 0 <= Int32.v -2l
 _dec == Int32.v var_x + 1
 Seq.upd const_array_0 0 7l

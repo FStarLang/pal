@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+extern_callee_global_void_diag.c:17: a call to `touch`, which has no contract and may write `*gv`

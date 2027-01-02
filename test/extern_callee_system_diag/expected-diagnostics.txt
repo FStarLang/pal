@@ -1,0 +1,7 @@
+# Expected translation diagnostic substrings
+extern_callee_system_diag.c:16: a call to `vendor_pp`, which has no contract and may write `**pp`
+extern_callee_system_diag.c:23: a call to `vendor_elem`, which has no contract and may write the rest of `arr` through `p`
+extern_callee_system_diag.c:31: a call to `marked_pp`, which has no contract and may write `**pp`
+extern_callee_system_diag.c:39: a call to `strncpy`, which has no contract and may write the rest of `buf`
+extern_callee_system_diag.c:46: a call to `strncpy`, which has no contract and may write the rest of `buf`
+extern_callee_system_diag.c:59: a call to `copy2`, which hands `dst` on to `strncpy`, which has no contract and may write the rest of `buf`

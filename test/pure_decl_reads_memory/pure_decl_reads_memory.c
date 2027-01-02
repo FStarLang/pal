@@ -17,7 +17,6 @@ _pure uint32_t hget(const struct Handle *h); /* { return h->n; } */
 void hinc(struct Handle *h);                 /* { h->n++; } */
 _pure uint32_t nget(struct Out o);           /* { return *o.in.p; } */
 _pure uint32_t aget(struct AP s);            /* { return *s.ps[0]; } */
-void ainc(struct AP s);                      /* { (*s.ps[0])++; } */
 _pal_admit _pure uint32_t peek(const struct S *s) { return s->n; }
 
 void through_pointer(struct S *s)
@@ -52,10 +51,11 @@ void through_nested(struct Out o)
     _assert(a == b);
 }
 
-void through_array_field(struct AP s)
+void through_array_field(struct AP s, uint32_t *q)
+    _requires(s.ps[0] == q)
 {
     uint32_t a = aget(s);
-    ainc(s);
+    *q = a + 1;
     uint32_t b = aget(s);
     _assert(a == b);
 }

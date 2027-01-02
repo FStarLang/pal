@@ -1,0 +1,2 @@
+# Expected translation diagnostic substrings
+extern_callee_freestanding_diag.c:17: a call to `printf`, which has no contract and may write `*gp`

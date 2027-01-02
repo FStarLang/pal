@@ -228,6 +228,7 @@ mod crate::clang {
         fn add_struct_decl(&mut self, Rc<SourceInfo>, Rc<Ident>);
         fn add_union(&mut self, DeclBuilder);
         fn add_global_var(&mut self, Rc<SourceInfo>, Rc<Ident>, Rc<Type>, Option<Rc<Expr>>, bool, bool, bool, bool);
+        fn global_const(&mut self, u32);
         fn add_include(&mut self, Rc<SourceInfo>, &str, u32, &SnippetMap);
         fn add_let_decl(&mut self, Rc<SourceInfo>, bool, u32, u32, &SnippetMap);
         fn add_letimpure_decl(&mut self, Rc<SourceInfo>, u32, u32, &SnippetMap);
@@ -255,6 +256,8 @@ mod crate::clang {
         fn return_type(&mut self, Rc<Type>);
         fn arg(&mut self, Rc<Ident>, Rc<Type>, ParamMode);
         fn arg_anon(&mut self, Rc<Type>, ParamMode);
+        fn arg_const(&mut self, u32);
+        fn c_library(&mut self);
         fn cursor_from(&mut self, Rc<Ident>);
         fn c_mutable(&mut self);
         fn field_const(&mut self, u32);

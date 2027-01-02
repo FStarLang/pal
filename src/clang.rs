@@ -95,6 +95,8 @@ impl<'a> Ctx<'a> {
                 little_endian: true,
                 max_align: 16,
                 excluded_bodies: Default::default(),
+                library_fns: Default::default(),
+                global_consts: Default::default(),
                 uses_address_spaces: false,
                 local_names: Vec::new(),
             },
@@ -322,6 +324,11 @@ impl<'a> Ctx<'a> {
                 .excluded_bodies
                 .insert(builder.name.val.clone());
         }
+        if builder.c_library {
+            self.translation_unit
+                .library_fns
+                .insert(builder.name.val.clone());
+        }
         self.translation_unit.decls.push(Ast {
             loc: builder.loc,
             val: DeclT::FnDecl(FnDecl {
@@ -408,6 +415,7 @@ impl<'a> Ctx<'a> {
                 fields: builder.fields,
                 overlay: builder.overlay,
                 owning: builder.owning,
+                const_pointees: builder.field_consts,
             }),
         })
     }
@@ -435,6 +443,13 @@ impl<'a> Ctx<'a> {
                 is_enum_constant,
             }),
         })
+    }
+
+    fn global_const(&mut self, mask: u32) {
+        if let Some(DeclT::GlobalVar(gv)) = self.translation_unit.decls.last().map(|d| &d.val) {
+            let name = gv.name.val.clone();
+            self.translation_unit.global_consts.insert(name, mask);
+        }
     }
 
     fn add_include(
@@ -734,6 +749,7 @@ struct DeclBuilder {
     field_consts: Vec<(Rc<str>, u32)>,
     overlay: bool,
     owning: Vec<Rc<Ident>>,
+    c_library: bool,
 }
 
 impl DeclBuilder {
@@ -757,6 +773,7 @@ impl DeclBuilder {
             field_consts: vec![],
             overlay: false,
             owning: vec![],
+            c_library: false,
         }
     }
 
@@ -769,6 +786,7 @@ impl DeclBuilder {
             name: Some(name),
             ty,
             mode,
+            const_pointees: 0,
             cursor_from: None,
             c_mutable: false,
         })
@@ -783,6 +801,7 @@ impl DeclBuilder {
             name: Some(name),
             ty,
             mode,
+            const_pointees: 0,
             cursor_from: None,
             c_mutable: false,
         })
@@ -804,6 +823,16 @@ impl DeclBuilder {
         if let Some(f) = self.fields.last() {
             self.field_consts.push((f.val.name().val.clone(), mask));
         }
+    }
+
+    fn arg_const(&mut self, mask: u32) {
+        if let Some(a) = self.args.last_mut() {
+            a.const_pointees = mask;
+        }
+    }
+
+    fn c_library(&mut self) {
+        self.c_library = true;
     }
 
     fn field(&mut self, name: Rc<Ident>, ty: Rc<Type>) {
