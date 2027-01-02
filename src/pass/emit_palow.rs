@@ -4045,6 +4045,8 @@ struct FnSurface {
     /// what it does -- so this is exactly the set of pointers the body may call
     /// through without knowing which function it is calling.
     valid_fps: HashSet<String>,
+    /// Those of `valid_fps` the contract gives back, each with its clause.
+    valid_fp_clauses: Vec<(String, String)>,
     /// Function-pointer fields, as (parameter, field), whose `is_valid` the
     /// contract hands in through a field-level `_refine` on the struct the
     /// parameter is or points at.
@@ -9282,6 +9284,7 @@ fn emit_fn(
     // writes, and it says the caller hands over the right to free the block.
     // It goes where the points-to goes.
     let valid_fps: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    let valid_fp_clauses: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     // Whether a type-level `_refine` contributed ownership in the author's own
     // Pulse. Like a spliced contract clause, it can grant something the
     // emitter never reads, so the body has to stop insisting it knows what is
@@ -9347,6 +9350,11 @@ fn emit_fn(
                     // the validity an indirect call needs.
                     if matches!(peel(tds, ty).val, TypeT::FnPtr { .. }) {
                         valid_fps.borrow_mut().insert(base.clone());
+                        if matches!(w, When::Post) {
+                            valid_fp_clauses
+                                .borrow_mut()
+                                .push((base.clone(), t.clone()));
+                        }
                     }
                     *refine_own_spliced.borrow_mut() = true;
                     t
@@ -10484,6 +10492,11 @@ fn emit_fn(
             valid_fps.take()
         } else {
             HashSet::new()
+        },
+        valid_fp_clauses: if contract_ok {
+            valid_fp_clauses.take()
+        } else {
+            Vec::new()
         },
         valid_fp_fields: if contract_ok {
             valid_fp_fields.take()
@@ -19923,6 +19936,8 @@ struct Body<'a> {
     /// Parameters the contract hands an `is_valid` for, and so the only
     /// pointers this body may call through without knowing the target.
     valid_fps: &'a HashSet<String>,
+    /// See `FnSurface::valid_fp_clauses`.
+    valid_fp_clauses: &'a [(String, String)],
     /// See `FnSurface::valid_fp_fields`.
     valid_fp_fields: &'a HashSet<(String, String)>,
     /// Locals whose validity an `_ensures` on an `if` established. The
@@ -20089,6 +20104,9 @@ struct Body<'a> {
     /// every other parameter, keeps the value it holds before, bound by a
     /// `with`.
     join_written: Option<(HashSet<String>, Option<HashSet<String>>)>,
+    /// While framing the join of an `if` with an ownership `_ensures`: what
+    /// its arms may touch.
+    join_arms: Option<Rc<Touched>>,
     /// Whether every join keeps main's frame, because the model may hold a
     /// value C does not: the function makes a call (a contract may leave out
     /// what the callee writes: an external is assumed to write nothing
@@ -27951,18 +27969,14 @@ impl<'a> Body<'a> {
                         || self.local_valid_fps.contains(&base)
                         || self.locals_from_call.contains(&base))
                 {
-                    // The pointer itself, when the contract named it, and
-                    // otherwise a load of the field holding it. A load is
-                    // the identity on the state and comes with a
-                    // `rewrites_to`, so the address handed to `call_div` is
-                    // the same term the `is_valid` in context is stated at --
-                    // which is what makes slprop matching find it.
-                    let callee = match &strip_vattr(f).val {
-                        ExprT::Var(v) if self.params.contains(&v.val.to_string()) => {
-                            format!("var_{}", v.val)
-                        }
-                        _ => self.rvalue(f)?,
-                    };
+                    // The pointer's current value: a parameter the body never
+                    // gave storage, and otherwise a load of the slot or the
+                    // field holding it. A load is the identity on the state
+                    // and comes with a `rewrites_to`, so the address handed
+                    // to `call_div` is the same term the `is_valid` in
+                    // context is stated at -- which is what makes slprop
+                    // matching find it.
+                    let callee = self.rvalue(f)?;
                     let mut vs = Vec::new();
                     for a in args.iter() {
                         vs.push(self.arg_value(a)?);
@@ -31621,6 +31635,26 @@ impl<'a> Body<'a> {
                 locals.insert(s.name.clone(), value);
                 continue;
             }
+            // A code pointer a loop, or the arms of an `if`, do not change
+            // keeps the value it came in with, and so the validity that value
+            // has: nothing there can change what the code at it does.
+            if let Some(t) = body_touches.as_ref().or(self.join_arms.as_deref())
+                && !t.written.contains(touch)
+                && !t.rebound.contains_key(touch)
+                && !t.addressed.contains(touch)
+                && !t.escaped.contains(touch)
+                && self
+                    .env
+                    .local_type(&s.name)
+                    .is_some_and(|ty| matches!(peel(self.tds, &ty).val, TypeT::FnPtr { .. }))
+            {
+                let value = self.fresh("kept_fn");
+                self.lines
+                    .push(format!("with {}. assert ({});", value, s.pts_to(&value)));
+                owns.push(s.pts_to(&value));
+                locals.insert(s.name.clone(), value);
+                continue;
+            }
             // A slot the arms of an `if` leave alone holds the same value
             // after it, and naming that value keeps what is known about it.
             if let Some((w, _)) = &self.join_written
@@ -31745,6 +31779,13 @@ impl<'a> Body<'a> {
                     } else {
                         owns.push(format!("unless_null var_{} ({})", name, payload));
                     }
+                }
+            }
+            // Nor the validity a parameter's contract hands in, which the
+            // arms hold as the function does.
+            for (name, clause) in self.valid_fp_clauses {
+                if !stated.contains(name) {
+                    owns.push(clause.clone());
                 }
             }
         }
@@ -35357,6 +35398,18 @@ impl<'a> Body<'a> {
                     }
                 }
                 let pure_join = pure_join || join.is_some();
+                // Pulse does not frame an `if`'s annotation, so it has to be
+                // the whole state at the join: the author's ownership plus
+                // everything they did not speak for.
+                let own_join = if states_own {
+                    let (t, _) = self.join_touched(&[then_branch, else_branch]);
+                    self.join_arms = Some(Rc::new(t));
+                    let j = self.frame_slprop(ensures, "an `if`", "    ");
+                    self.join_arms = None;
+                    Some(j?)
+                } else {
+                    None
+                };
                 self.lines.push(format!("if ({})", c));
                 if let Some(contract) = &source_contract {
                     self.lines.push(format!("  {contract}"));
@@ -35364,11 +35417,7 @@ impl<'a> Body<'a> {
                 if let Some(j) = join {
                     self.lines.push(format!("  ensures {}", j));
                 }
-                if states_own {
-                    // Pulse does not frame an `if`'s annotation, so it has to
-                    // be the whole state at the join: the author's ownership
-                    // plus everything they did not speak for.
-                    let join = self.frame_slprop(ensures, "an `if`", "    ")?;
+                if let Some(join) = own_join {
                     self.lines.push(format!("  ensures {}", join));
                     // Validity is not carried by any points-to -- the bytes of
                     // a code pointer say where the code is, not what it does --
@@ -41045,6 +41094,7 @@ fn emit_body(
         null_outs: &sig.null_outs,
         unguarded: Vec::new(),
         valid_fps: &sig.valid_fps,
+        valid_fp_clauses: &sig.valid_fp_clauses,
         valid_fp_fields: &sig.valid_fp_fields,
         local_valid_fps: HashSet::new(),
         freeables: &sig.freeables,
@@ -41089,6 +41139,7 @@ fn emit_body(
         loop_flags: Vec::new(),
         frame_slots: Vec::new(),
         join_written: None,
+        join_arms: None,
         main_frames,
         next_if_contract: None,
         at_call: None,
