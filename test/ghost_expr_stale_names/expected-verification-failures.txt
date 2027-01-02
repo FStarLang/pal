@@ -1,0 +1,6 @@
+Func_local_bad
+Func_control_bad
+Func_global_bad
+Func_struct_bad
+Func_pointer_bad
+Func_two_bad
