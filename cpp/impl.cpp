@@ -1,6 +1,7 @@
 #include "generated.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/DiagnosticSema.h"
 #include "clang/Driver/Driver.h"
@@ -1705,6 +1706,124 @@ public:
         return "carries an alignment attribute";
     }
     return std::nullopt;
+  }
+
+  // Whether evaluating `e` does something: an effect clang sees, or a
+  // `_ghost_stmt` or `_assert`.
+  bool hasEffects(Expr *e) {
+    return e->HasSideEffects(*astCtx) || hasPalStatement(e);
+  }
+
+  // Whether C evaluates, with `t`, a variable-length array size that may
+  // have side effects. As clang does, the walk goes through pointers,
+  // `_Atomic` and array elements to each size, and into a function type's
+  // result but not its parameters, whose sizes are not evaluated; a variably
+  // modified `typeof` operand is evaluated whole. C evaluates a typedef's sizes
+  // where it is declared, but a variably modified one is refused (see
+  // `localTypedefObstacle`).
+  bool vlaSizeHasEffects(QualType t) {
+    while (!t.isNull() && t->isVariablyModifiedType()) {
+      auto *ty = t.getTypePtr();
+      if (auto *vat = dyn_cast<VariableArrayType>(ty)) {
+        if (auto *size = vat->getSizeExpr(); size && hasEffects(size))
+          return true;
+        t = vat->getElementType();
+      } else if (auto *at = dyn_cast<ArrayType>(ty)) {
+        t = at->getElementType();
+      } else if (auto *pt = dyn_cast<PointerType>(ty)) {
+        t = pt->getPointeeType();
+      } else if (auto *atomic = dyn_cast<AtomicType>(ty)) {
+        t = atomic->getValueType();
+      } else if (auto *ft = dyn_cast<FunctionType>(ty)) {
+        t = ft->getReturnType();
+      } else if (auto *te = dyn_cast<TypeOfExprType>(ty)) {
+        return hasEffects(te->getUnderlyingExpr());
+      } else {
+        auto next = t.getSingleStepDesugaredType(*astCtx);
+        if (next == t)
+          return false;
+        t = next;
+      }
+    }
+    return false;
+  }
+
+  // Refuses the variable-length array sizes that may have side effects and
+  // that a definition would lose. PAL translates a type without its sizes, and
+  // clang sees no effect in a `sizeof`, cast or compound literal whose type has
+  // one, so such a size would be dropped, though C evaluates it (C11 6.5.3.4p2,
+  // 6.8p3, 6.9.1p10). Only the outermost size of a local array is
+  // translated: it sizes the allocation. A size in an operand C does not
+  // evaluate is refused too: whether one that does not decide a `sizeof` is
+  // evaluated is unspecified (C11 6.7.6.2p5).
+  struct VlaSizeEffects : RecursiveASTVisitor<VlaSizeEffects> {
+    PALConsumer &c;
+    explicit VlaSizeEffects(PALConsumer &c) : c(c) {}
+
+    void refuse(SourceRange range, const std::string &what) {
+      c.ctx.report_diag(c.getRange(range), true,
+                        toStr("the variable-length array " + what +
+                              " may have side effects, which PAL does not "
+                              "translate"));
+    }
+    // The default traversal also walks the node's children, which for a
+    // variable-length array type are its sizes again: each nested `sizeof`
+    // would double the walk.
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr *e) {
+      if (!WalkUpFromUnaryExprOrTypeTraitExpr(e))
+        return false;
+      if (e->isArgumentType())
+        return TraverseTypeLoc(e->getArgumentTypeInfo()->getTypeLoc());
+      return TraverseStmt(e->getArgumentExpr());
+    }
+    bool VisitUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr *e) {
+      auto op = std::string("this `") + getTraitSpelling(e->getKind()) + "`";
+      if (e->isArgumentType()) {
+        if (c.vlaSizeHasEffects(e->getArgumentType()))
+          refuse(e->getSourceRange(), "size in " + op);
+      } else if (e->getArgumentExpr()->getType()->isVariableArrayType() &&
+                 c.hasEffects(e->getArgumentExpr())) {
+        refuse(e->getSourceRange(), "operand of " + op);
+      }
+      return true;
+    }
+    bool VisitExplicitCastExpr(ExplicitCastExpr *e) {
+      if (c.vlaSizeHasEffects(e->getTypeAsWritten()))
+        refuse(e->getSourceRange(), "size in this cast");
+      return true;
+    }
+    bool VisitCompoundLiteralExpr(CompoundLiteralExpr *e) {
+      if (c.vlaSizeHasEffects(e->getTypeSourceInfo()->getType()))
+        refuse(e->getSourceRange(), "size in this compound literal");
+      return true;
+    }
+    bool VisitVarDecl(VarDecl *vd) {
+      // A parameter here is a function type's, whose sizes are not
+      // evaluated.
+      if (isa<ParmVarDecl>(vd))
+        return true;
+      auto t = vd->getType();
+      if (auto *vat =
+              dyn_cast<VariableArrayType>(t.IgnoreParens().getTypePtr()))
+        t = vat->getElementType();
+      if (c.vlaSizeHasEffects(t))
+        refuse(vd->getSourceRange(),
+               "size in the type of '" + vd->getName().str() + "'");
+      return true;
+    }
+  };
+
+  void rejectVlaSizeEffects(FunctionDecl *fd) {
+    VlaSizeEffects visitor(*this);
+    for (auto *p : fd->parameters()) {
+      if (vlaSizeHasEffects(p->getOriginalType()))
+        visitor.refuse(p->getSourceRange(), "size in the type of parameter '" +
+                                                p->getName().str() + "'");
+      // A `sizeof`, cast or compound literal in one of its sizes.
+      if (auto *tsi = p->getTypeSourceInfo())
+        visitor.TraverseTypeLoc(tsi->getTypeLoc());
+    }
+    visitor.TraverseStmt(fd->getBody());
   }
 
   // A `_core_ref` parameter carries no ownership: `core_ref` is an
@@ -5140,7 +5259,9 @@ public:
     //
     // `HasSideEffects` is clang's own answer, and it is conservative: a call,
     // an assignment, an increment, or a volatile read all count, and any of
-    // them still reaches the diagnostic below.
+    // them still reaches the diagnostic below. The one it misses, a
+    // variable-length array size, is refused beforehand
+    // (`rejectVlaSizeEffects`).
     if (auto *ex = dyn_cast<Expr>(stmt)) {
       if (!ex->HasSideEffects(*astCtx) && !hasPalStatement(ex)) {
         return rust::Unit();
@@ -5632,6 +5753,7 @@ public:
         labelScopes.clear();
         std::vector<const Stmt *> path;
         indexLabels(FD->getBody(), path);
+        rejectVlaSizeEffects(FD);
         auto body = Vec<Rc<ir::Stmt>>::new_();
         trStmt(body, FD->getBody());
         currentFn = nullptr;

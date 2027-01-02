@@ -1,0 +1,36 @@
+# Expected translation diagnostic substrings
+vla_size_effects_bad.c:17: the variable-length array size in this `sizeof` may have side effects, which PAL does not translate
+vla_size_effects_bad.c:27: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:36: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:48: the variable-length array operand of this `sizeof` may have side effects, which PAL does not translate
+vla_size_effects_bad.c:59: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:69: the variable-length array size in this `alignof` may have side effects
+vla_size_effects_bad.c:78: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:88: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:99: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:108: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:118: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:127: the variable-length array size in this compound literal may have side effects
+vla_size_effects_bad.c:136: the variable-length array size in the type of 'q' may have side effects
+vla_size_effects_bad.c:147: the variable-length array size in the type of 'a' may have side effects
+vla_size_effects_bad.c:157: the variable-length array size in the type of 'a' may have side effects
+vla_size_effects_bad.c:169: the variable-length array size in the type of 'q' may have side effects
+vla_size_effects_bad.c:181: the variable-length array size in the type of 'fp' may have side effects
+vla_size_effects_bad.c:192: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:198: the variable-length array size in the type of parameter 'a' may have side effects
+vla_size_effects_bad.c:207: the variable-length array size in the type of parameter 'a' may have side effects
+vla_size_effects_bad.h:11: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:224: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:232: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:240: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:249: the variable-length array size in this compound literal may have side effects
+vla_size_effects_bad.c:258: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:267: the variable-length array size in this `_Countof` may have side effects
+vla_size_effects_bad.c:277: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:286: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:299: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:308: the variable-length array size in this compound literal may have side effects
+vla_size_effects_bad.c:318: the variable-length array size in this `sizeof` may have side effects
+vla_size_effects_bad.c:327: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:336: the variable-length array size in this cast may have side effects
+vla_size_effects_bad.c:345: the variable-length array size in this cast may have side effects

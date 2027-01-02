@@ -1,0 +1,4 @@
+Func_pure_sizes_bad
+Func_unevaluated_operand_bad
+Func_parameter_of_type_bad
+Func_local_array_bad
