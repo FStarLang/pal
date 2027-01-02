@@ -1375,6 +1375,7 @@ public:
                            AnonNameGen *liftStructs = nullptr,
                            FunctionProtoTypeLoc protoLoc = {}) {
     auto args = Vec<Rc<ir::Type>>::new_();
+    auto outs = Vec<::rust::Bool>::new_();
     for (unsigned i = 0; i < proto->getNumParams(); ++i) {
       ParmVarDecl *paramDecl = protoLoc && i < protoLoc.getNumParams()
                                    ? protoLoc.getParam(i)
@@ -1389,9 +1390,13 @@ public:
                             paramDecl->getType(), paramRange);
       }
       args.push(std::move(param));
+      // Left empty where the parameters as written are not known.
+      if (protoLoc)
+        outs.push(paramDecl && hasOutAttr(paramDecl->getAttrs()));
     }
     auto ret = trQualType(proto->getReturnType(), range, liftStructs);
-    return mk_type_fnptr(std::move(loc), std::move(args), std::move(ret));
+    return mk_type_fnptr(std::move(loc), std::move(args), std::move(ret),
+                         std::move(outs));
   }
 
   FunctionProtoTypeLoc findFnProtoTypeLoc(TypeSourceInfo *typeInfo) {
@@ -1457,6 +1462,11 @@ public:
       // dedicated function-pointer IR type with the argument types collected in
       // order and tupled on emission.
       if (auto proto = ptr->getPointeeType()->getAs<FunctionProtoType>()) {
+        // `fn_t *p`, `fn_t` a function typedef: the parameters are written in
+        // the typedef.
+        if (auto *td = ptr->getPointeeType()->getAs<TypedefType>();
+            td && !protoLoc)
+          protoLoc = findFnProtoTypeLoc(td->getDecl()->getTypeSourceInfo());
         return trFnPtrType(proto, range, loc.clone(), liftStructs, protoLoc);
       }
       return mk_pointer_unknown(
@@ -1475,15 +1485,16 @@ public:
         return trQualType(adj->getAdjustedType(), range, liftStructs, protoLoc);
       return trQualType(adj->getOriginalType(), range, liftStructs, protoLoc);
     } else if (auto cat = dyn_cast<ConstantArrayType>(t)) {
-      return mk_fixed_array_type(
-          std::move(loc),
-          trQualType(cat->getElementType(), /* TODO */ range, liftStructs),
-          cat->getSize().getZExtValue());
+      return mk_fixed_array_type(std::move(loc),
+                                 trQualType(cat->getElementType(),
+                                            /* TODO */ range, liftStructs,
+                                            protoLoc),
+                                 cat->getSize().getZExtValue());
     } else if (auto arr = dyn_cast<ArrayType>(t)) {
       // VLA or incomplete array — decays to pointer
       return mk_pointer_array(
-          std::move(loc),
-          trQualType(arr->getElementType(), /* TODO */ range, liftStructs));
+          std::move(loc), trQualType(arr->getElementType(),
+                                     /* TODO */ range, liftStructs, protoLoc));
     } else if (auto rec = dyn_cast<RecordType>(t)) {
       auto decl = rec->getDecl();
       if (reportIgnoredUse(decl, range))

@@ -73,6 +73,12 @@ mod crate::ir {
         fn push(&mut self, Rc<Type>);
     }
 
+    type Vec<bool> {
+        #heap_allocated;
+        fn new() -> Vec<bool>;
+        fn push(&mut self, bool);
+    }
+
     type Option<Rc<Expr>> {
         #layout(size=8, align=8);
         constructor None;
@@ -307,7 +313,7 @@ mod crate::clang {
     fn mk_pointer_array(Rc<SourceInfo>, Rc<Type>) -> Rc<Type>;
     fn mk_fixed_array_type(Rc<SourceInfo>, Rc<Type>, u64) -> Rc<Type>;
     fn mk_flex_array_type(Rc<SourceInfo>, Rc<Type>) -> Rc<Type>;
-    fn mk_type_fnptr(Rc<SourceInfo>, Vec<Rc<Type>>, Rc<Type>) -> Rc<Type>;
+    fn mk_type_fnptr(Rc<SourceInfo>, Vec<Rc<Type>>, Rc<Type>, Vec<bool>) -> Rc<Type>;
     fn mk_type_struct(Rc<SourceInfo>, Rc<Ident>) -> Rc<Type>;
     fn mk_type_union(Rc<SourceInfo>, Rc<Ident>) -> Rc<Type>;
     fn mk_type_typedef(Rc<SourceInfo>, Rc<Ident>) -> Rc<Type>;

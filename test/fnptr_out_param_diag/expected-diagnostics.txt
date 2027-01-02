@@ -1,2 +1,40 @@
 # Expected translation diagnostic substrings
-`Func_call_nullable`: its body is not translated: a call through a function pointer to `maybe_zero`, which has a `_nullable _out` parameter
+# A function converted to a function-pointer type that disagrees with it on
+# `_out`, wherever the conversion is written.
+fnptr_out_param_diag.c:59: `init_out` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_out` but not in the pointer type
+fnptr_out_param_diag.c:59: `reads` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in the pointer type but not in `reads`
+fnptr_out_param_diag.c:71: `init_out` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_out` but not in the pointer type
+fnptr_out_param_diag.c:72: `reads` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in the pointer type but not in `reads`
+fnptr_out_param_diag.c:73: `init_out` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_out` but not in the pointer type
+fnptr_out_param_diag.c:74: `init_static` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_static` but not in the pointer type
+fnptr_out_param_diag.c:75: `init_out` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_out` but not in the pointer type
+fnptr_out_param_diag.c:75: `init_static` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_static` but not in the pointer type
+fnptr_out_param_diag.c:76: `init_out` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_out` but not in the pointer type
+fnptr_out_param_diag.c:77: `init_out` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_out` but not in the pointer type
+fnptr_out_param_diag.c:78: `reads` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in the pointer type but not in `reads`
+fnptr_out_param_diag.c:79: `copy_to` is converted to a function-pointer type that disagrees with it on `_out`: parameter 2 (`dst`) is `_out` in `copy_to` but not in the pointer type
+fnptr_out_param_diag.c:80: `maybe_zero` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`p`) is `_out` in `maybe_zero` but not in the pointer type
+fnptr_out_param_diag.c:81: `init_out` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_out` but not in the pointer type
+fnptr_out_param_diag.c:86: `init_static` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_static` but not in the pointer type
+hops.c:5: `init_out` is converted to a function-pointer type that disagrees with it on `_out`: parameter 1 (`status`) is `_out` in `init_out` but not in the pointer type
+# Nothing where they agree, or where the pointer type's parameters are not
+# known (`get_out`'s result).
+!`match_out` is converted
+!`get_zero` is converted
+# A call into `_out` storage in one arm of `?:` is refused, as a direct call is.
+fnptr_out_param_diag.c:104: `Func_in_cond`: its body is not translated: a conditional expression whose arm changes what is initialised
+# None at a line that agrees, though the same words are reported elsewhere.
+!fnptr_out_param_diag.c:91: is converted to a function-pointer type
+# One struct, and one object, declared in two files that disagree on `_out`.
+hops.c:8: the definitions of `dops` in different files disagree on which parameters of a function-pointer type are `_out`; which one is used depends on the order of the files
+hops.c:12: the declarations of `g_dout` in different files disagree on which parameters of a function-pointer type are `_out`; all files use the same one of them, whatever the order of the files
+# The same, spelled through typedefs, or with `__typeof__`, in one of them.
+hops.c:15: the definitions of `chain_t` in different files disagree on which parameters of a function-pointer type are `_out`
+hops.c:17: the definitions of `cops` in different files disagree on which parameters of a function-pointer type are `_out`
+hops.c:21: the definitions of `tops` in different files disagree on which parameters of a function-pointer type are `_out`
+hops.c:25: the declarations of `g_tout` in different files disagree on which parameters of a function-pointer type are `_out`
+# Nothing where they agree, spelled another way.
+!the declarations of `g_nest`
+!the declarations of `g_arr`
+# Nothing for a struct both files take from the same header.
+!the definitions of `hops`

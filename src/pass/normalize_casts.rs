@@ -48,7 +48,7 @@ fn normalize_type(env: &Env, ty: &mut Rc<Type>) {
         | TypeT::Plain(inner)
         | TypeT::Nullable(inner)
         | TypeT::Overread(inner) => normalize_type(env, inner),
-        TypeT::FnPtr { args, ret } => {
+        TypeT::FnPtr { args, ret, .. } => {
             for arg in args {
                 normalize_type(env, arg);
             }

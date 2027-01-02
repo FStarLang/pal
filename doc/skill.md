@@ -503,6 +503,18 @@ if (use_fast)
   call ("whose target is not known here"). Store to `fp` again before calling,
   pass it as a pointer to `const`, or have the contract state its `is_valid`
   (`test/fnptr_known_target`, `test/fnptr_out_param`).
+- **A callback parameter is called through what it holds now.** After `f = g`,
+  or a call given `&f`, the call is checked against the `is_valid` of that
+  value. A loop or an `if` that does not write `f` keeps its value, and so its
+  validity. A loop body that writes `f` needs an `_invariant` restating the
+  validity of `$(f)`; as `is_valid` is matched as a resource and the
+  parameters' own copies are still owed to the postcondition, the copies it
+  takes are made by hand (`unfold` and `fold` twice) and put down after
+  (`drop_is_valid`). After an `if` whose arm writes `f`, an `_ensures`
+  restating it does not help yet: PAL later puts down the validity it states
+  with an unnamed `drop_is_valid _ _ _`, which cannot tell it from the
+  parameters' own. Call through `g` or `f` in each arm instead
+  (`test/fnptr_param_reassign`).
 - **The join of a condition that is a call** is fine: PAL binds the call to a
   name first, which is what lets Pulse reduce the `match` inside each arm.
 - **A `match cond with | true -> … | false -> …` that a later step cannot

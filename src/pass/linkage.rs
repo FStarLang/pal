@@ -114,6 +114,83 @@ fn error(diags: &mut Diagnostics, loc: &SourceInfo, message: impl Into<String>) 
     });
 }
 
+/// The `_out` flags of the function-pointer types in a type, in order. They
+/// are not part of its identity (`OutParams`), so two copies that are the same
+/// type may still disagree on them. The type is read with its typedefs
+/// expanded, so that two copies line up however they are spelled.
+fn out_flags(ty: &Type, out: &mut Vec<Vec<bool>>) {
+    match &ty.val {
+        TypeT::FnPtr { args, ret, outs } => {
+            out.push(outs.0.clone());
+            for a in args {
+                out_flags(a, out);
+            }
+            out_flags(ret, out);
+        }
+        TypeT::Pointer(t, _)
+        | TypeT::FixedArray(t, _)
+        | TypeT::FlexArray(t)
+        | TypeT::Refine(t, _)
+        | TypeT::RefineAlways(t, _)
+        | TypeT::RefineUninit(t, _)
+        | TypeT::RefineValue(t, ..)
+        | TypeT::Plain(t)
+        | TypeT::Nullable(t)
+        | TypeT::Overread(t) => out_flags(t, out),
+        _ => {}
+    }
+}
+
+fn flags_of(ty: &Type) -> Vec<Vec<bool>> {
+    let mut out = Vec::new();
+    out_flags(ty, &mut out);
+    out
+}
+
+fn type_out_flags(ty: &Rc<Type>, aliases: &HashMap<Rc<str>, Rc<Type>>) -> Vec<Vec<bool>> {
+    flags_of(&normalize_type(ty, aliases, &mut Bound::new()))
+}
+
+fn decl_out_flags(decl: &DeclT, aliases: &HashMap<Rc<str>, Rc<Type>>) -> Vec<Vec<bool>> {
+    match decl {
+        DeclT::Typedef(d) => type_out_flags(&d.body, aliases),
+        DeclT::StructDefn(StructDefn { fields, .. })
+        | DeclT::UnionDefn(UnionDefn { fields, .. }) => fields
+            .iter()
+            .flat_map(|f| type_out_flags(&f.val.logical_type(&f.loc), aliases))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether two copies of one type say the same about `_out`. A copy whose
+/// parameters are not written out (`__typeof__(f) *`) has no flags, and is
+/// called as if none were `_out`.
+fn outs_agree(a: &[Vec<bool>], b: &[Vec<bool>]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        x == y || (x.is_empty() && !y.contains(&true)) || (y.is_empty() && !x.contains(&true))
+    })
+}
+
+fn out_disagreement(diags: &mut Diagnostics, loc: &SourceInfo, what: &str, name: &str) {
+    // Every file takes a global's type from the same declaration, picked by
+    // what it is rather than where (`canonical_globals`).
+    let used = if what == "declarations" {
+        "all files use the same one of them, whatever the order of the files"
+    } else {
+        "which one is used depends on the order of the files"
+    };
+    diags.report(Diagnostic {
+        loc: loc.location().clone(),
+        level: DiagnosticLevel::Warning,
+        msg: format!(
+            "the {} of `{}` in different files disagree on which parameters of a \
+             function-pointer type are `_out`; {}",
+            what, name, used
+        ),
+    });
+}
+
 #[derive(Clone, Default)]
 pub struct UnitIdentity {
     pub logical_path: String,
@@ -260,7 +337,7 @@ pub(crate) fn normalize_type(
             *t = normalize_type(t, aliases, seen);
             *binding = normalize_type(binding, aliases, seen);
         }
-        TypeT::FnPtr { args, ret } => {
+        TypeT::FnPtr { args, ret, .. } => {
             for arg in args {
                 *arg = normalize_type(arg, aliases, seen);
             }
@@ -408,20 +485,25 @@ pub fn prepare(units: &mut [(TranslationUnit, UnitSymbols)], diags: &mut Diagnos
     let mut definitions = HashMap::new();
     let mut globals: HashMap<Rc<str>, Vec<(usize, Rc<Type>, &GlobalVar)>> = HashMap::new();
     let mut incompatible_globals = HashSet::new();
+    let unit_aliases: Vec<HashMap<Rc<str>, Rc<Type>>> = units
+        .iter()
+        .map(|(tu, _)| {
+            tu.decls
+                .iter()
+                .filter_map(|d| match &d.val {
+                    DeclT::Typedef(d) if !d.is_pointer_view => {
+                        Some((d.name.val.clone(), d.body.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
     for (index, (tu, _)) in units.iter().enumerate() {
-        let aliases = tu
-            .decls
-            .iter()
-            .filter_map(|d| match &d.val {
-                DeclT::Typedef(d) if !d.is_pointer_view => {
-                    Some((d.name.val.clone(), d.body.clone()))
-                }
-                _ => None,
-            })
-            .collect();
+        let aliases = &unit_aliases[index];
         for decl in &tu.decls {
             if let DeclT::GlobalVar(global) = &decl.val {
-                let ty = normalize_type(&global.ty, &aliases, &mut Bound::new());
+                let ty = normalize_type(&global.ty, aliases, &mut Bound::new());
                 let previous = globals.entry(global.name.val.clone()).or_default();
                 for (unit, old_ty, old) in previous.iter() {
                     let array_compatible = match (&old_ty.val, &ty.val) {
@@ -446,6 +528,8 @@ pub fn prepare(units: &mut [(TranslationUnit, UnitSymbols)], diags: &mut Diagnos
                                 global.name.val
                             ),
                         );
+                    } else if *unit != index && !outs_agree(&flags_of(old_ty), &flags_of(&ty)) {
+                        out_disagreement(diags, &decl.loc, "declarations", &global.name.val);
                     }
                 }
                 previous.push((index, ty, global));
@@ -467,7 +551,7 @@ pub fn prepare(units: &mut [(TranslationUnit, UnitSymbols)], diags: &mut Diagnos
                 let alias = match &decl.val {
                     DeclT::Typedef(d) => Some((
                         d.is_pointer_view,
-                        normalize_type(&d.body, &aliases, &mut Bound::new()),
+                        normalize_type(&d.body, aliases, &mut Bound::new()),
                     )),
                     _ => None,
                 };
@@ -481,6 +565,13 @@ pub fn prepare(units: &mut [(TranslationUnit, UnitSymbols)], diags: &mut Diagnos
                             &decl.loc,
                             format!("incompatible translated definitions of {}", key.1),
                         );
+                    } else if *previous_unit != index
+                        && !outs_agree(
+                            &decl_out_flags(*previous, &unit_aliases[*previous_unit]),
+                            &decl_out_flags(&decl.val, aliases),
+                        )
+                    {
+                        out_disagreement(diags, &decl.loc, "definitions", &key.1);
                     }
                 } else {
                     definitions.insert(key, (index, &decl.val, alias));
@@ -576,7 +667,7 @@ impl Renamer<'_> {
             | TypeT::Plain(t)
             | TypeT::Nullable(t)
             | TypeT::Overread(t) => self.ty(t, bound),
-            TypeT::FnPtr { args, ret } => {
+            TypeT::FnPtr { args, ret, .. } => {
                 for a in args {
                     self.ty(a, bound);
                 }

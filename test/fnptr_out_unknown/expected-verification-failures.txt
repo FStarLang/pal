@@ -1,0 +1,16 @@
+FuncImpl_into_local_bad
+FuncImpl_into_written_local_bad
+FuncImpl_into_param_bad
+FuncImpl_into_field_bad
+FuncImpl_value_then_storage_bad
+FuncImpl_via_table_bad
+FuncImpl_in_cond_bad
+FuncImpl_in_loop_bad
+FuncImpl_in_or_bad
+FuncImpl_reassigned_bad
+FuncImpl_reassigned_in_if_bad
+FuncImpl_reassigned_by_call_bad
+FuncImpl_reassigned_through_bad
+FuncImpl_skip_bad
+FuncImpl_skip_param_bad
+FuncImpl_reads_bad

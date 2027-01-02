@@ -139,7 +139,7 @@ impl PrettyIR for TypeT {
             TypeT::Pointer(ty, PointerKind::Unknown) => ty.to_doc().append(RcDoc::text("[?]")),
             TypeT::FixedArray(ty, len) => ty.to_doc().append(RcDoc::text(format!("[{}]", len))),
             TypeT::FlexArray(ty) => ty.to_doc().append(RcDoc::text("[]")),
-            TypeT::FnPtr { args, ret } => ret
+            TypeT::FnPtr { args, ret, .. } => ret
                 .to_doc()
                 .append(RcDoc::text(" (*)("))
                 .append(RcDoc::intersperse(

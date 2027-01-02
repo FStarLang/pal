@@ -1,0 +1,10 @@
+FuncImpl_known_local_bad
+FuncImpl_known_field_bad
+FuncImpl_known_struct_bad
+FuncImpl_unknown_bad
+FuncImpl_elem_init_bad
+FuncImpl_elem_maybe
+FuncImpl_unknown_null_bad
+FuncImpl_unknown_forward_bad
+FuncImpl_known_not_nullable_bad
+FuncImpl_unknown_not_nullable_bad
